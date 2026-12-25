@@ -6,8 +6,8 @@ inputs:
     description: >-
       Source for the PostgreSQL 18 runtime. Use certified, download, brew, or artifact.
       certified installs the certified PGDG PostgreSQL 18.3 packages on Linux.
-      download accepts only PostgreSQL 18.6 with cargo-pgrx 0.17.0.
-      brew requires the installed PostgreSQL 18.6 formula.
+      download accepts PostgreSQL 18.x with cargo-pgrx 0.17.0.
+      brew requires an installed PostgreSQL 18.x formula.
     required: true
   cache-runtime:
     description: Cache the pgrx runtime directory. The certified source never uses this cache.
@@ -31,7 +31,7 @@ runs:
         set -euo pipefail
         case "$RUNTIME_SOURCE:$RUNNER_OS:$RUNNER_ARCH" in
           certified:Linux:X64) version=18.3 ;;
-          download:Linux:X64|brew:macOS:ARM64|artifact:Linux:X64) version=18.6 ;;
+          download:Linux:X64|brew:macOS:ARM64|artifact:Linux:X64) version=18 ;;
           *) echo "Unsupported PostgreSQL runtime source, OS, or architecture" >&2; exit 1 ;;
         esac
         if [ "$RUNTIME_SOURCE" = download ] && [ "$PGRX_VERSION" != 0.17.0 ]; then
@@ -133,15 +133,36 @@ runs:
         case "$RUNTIME_SOURCE" in
           certified) test "$pg_config" = /usr/lib/postgresql/18/bin/pg_config ;;
           brew) test "$pg_config" = "$(brew --prefix postgresql@18)/bin/pg_config" ;;
-          download) test "$pg_config" = "$HOME/.pgrx/$EXPECTED_POSTGRESQL_VERSION/pgrx-install/bin/pg_config" ;;
+          download)
+            case "$pg_config" in
+              "$HOME/.pgrx/18."*/pgrx-install/bin/pg_config) ;;
+              *)
+                echo "Unexpected downloaded PostgreSQL pg_config path: $pg_config" >&2
+                exit 1
+                ;;
+            esac
+            ;;
         esac
         pg_bindir="$(dirname "$pg_config")"
+        pg_config_version="$("$pg_config" --version | grep -oE '[0-9]+[.][0-9]+' | head -n 1)"
+        if [ "$EXPECTED_POSTGRESQL_VERSION" = '18' ]; then
+          case "$pg_config_version" in
+            18.*) ;;
+            *)
+              echo "PostgreSQL runtime version mismatch: $pg_config_version" >&2
+              exit 1
+              ;;
+          esac
+        elif [ "$pg_config_version" != "$EXPECTED_POSTGRESQL_VERSION" ]; then
+          echo "PostgreSQL runtime version mismatch: expected $EXPECTED_POSTGRESQL_VERSION, got $pg_config_version" >&2
+          exit 1
+        fi
         for program in initdb pg_ctl postgres psql pg_isready pg_config; do
           test -x "$pg_bindir/$program"
           output="$("$pg_bindir/$program" --version)"
           version="$(printf '%s\n' "$output" | grep -oE '[0-9]+[.][0-9]+' | head -n 1)"
-          if [ "$version" != "$EXPECTED_POSTGRESQL_VERSION" ]; then
-            echo "PostgreSQL runtime version mismatch" >&2
+          if [ "$version" != "$pg_config_version" ]; then
+            echo "PostgreSQL runtime version mismatch for $program: expected $pg_config_version, got $version" >&2
             exit 1
           fi
         done
