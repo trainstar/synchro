@@ -142,15 +142,20 @@ jobs:
           python3 "$RUNNER_TEMP/release-publish.py" release-notes \
             --changelog CHANGELOG.md --version "$version" --output "$RUNNER_TEMP/release-notes.md"
 
-          GITHUB_TOKEN="$GH_TOKEN" python3 "$RUNNER_TEMP/release-publish.py" ci-run \
-            --sha "$source_commit" --output "$RUNNER_TEMP/candidate-ci-run.json"
+          if [ "$mode" = recovery ]; then
+            expected_ci_run_id="$(jq -r '.candidate_ci.run_id' "$RUNNER_TEMP/recovery/release-manifest.json")"
+            expected_ci_run_attempt="$(jq -r '.candidate_ci.run_attempt' "$RUNNER_TEMP/recovery/release-manifest.json")"
+            GITHUB_TOKEN="$GH_TOKEN" python3 "$RUNNER_TEMP/release-publish.py" ci-run \
+              --sha "$source_commit" \
+              --expected-run-id "$expected_ci_run_id" \
+              --expected-run-attempt "$expected_ci_run_attempt" \
+              --output "$RUNNER_TEMP/candidate-ci-run.json"
+          else
+            GITHUB_TOKEN="$GH_TOKEN" python3 "$RUNNER_TEMP/release-publish.py" ci-run \
+              --sha "$source_commit" --output "$RUNNER_TEMP/candidate-ci-run.json"
+          fi
           candidate_ci_run_id="$(jq -r '.id' "$RUNNER_TEMP/candidate-ci-run.json")"
           candidate_ci_run_attempt="$(jq -r '.run_attempt' "$RUNNER_TEMP/candidate-ci-run.json")"
-
-          milestones="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/milestones?state=all&per_page=100" | jq 'add')"
-          # Release candidates X.Y.Z-rc.N share the vX.Y.Z milestone of their release.
-          milestone_count="$(jq --arg title "v${version%%-rc.*}" '[.[] | select(.title == $title)] | length' <<<"$milestones")"
-          test "$milestone_count" = 1 || { echo "one matching release milestone is required" >&2; exit 1; }
 
           release_dir_name="release-$version-$source_commit"
           if [ "$mode" = recovery ]; then
@@ -320,12 +325,11 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  build-packages:
-    name: build signed package payloads
+  build-maven-unsigned:
+    name: build unsigned Maven payloads
     if: needs.candidate.outputs.mode == 'normal'
     needs: candidate
     runs-on: ubuntu-24.04
-    environment: release-signing
     permissions:
       contents: read
     env:
@@ -362,33 +366,113 @@ jobs:
             "build-tools;36.0.0" \
             "build-tools;37.0.0"
 
+      - name: Build unsigned Maven repository
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: make release-stage-maven-unsigned VERSION="$RELEASE_VERSION"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-maven-unsigned
+          path: dist/release-components/packages/maven-unsigned
+          if-no-files-found: error
+
+  build-npm:
+    name: build npm tarball
+    if: needs.candidate.outputs.mode == 'normal'
+    needs: candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.candidate.outputs.source_commit }}
+
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: '22'
 
-      - name: Build exact signed Maven bundle and npm tarball
+      - name: Build npm package component
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: make release-stage-npm VERSION="$RELEASE_VERSION"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-npm-components
+          path: dist/release-components/packages/npm-staged
+          if-no-files-found: error
+
+  sign-maven:
+    name: sign Maven payloads
+    if: ${{ !cancelled() && needs.candidate.result == 'success' && needs.candidate.outputs.mode == 'normal' && needs.build-maven-unsigned.result == 'success' }}
+    needs: [candidate, build-maven-unsigned]
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.candidate.outputs.source_commit }}
+
+      - name: Download unsigned Maven repository
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-maven-unsigned
+          path: dist/release-components/packages/maven-unsigned
+
+      - name: Verify release version before loading signing key
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+        run: test "$(tr -d '\n' < VERSION)" = "$RELEASE_VERSION"
+
+      - name: Sign and cryptographically verify Maven bundle
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_KEY_FINGERPRINT: ${{ vars.GPG_KEY_FINGERPRINT }}
           RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           set -euo pipefail
           : "${GPG_PRIVATE_KEY:?GPG_PRIVATE_KEY is required}"
           : "${GPG_PASSPHRASE:?GPG_PASSPHRASE is required}"
-          export ORG_GRADLE_PROJECT_signingInMemoryKey="$GPG_PRIVATE_KEY"
-          export ORG_GRADLE_PROJECT_signingInMemoryKeyPassword="$GPG_PASSPHRASE"
-          make release-stage-packages VERSION="$RELEASE_VERSION"
+          work="$RUNNER_TEMP/maven-sign-work"
+          out="dist/release-components/packages/maven"
+          rm -rf "$work" "$out"
+          mkdir -p "$out"
+          cp -R dist/release-components/packages/maven-unsigned "$work"
+          if [ -n "${GPG_KEY_FINGERPRINT:-}" ]; then
+            python3 scripts/release-artifacts.py sign-maven \
+              --repository "$work" \
+              --version "$RELEASE_VERSION" \
+              --expected-fingerprint "$GPG_KEY_FINGERPRINT" \
+              --public-key-out "$out/maven-signing-public.asc"
+          else
+            python3 scripts/release-artifacts.py sign-maven \
+              --repository "$work" \
+              --version "$RELEASE_VERSION" \
+              --public-key-out "$out/maven-signing-public.asc"
+          fi
+          python3 scripts/release-artifacts.py archive-maven \
+            --source "$work" \
+            --output "$out/synchro-maven-$RELEASE_VERSION.zip" \
+            --version "$RELEASE_VERSION"
+          rm -rf "$work"
 
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: release-package-components
-          path: dist/release-components/packages
+          name: release-maven-signed
+          path: dist/release-components/packages/maven
           if-no-files-found: error
 
   seal:
     name: seal or restore candidate
-    if: ${{ always() && needs.candidate.result == 'success' && (needs.candidate.outputs.mode == 'recovery' || (needs.build-server.result == 'success' && needs.build-packages.result == 'success')) }}
-    needs: [candidate, build-server, build-packages]
+    if: ${{ always() && needs.candidate.result == 'success' && (needs.candidate.outputs.mode == 'recovery' || (needs.build-server.result == 'success' && needs.sign-maven.result == 'success' && needs.build-npm.result == 'success')) }}
+    needs: [candidate, build-server, sign-maven, build-npm]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -409,12 +493,60 @@ jobs:
           name: release-server-components
           path: dist/release-components/server
 
-      - name: Download package components
+      - name: Download signed Maven component
         if: needs.candidate.outputs.mode == 'normal'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: release-package-components
-          path: dist/release-components/packages
+          name: release-maven-signed
+          path: dist/release-components/maven-signed
+
+      - name: Download npm component
+        if: needs.candidate.outputs.mode == 'normal'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-npm-components
+          path: dist/release-components/npm-staged
+
+      - name: Verify isolated package components and assemble
+        if: needs.candidate.outputs.mode == 'normal'
+        env:
+          RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
+          GPG_KEY_FINGERPRINT: ${{ vars.GPG_KEY_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          maven_zip="dist/release-components/maven-signed/synchro-maven-$RELEASE_VERSION.zip"
+          pub_key="dist/release-components/maven-signed/maven-signing-public.asc"
+          test -f "$maven_zip"
+          test -f "$pub_key"
+          if [ -n "${GPG_KEY_FINGERPRINT:-}" ]; then
+            python3 scripts/release-artifacts.py verify-maven-signatures \
+              --archive "$maven_zip" \
+              --version "$RELEASE_VERSION" \
+              --public-key "$pub_key" \
+              --expected-fingerprint "$GPG_KEY_FINGERPRINT"
+          else
+            python3 scripts/release-artifacts.py verify-maven-signatures \
+              --archive "$maven_zip" \
+              --version "$RELEASE_VERSION" \
+              --public-key "$pub_key"
+          fi
+          python3 - "$RELEASE_VERSION" <<'PY'
+          import sys
+          from pathlib import Path
+          version = sys.argv[1]
+          npm_root = Path("dist/release-components/npm-staged")
+          actual = sorted(p.relative_to(npm_root).as_posix() for p in npm_root.rglob("*") if p.is_file() or p.is_symlink())
+          expected = sorted([f"npm/trainstar-synchro-react-native-{version}.tgz", "package-metadata.json"])
+          if actual != expected:
+              raise SystemExit(f"unexpected npm component contents: {actual!r} != {expected!r}")
+          PY
+          rm -rf dist/release-components/packages
+          mkdir -p dist/release-components/packages/maven dist/release-components/packages/npm
+          cp "$maven_zip" "dist/release-components/packages/maven/synchro-maven-$RELEASE_VERSION.zip"
+          cp "dist/release-components/npm-staged/npm/trainstar-synchro-react-native-$RELEASE_VERSION.tgz" \
+            "dist/release-components/packages/npm/trainstar-synchro-react-native-$RELEASE_VERSION.tgz"
+          cp "dist/release-components/npm-staged/package-metadata.json" \
+            "dist/release-components/packages/package-metadata.json"
 
       - name: Restore sealed candidate
         if: needs.candidate.outputs.mode == 'recovery'
@@ -1158,11 +1290,13 @@ jobs:
             python3 verification/consumers/upgrade/sealed_result.py verify-all \
               --release-dir "$release" --evidence-dir dist/package-evidence
           fi
-          ci_run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${{ needs.candidate.outputs.candidate_ci_run_id }}")"
-          jq -e --arg sha "$commit" --argjson attempt '${{ needs.candidate.outputs.candidate_ci_run_attempt }}' \
+          manifest_ci_id="$(jq -r '.candidate_ci.run_id' "$release/release-manifest.json")"
+          manifest_ci_attempt="$(jq -r '.candidate_ci.run_attempt' "$release/release-manifest.json")"
+          test "$manifest_ci_id" = "${{ needs.candidate.outputs.candidate_ci_run_id }}"
+          test "$manifest_ci_attempt" = "${{ needs.candidate.outputs.candidate_ci_run_attempt }}"
+          ci_run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$manifest_ci_id/attempts/$manifest_ci_attempt")"
+          jq -e --arg sha "$commit" --argjson attempt "$manifest_ci_attempt" \
             '.head_sha == $sha and .run_attempt == $attempt and .event == "push" and .head_branch == "master" and .path == ".github/workflows/ci.yml" and .status == "completed" and .conclusion == "success"' <<<"$ci_run" >/dev/null
-          milestones="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/milestones?state=all&per_page=100" | jq 'add')"
-          jq -e --arg title "v${version%%-rc.*}" '([.[] | select(.title == $title)] | length) == 1 and ([.[] | select(.title == $title)][0].open_issues == 0)' <<<"$milestones" >/dev/null
           GITHUB_TOKEN="$GH_TOKEN" python3 "$RUNNER_TEMP/release-publish.py" observe-public --include-drafts --release-dir "$release" --output "$RUNNER_TEMP/public-before.json"
 
       - name: Check sealed file attestations

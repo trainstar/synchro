@@ -96,6 +96,47 @@ jobs:
       - name: Run Swift unit tests
         run: make test-swift-unit
 
+  pull-request-server-smoke:
+    name: pull-request server smoke
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    env:
+      GOWORK: 'off'
+      PGRX_VERSION: '0.17.0'
+      POSTGRESQL_VERSION: '18.3'
+      RUST_TOOLCHAIN: '1.92.0'
+      PGRX_TARGET_DIR: ${{ github.workspace }}/.pgrx-target
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: '1.25.0'
+          cache: false
+
+      - uses: dtolnay/rust-toolchain@ffaa7fb73f2b6e3c49bc425913220fa3d71c3ee5 # 1.92.0
+
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ github.workspace }}/.pgrx-target
+          key: candidate-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('extensions/Cargo.lock') }}-pg${{ env.POSTGRESQL_VERSION }}-pgrx${{ env.PGRX_VERSION }}
+
+      - uses: ./.github/actions/setup-pgrx-pg18
+        with:
+          runtime-source: certified
+          pgrx-version: ${{ env.PGRX_VERSION }}
+
+      - uses: ./.github/actions/setup-conformance-pg18
+        with:
+          expected-postgresql-version: ${{ env.POSTGRESQL_VERSION }}
+
+      - name: Run PR server integration smoke
+        run: make ci-pull-request-server-smoke
+
   codeql:
     name: CodeQL
     permissions:
@@ -501,6 +542,7 @@ jobs:
     needs:
       - source-quality
       - pull-request-swift
+      - pull-request-server-smoke
       - codeql
       - dependency-scan
     runs-on: ubuntu-24.04
@@ -509,6 +551,7 @@ jobs:
         run: |
           test "${{ needs.source-quality.result }}" = success
           test "${{ needs.pull-request-swift.result }}" = success
+          test "${{ needs.pull-request-server-smoke.result }}" = success
           test "${{ needs.codeql.result }}" = success
           test "${{ needs.dependency-scan.result }}" = success
 

@@ -289,39 +289,86 @@ if [ -n "$selected_id" ]; then
 	exit 0
 fi
 
-run_category \
+failed_mutants=""
+failed_count=0
+
+run_broad_or_fail() {
+	category=$1
+	patch=$2
+	test_path=$3
+	if [ "${INTEGRATION_MUTANTS_BROAD:-0}" -eq 1 ]; then
+		status=0
+		(set -eu; run_category "$category" "$patch" "$test_path") || status=$?
+		if [ "$status" -eq 0 ]; then
+			mutant_count=$((mutant_count + 1))
+		else
+			failed_count=$((failed_count + 1))
+			failed_mutants="$failed_mutants $category"
+			printf 'FAILED %s (%s) [status=%s]\n' "$category" "$test_path" "$status" >&2
+			cleanup_category "$category" || true
+		fi
+	else
+		run_category "$category" "$patch" "$test_path"
+	fi
+}
+
+run_broad_or_fail \
 	cursor-advancement \
 	conformance/mutants/integration/cursor-advancement.patch \
 	TestRealMutationControlCursorAdvancement
-run_category \
+run_broad_or_fail \
 	wal-acknowledgment \
 	conformance/mutants/integration/wal-acknowledgment.patch \
 	TestRealMutationControlWALAcknowledgement
-run_category \
+run_broad_or_fail \
 	mutation-conservation \
 	conformance/mutants/integration/mutation-conservation.patch \
 	TestRealMutationControlMutationConservation
-run_category \
+run_broad_or_fail \
 	checksum-correctness \
 	conformance/mutants/integration/checksum-correctness.patch \
 	TestRealMutationControlChecksumCorrectness
-run_category \
+run_broad_or_fail \
 	scope-isolation \
 	conformance/mutants/integration/scope-isolation.patch \
 	TestRealMutationControlScopeIsolation
-run_category \
+run_broad_or_fail \
 	progress-order \
 	conformance/mutants/integration/progress-order.patch \
 	TestRealMutationControlProgressOrder
-run_category \
+run_broad_or_fail \
 	pull-deduplication \
 	conformance/mutants/integration/pull-deduplication.patch \
 	TestRealS02DivergentPullPaginationIsStarvationFree
 
+run_manifest_id() {
+	target_id=$1
+	matched=0
+	while IFS="$tab" read -r category patch test_path; do
+		if [ "$category" = "$target_id" ]; then
+			matched=1
+			run_broad_or_fail "$category" "$patch" "$test_path"
+		fi
+	done <"$run_root/manifest.tsv"
+	if [ "$matched" -ne 1 ]; then
+		fail "required curated manifest mutant is missing: $target_id"
+	fi
+}
+
+run_manifest_id atomic-group-rollback
+run_manifest_id atomic-group-conflict-reread
+
 if [ "${INTEGRATION_MUTANTS_BROAD:-0}" -eq 1 ]; then
 	while IFS="$tab" read -r category patch test_path; do
-		run_category "$category" "$patch" "$test_path"
+		case "$category" in
+			atomic-group-rollback|atomic-group-conflict-reread) continue ;;
+		esac
+		run_broad_or_fail "$category" "$patch" "$test_path"
 	done <"$run_root/manifest.tsv"
+fi
+
+if [ "$failed_count" -gt 0 ]; then
+	fail "Integration mutation gate failed: $failed_count failed ($failed_mutants), $mutant_count killed"
 fi
 
 gate_passed=1

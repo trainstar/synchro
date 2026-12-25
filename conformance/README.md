@@ -131,7 +131,7 @@ Run the production mutation gate with:
 make test-integration-mutants
 ```
 
-The gate copies the current worktree into isolated temporary directories. It applies seven critical production-source mutations for cursor advancement, WAL acknowledgment, mutation conservation, checksum correctness, scope isolation, progress order, and pull deduplication.
+The gate copies the current worktree into isolated temporary directories. It applies nine curated production-source mutations for cursor advancement, WAL acknowledgment, mutation conservation, checksum correctness, scope isolation, progress order, pull deduplication, atomic-group rollback, and atomic-group conflict reread.
 
 Each copy gets new file modification times. So Cargo builds each workspace crate from the source of that mutant. The mutants share only the compiled third-party crates.
 

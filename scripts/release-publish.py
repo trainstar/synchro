@@ -523,18 +523,32 @@ def recover_package_cells(repo_root: Path, release_manifest: Path, repository: s
                 break
             page += 1
     accepted = []
+    rejected_failed_cells = []
     lineage = []
     output_dir.mkdir(parents=True, exist_ok=True)
     for cell in sorted(required):
         name = "package-evidence-server" if cell == "SUP-PG-LINUX-X64-001" else f"package-evidence-{cell}"
+        job_name = "package server Ubuntu 24.04 x64" if cell == "SUP-PG-LINUX-X64-001" else f"package {cell}"
+        attempt_jobs = [
+            j for j in jobs
+            if j.get("name") == job_name
+            and str(j.get("run_id")) == run_id
+            and j.get("run_attempt") == owner_attempt
+        ]
+        producers = [j for j in attempt_jobs if j.get("conclusion") == "success"]
         matches = [a for a in artifacts if a.get("name") == name and a.get("expired") is False]
+        if not producers and len(attempt_jobs) == 1 and attempt_jobs[0].get("conclusion") in {"failure", "cancelled", "timed_out"}:
+            rejected_failed_cells.append({
+                "cell_id": cell,
+                "job_id": attempt_jobs[0].get("id"),
+                "conclusion": attempt_jobs[0].get("conclusion"),
+                "run_attempt": owner_attempt,
+            })
+            continue
         if not matches:
             continue
         if len(matches) != 1:
             raise PublicationError(f"recovery has ambiguous evidence for {cell}")
-        job_name = "package server Ubuntu 24.04 x64" if cell == "SUP-PG-LINUX-X64-001" else f"package {cell}"
-        producers = [j for j in jobs if j.get("name") == job_name and j.get("conclusion") == "success"
-                     and str(j.get("run_id")) == run_id and j.get("run_attempt") == owner_attempt]
         if len(producers) != 1:
             raise PublicationError(f"recovery evidence has no successful job for {cell}")
         artifact = matches[0]
@@ -585,6 +599,7 @@ def recover_package_cells(repo_root: Path, release_manifest: Path, repository: s
     return {"source_commit": source, "owner_run_id": run_id,
             "manifest_sha256": sha256_file(release_manifest),
             "accepted_cells": accepted, "missing_cells": sorted(required.difference(accepted)),
+            "rejected_failed_cells": rejected_failed_cells,
             "lineage": lineage}
 
 
@@ -752,11 +767,38 @@ def list_central_deployments(name: str, *, page_size: int = 100) -> dict[str, An
     }
 
 
-def successful_ci_run(repository: str, sha: str, token: str | None, *, tooling_only: bool = False) -> dict[str, Any]:
+def successful_ci_run(
+    repository: str,
+    sha: str,
+    token: str | None,
+    *,
+    tooling_only: bool = False,
+    expected_run_id: str | None = None,
+    expected_run_attempt: int | None = None,
+) -> dict[str, Any]:
     if repository != "trainstar/synchro":
         raise PublicationError("publication repository is invalid")
     if not COMMIT.fullmatch(sha):
         raise PublicationError("CI run commit is invalid")
+    if expected_run_id is not None:
+        run_id = positive_identifier(expected_run_id, "expected CI run ID")
+        if expected_run_attempt is None or expected_run_attempt < 1:
+            raise PublicationError("expected CI run attempt must be a positive integer")
+        url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}/attempts/{expected_run_attempt}"
+        run = request_json(url, token)
+        if (
+            not isinstance(run, dict)
+            or str(run.get("id")) != run_id
+            or run.get("run_attempt") != expected_run_attempt
+            or run.get("head_sha") != sha
+            or run.get("event") != "push"
+            or run.get("head_branch") != "master"
+            or run.get("path") != ".github/workflows/ci.yml"
+            or run.get("status") != "completed"
+            or run.get("conclusion") != "success"
+        ):
+            raise PublicationError("sealed candidate CI run and attempt do not match a successful master CI push")
+        return run
     # The filtered run list can omit a run for a few minutes after it completes.
     url = (
         f"https://api.github.com/repos/{repository}/actions/workflows/ci.yml/runs"
@@ -965,6 +1007,8 @@ def main() -> int:
     ci_run_parser.add_argument("--github-token-environment", default="GITHUB_TOKEN")
     ci_run_parser.add_argument("--output", type=Path, required=True)
     ci_run_parser.add_argument("--tooling-only", action="store_true")
+    ci_run_parser.add_argument("--expected-run-id")
+    ci_run_parser.add_argument("--expected-run-attempt", type=int)
     recovery_parser = subparsers.add_parser("recover-package-cells")
     recovery_parser.add_argument("--repo-root", type=Path, required=True)
     recovery_parser.add_argument("--release-manifest", type=Path, required=True)
@@ -1032,7 +1076,17 @@ def main() -> int:
                 print(classify_npm(identity, observe_npm(identity)))
         elif args.command == "ci-run":
             token = os.environ.get(args.github_token_environment, "").strip() or None
-            write_json(args.output, successful_ci_run(args.repository, args.sha, token, tooling_only=args.tooling_only))
+            write_json(
+                args.output,
+                successful_ci_run(
+                    args.repository,
+                    args.sha,
+                    token,
+                    tooling_only=args.tooling_only,
+                    expected_run_id=args.expected_run_id,
+                    expected_run_attempt=args.expected_run_attempt,
+                ),
+            )
         elif args.command == "recover-package-cells":
             write_json(args.output, recover_package_cells(args.repo_root.resolve(), args.release_manifest.resolve(),
                        "trainstar/synchro", args.run_id, args.cells_dir.resolve(), os.environ.get("GITHUB_TOKEN")))

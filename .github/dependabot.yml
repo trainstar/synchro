@@ -2,7 +2,7 @@ version: 2
 updates:
   - package-ecosystem: gomod
     directory: /api/go
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -13,7 +13,7 @@ updates:
 
   - package-ecosystem: gomod
     directory: /conformance
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -24,7 +24,7 @@ updates:
 
   - package-ecosystem: cargo
     directory: /extensions
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -35,7 +35,7 @@ updates:
 
   - package-ecosystem: swift
     directory: /
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -46,7 +46,7 @@ updates:
 
   - package-ecosystem: swift
     directory: /clients/swift
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -57,7 +57,7 @@ updates:
 
   - package-ecosystem: gradle
     directory: /clients/kotlin
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -68,7 +68,7 @@ updates:
 
   - package-ecosystem: npm
     directory: /clients/react-native
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday
@@ -79,7 +79,7 @@ updates:
 
   - package-ecosystem: npm
     directory: /docs
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
@@ -89,7 +89,7 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
-    target-branch: dev
+    target-branch: master
     schedule:
       interval: weekly
       day: monday

@@ -6,42 +6,32 @@ Use [GitHub Releases](https://github.com/trainstar/synchro/releases) to determin
 
 ## Routine Actions
 
-1. Merge the verified release pull request from `dev` into `master`.
+1. Merge the verified release preparation pull request into `master`.
 2. Dispatch the Release workflow for `master`.
 3. Approve the protected `release` environment.
 
-The workflow builds and tests sealed artifacts before approval.
+The workflow builds unsigned packages, signs Maven payloads in an isolated signing job (`sign-maven`), and tests sealed artifacts before approval.
 
 The `publish` job performs every tag and public operation after approval.
 
 ## Branch Policy
 
-`master` is the default branch and contains stable release code.
-`dev` receives ordinary development and prerelease integration.
-Create ordinary work branches from `dev` and target their pull requests at `dev`.
-
-Promote a verified release through a pull request from `dev` into `master`.
-After each promotion, merge `master` back into `dev` through a pull request.
-Create urgent stable hotfixes from `master`.
-After merging a hotfix, merge its correction back into `dev`.
-Merge promotion and back-merge pull requests with a merge commit.
-A squash merge breaks the shared history and makes the next promotion out of date.
+`master` is the sole protected trunk branch.
+Create short-lived feature, fix, and release-preparation branches from `master` and target all pull requests at `master`.
 Tag and publish releases only from `master`.
-
-Keep both permanent branches.
-Delete a temporary branch after its current work is merged and no unmerged commits remain.
-Do not delete active pull-request branches or discard unique unmerged work.
+Delete temporary branches after merge when no unmerged commits remain.
 
 ## One-Time Setup
 
-Protect `master`, `dev`, and release tags.
-Require pull requests and passing checks on both permanent branches.
-Block force pushes and deletion of permanent branches.
+Protect `master` and release tags.
+Require pull requests and passing checks on `master`.
+Block force pushes and deletion of `master`.
 Set the repository default to `master`.
-Keep ordinary dependency-update pull requests targeted at `dev`.
+Target dependency-update pull requests at `master`.
 
 Configure `release-signing` without required reviewers.
-Store only `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` in that environment.
+Store only `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` in that environment (with optional `GPG_KEY_FINGERPRINT` repository variable for cryptographic fingerprint pinning).
+Only the isolated `sign-maven` job uses `release-signing`, with zero Gradle, Yarn, or npm execution.
 
 Configure the protected `release` environment with one required approval.
 Store only `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, and `NPM_DIST_TAG_TOKEN` there.
@@ -64,26 +54,21 @@ Do not continue when a required control, credential, or runtime is unavailable.
 ## Prepare A Release
 
 1. Select the release version as `X.Y.Z`, or as `X.Y.Z-rc.N` for a release candidate.
-2. Create or select exactly one GitHub milestone named `vX.Y.Z`. A release candidate uses the milestone of its release.
-3. Assign every release issue to that milestone.
-4. Create `extensions/synchro-pg/sql/synchro_pg--<current>--X.Y.Z.sql`, where `<current>` is the version in `VERSION`.
-5. Run `make set-version VERSION=X.Y.Z`.
-6. Run `make update-conformance-catalog` to record the changed scenario digests.
-7. Run `make release-npm-dry-run` to install the React Native package at the new version.
-8. Run `make rn-ios-pods` to refresh the example `Podfile.lock` checksums.
-9. Keep only the `Synchro` and `SynchroReactNative` changes in that `Podfile.lock`.
-10. Run `make version-check`.
-11. Confirm the support matrix in `conformance/support-matrix.json`.
-12. Move the `Unreleased` entries of `CHANGELOG.md` into the version section. Use "At release preparation" in "Release Notes".
-13. Merge the preparation changes into `dev` through a pull request.
-14. Promote `dev` into `master` through a checked pull request with a merge commit.
-15. Record the exact merged `master` SHA.
-16. Confirm Candidate CI passed for that exact `master` commit.
-17. Dispatch Release from the `master` head.
-18. Merge `master` back into `dev` through a pull request with a merge commit.
+2. Create `extensions/synchro-pg/sql/synchro_pg--<current>--X.Y.Z.sql`, where `<current>` is the version in `VERSION`.
+3. Run `make set-version VERSION=X.Y.Z`.
+4. Run `make update-conformance-catalog` to record the changed scenario digests.
+5. Run `make release-npm-dry-run` to install the React Native package at the new version.
+6. Run `make rn-ios-pods` to refresh the example `Podfile.lock` checksums.
+7. Keep only the `Synchro` and `SynchroReactNative` changes in that `Podfile.lock`.
+8. Run `make version-check`.
+9. Confirm the support matrix in `conformance/support-matrix.json`.
+10. Move the `Unreleased` entries of `CHANGELOG.md` into the version section. Use "At release preparation" in "Release Notes".
+11. Merge the preparation pull request into `master`.
+12. Record the exact merged `master` SHA.
+13. Confirm Candidate CI passed for that exact `master` commit.
+14. Dispatch Release from the `master` head.
 
 The Release workflow rejects a `master` commit without a successful Candidate run.
-It also rejects a version without exactly one matching milestone.
 
 The update script contains the reviewed statements that change the `<current>` extension objects into the `X.Y.Z` extension objects.
 The script ends with this statement:
@@ -184,7 +169,7 @@ The publish job uses that section from the candidate commit as the GitHub releas
 Use a release candidate when a consumer application must validate a release before other consumers receive it.
 The consumer application installs the candidate and runs its real flows.
 Only an accepted candidate becomes a release.
-A candidate goes through the same `dev` to `master` promotion and gates as a release.
+A candidate goes through the same `master` pull request and release gates as a release.
 
 A release candidate has the version `X.Y.Z-rc.N`, where `N` starts at 1.
 The Release workflow publishes it to the same registries as a release, with these differences:
@@ -312,11 +297,9 @@ Candidate Swift and React Native iOS jobs use independent host-local PostgreSQL 
 
 The `publish` job waits for `package-gate` and the protected `release` approval.
 No attestation, tag, release, or registry write occurs before that job starts.
-Package validation can run while its acceptance issues remain open.
-Publication requires zero open issues in the release milestone.
 
-The `release-signing` job creates detached signatures only.
-It has no publication credentials and performs no public operation.
+The `sign-maven` job creates and cryptographically verifies detached Maven signatures only, using the `release-signing` environment.
+It has no publication credentials, runs no Gradle, Yarn, npm, or Go code, and performs no public operation.
 
 The Package gate owns one full lifecycle per required support cell.
 The consumer's terminal result owns phase completion. An empty queue alone cannot certify success.
