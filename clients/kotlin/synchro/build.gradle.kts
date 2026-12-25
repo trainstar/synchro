@@ -49,7 +49,8 @@ mavenPublishing {
     val localPublish = gradle.startParameter.taskNames.any {
         it.contains("MavenLocal") || it.contains("ConsumerRepository")
     }
-    if (!localPublish) {
+    val unsignedRelease = providers.gradleProperty("synchroUnsignedRelease").orNull == "true"
+    if (!localPublish && !unsignedRelease) {
         signAllPublications()
     }
 

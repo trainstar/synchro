@@ -263,7 +263,7 @@ class PublicationStateTests(unittest.TestCase):
                           "started_at": "2026-10-25T19:00:00Z", "completed_at": "2026-10-25T19:10:00Z"}
         cases = (
             ("valid", None),
-            ("failed job", "no successful job"),
+            ("failed job", "rerun"),
             ("no job", "no successful job"),
             ("wrong owner", "owner differs"),
             ("wrong attempt", "no successful job"),
@@ -333,13 +333,67 @@ class PublicationStateTests(unittest.TestCase):
                                 ROOT, manifest_path, "trainstar/synchro", "19", output_dir, "fixture-token"
                             )
                             self.assertEqual(result["accepted_cells"], [cell])
+                            self.assertEqual(result["rejected_failed_cells"], [])
                             self.assertEqual(result["owner_run_id"], "19")
                             self.assertEqual(json.loads((output_dir / "cells" / f"{cell}.json").read_text()), record)
+                        elif failure == "rerun":
+                            result = release_publish.recover_package_cells(
+                                ROOT, manifest_path, "trainstar/synchro", "19", output_dir, "fixture-token"
+                            )
+                            self.assertEqual(result["accepted_cells"], [])
+                            self.assertIn(cell, result["missing_cells"])
+                            self.assertEqual(len(result["rejected_failed_cells"]), 1)
+                            self.assertEqual(result["rejected_failed_cells"][0]["cell_id"], cell)
+                            self.assertEqual(result["rejected_failed_cells"][0]["conclusion"], "failure")
                         else:
                             with self.assertRaisesRegex(release_publish.PublicationError, failure):
                                 release_publish.recover_package_cells(
                                     ROOT, manifest_path, "trainstar/synchro", "19", output_dir, "fixture-token"
                                 )
+
+    def test_ci_run_recovery_binds_exact_sealed_run_and_attempt(self) -> None:
+        valid_run = {
+            "id": 999,
+            "run_attempt": 2,
+            "head_sha": self.commit,
+            "event": "push",
+            "head_branch": "master",
+            "path": ".github/workflows/ci.yml",
+            "status": "completed",
+            "conclusion": "success",
+        }
+
+        def request_valid(url: str, token: str | None = None) -> dict:
+            self.assertTrue(url.endswith("/actions/runs/999/attempts/2"), url)
+            return valid_run
+
+        with mock.patch.object(release_publish, "request_json", side_effect=request_valid):
+            selected = release_publish.successful_ci_run(
+                "trainstar/synchro",
+                self.commit,
+                "fixture-token",
+                expected_run_id="999",
+                expected_run_attempt=2,
+            )
+        self.assertEqual(selected["id"], 999)
+        self.assertEqual(selected["run_attempt"], 2)
+
+        for label, mutated in (
+            ("wrong attempt", {**valid_run, "run_attempt": 3}),
+            ("failed conclusion", {**valid_run, "conclusion": "failure"}),
+            ("wrong sha", {**valid_run, "head_sha": "b" * 40}),
+            ("wrong branch", {**valid_run, "head_branch": "dev"}),
+        ):
+            with self.subTest(case=label):
+                with mock.patch.object(release_publish, "request_json", return_value=mutated):
+                    with self.assertRaisesRegex(release_publish.PublicationError, "sealed candidate CI run"):
+                        release_publish.successful_ci_run(
+                            "trainstar/synchro",
+                            self.commit,
+                            "fixture-token",
+                            expected_run_id="999",
+                            expected_run_attempt=2,
+                        )
 
     def test_recovery_tooling_rejects_product_changes(self) -> None:
         for changed, accepted in (

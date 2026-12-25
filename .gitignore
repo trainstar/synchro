@@ -78,8 +78,6 @@ synchrod-pg
 !api/go/cmd/
 !api/go/cmd/synchrod-pg/
 !api/go/cmd/synchrod-pg/main.go
-.synchrod-pg-test.log
-.synchrod-pg-test.pid
 
 # Consumer verification build outputs
 verification/consumers/**/.gradle/

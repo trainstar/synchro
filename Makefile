@@ -48,6 +48,9 @@
 	conformance-pg18-extension-test-artifact \
 	conformance-update-baseline-extension-artifact \
 	release-stage-server \
+	release-stage-maven-unsigned \
+	release-sign-maven \
+	release-stage-npm \
 	release-stage-packages \
 	release-stage \
 	release-verify \
@@ -69,6 +72,7 @@
 	lint-rust \
 	test \
 	ci-source-quality \
+	ci-pull-request-server-smoke \
 	ci-candidate-server \
 	ci-candidate-swift \
 	ci-candidate-kotlin \
@@ -978,29 +982,87 @@ release-stage-server: version-check
 		mv "$$stage" "$$final"; \
 		trap - EXIT HUP INT TERM
 
-release-stage-packages: version-check
+release-stage-maven-unsigned: version-check
 	@test -n "$(VERSION)" && test "$(VERSION)" = "$(CURRENT_VERSION)" || { echo "VERSION=$(CURRENT_VERSION) is required" >&2; exit 1; }
 	@test -n "$(ANDROID_JAVA_HOME)" || { echo "ANDROID_JAVA_HOME is required" >&2; exit 1; }
 	@test -d "$(ANDROID_HOME)" || { echo "ANDROID_HOME is required" >&2; exit 1; }
 	@set -eu; \
 		test -z "$$(git status --porcelain --untracked-files=normal)" || { echo "release staging requires a clean worktree" >&2; exit 1; }; \
 		revision="$$(git rev-parse --verify HEAD)"; \
+		final="$(abspath $(RELEASE_PACKAGE_DIR))/maven-unsigned"; \
+		stage="$$final.tmp.$$$$"; \
+		trap 'rm -rf "$$stage"' EXIT HUP INT TERM; \
+		test ! -e "$$final" || { echo "unsigned Maven staging already exists: $$final" >&2; exit 1; }; \
+		mkdir -p "$$stage"; \
+		(unset GPG_PRIVATE_KEY GPG_PASSPHRASE ORG_GRADLE_PROJECT_signingInMemoryKey ORG_GRADLE_PROJECT_signingInMemoryKeyPassword; \
+			cd clients/kotlin && ANDROID_HOME="$(ANDROID_HOME)" ANDROID_SDK_ROOT="$(ANDROID_HOME)" \
+			JAVA_HOME="$(ANDROID_JAVA_HOME)" PATH="$(ANDROID_JAVA_HOME)/bin:$$PATH" \
+			SYNCHRO_RELEASE_MAVEN_REPOSITORY="$$stage" \
+			./gradlew -Pversion="$(VERSION)" -PsynchroUnsignedRelease=true :synchro:releaseBundle); \
+		test -z "$$(git status --porcelain --untracked-files=normal)" && test "$$(git rev-parse --verify HEAD)" = "$$revision" || { echo "source changed during unsigned Maven staging" >&2; exit 1; }; \
+		mkdir -p "$$(dirname "$$final")"; \
+		mv "$$stage" "$$final"; \
+		trap - EXIT HUP INT TERM
+
+release-sign-maven:
+	@test -n "$(VERSION)" && test "$(VERSION)" = "$(CURRENT_VERSION)" || { echo "VERSION=$(CURRENT_VERSION) is required" >&2; exit 1; }
+	@set -eu; \
+		unsigned="$(abspath $(RELEASE_PACKAGE_DIR))/maven-unsigned"; \
+		test -d "$$unsigned" || { echo "unsigned Maven repository is missing: $$unsigned" >&2; exit 1; }; \
+		final="$(abspath $(RELEASE_PACKAGE_DIR))/maven"; \
+		stage="$$final.tmp.$$$$"; \
+		work="$$stage/repo"; \
+		trap 'rm -rf "$$stage"' EXIT HUP INT TERM; \
+		test ! -e "$$final" || { echo "signed Maven staging already exists: $$final" >&2; exit 1; }; \
+		mkdir -p "$$stage"; \
+		cp -R "$$unsigned" "$$work"; \
+		if [ -n "$${GPG_KEY_FINGERPRINT:-}" ]; then \
+			python3 scripts/release-artifacts.py sign-maven --repository "$$work" --version "$(VERSION)" \
+				--expected-fingerprint "$$GPG_KEY_FINGERPRINT" --public-key-out "$$stage/maven-signing-public.asc"; \
+		else \
+			python3 scripts/release-artifacts.py sign-maven --repository "$$work" --version "$(VERSION)" \
+				--public-key-out "$$stage/maven-signing-public.asc"; \
+		fi; \
+		python3 scripts/release-artifacts.py archive-maven --source "$$work" --output "$$stage/synchro-maven-$(VERSION).zip" --version "$(VERSION)"; \
+		rm -rf "$$work"; \
+		mkdir -p "$$(dirname "$$final")"; \
+		mv "$$stage" "$$final"; \
+		trap - EXIT HUP INT TERM
+
+release-stage-npm: version-check
+	@test -n "$(VERSION)" && test "$(VERSION)" = "$(CURRENT_VERSION)" || { echo "VERSION=$(CURRENT_VERSION) is required" >&2; exit 1; }
+	@set -eu; \
+		test -z "$$(git status --porcelain --untracked-files=normal)" || { echo "release staging requires a clean worktree" >&2; exit 1; }; \
+		revision="$$(git rev-parse --verify HEAD)"; \
+		final="$(abspath $(RELEASE_PACKAGE_DIR))/npm-staged"; \
+		stage="$$final.tmp.$$$$"; \
+		trap 'rm -rf "$$stage"' EXIT HUP INT TERM; \
+		test ! -e "$$final" || { echo "npm component staging already exists: $$final" >&2; exit 1; }; \
+		mkdir -p "$$stage/npm"; \
+		(unset GPG_PRIVATE_KEY GPG_PASSPHRASE ORG_GRADLE_PROJECT_signingInMemoryKey ORG_GRADLE_PROJECT_signingInMemoryKeyPassword; \
+			cd clients/react-native && corepack enable >/dev/null 2>&1 && yarn install --immutable && yarn prepare && npm pack --ignore-scripts --silent --pack-destination "$$stage/npm"); \
+		test -f "$$stage/npm/trainstar-synchro-react-native-$(VERSION).tgz"; \
+		python3 scripts/release-artifacts.py package-metadata --output "$$stage/package-metadata.json" --source-commit "$$revision"; \
+		test -z "$$(git status --porcelain --untracked-files=normal)" && test "$$(git rev-parse --verify HEAD)" = "$$revision" || { echo "source changed during npm staging" >&2; exit 1; }; \
+		mkdir -p "$$(dirname "$$final")"; \
+		mv "$$stage" "$$final"; \
+		trap - EXIT HUP INT TERM
+
+release-stage-packages: version-check
+	@test -n "$(VERSION)" && test "$(VERSION)" = "$(CURRENT_VERSION)" || { echo "VERSION=$(CURRENT_VERSION) is required" >&2; exit 1; }
+	@set -eu; \
 		final="$(abspath $(RELEASE_PACKAGE_DIR))"; \
 		stage="$$final.tmp.$$$$"; \
 		trap 'rm -rf "$$stage"' EXIT HUP INT TERM; \
 		test ! -e "$$final" || { echo "package component staging already exists: $$final" >&2; exit 1; }; \
-		mkdir -p "$$stage/maven" "$$stage/npm" "$$stage/maven-repository"; \
-		(cd clients/kotlin && ANDROID_HOME="$(ANDROID_HOME)" ANDROID_SDK_ROOT="$(ANDROID_HOME)" \
-			JAVA_HOME="$(ANDROID_JAVA_HOME)" PATH="$(ANDROID_JAVA_HOME)/bin:$$PATH" \
-			SYNCHRO_RELEASE_MAVEN_REPOSITORY="$$stage/maven-repository" \
-			./gradlew -Pversion="$(VERSION)" :synchro:releaseBundle); \
-		python3 scripts/release-artifacts.py prepare-maven --repository "$$stage/maven-repository" --version "$(VERSION)"; \
-		python3 scripts/release-artifacts.py archive-maven --source "$$stage/maven-repository" --output "$$stage/maven/synchro-maven-$(VERSION).zip" --version "$(VERSION)"; \
-		rm -rf "$$stage/maven-repository"; \
-		(cd clients/react-native && corepack enable >/dev/null 2>&1 && yarn install --immutable && yarn prepare && npm pack --ignore-scripts --silent --pack-destination "$$stage/npm"); \
-		test -f "$$stage/npm/trainstar-synchro-react-native-$(VERSION).tgz"; \
-		python3 scripts/release-artifacts.py package-metadata --output "$$stage/package-metadata.json" --source-commit "$$revision"; \
-		test -z "$$(git status --porcelain --untracked-files=normal)" && test "$$(git rev-parse --verify HEAD)" = "$$revision" || { echo "source changed during release package staging" >&2; exit 1; }; \
+		mkdir -p "$$stage"; \
+		$(MAKE) --no-print-directory release-stage-maven-unsigned VERSION="$(VERSION)" RELEASE_PACKAGE_DIR="$$stage"; \
+		$(MAKE) --no-print-directory release-sign-maven VERSION="$(VERSION)" RELEASE_PACKAGE_DIR="$$stage"; \
+		$(MAKE) --no-print-directory release-stage-npm VERSION="$(VERSION)" RELEASE_PACKAGE_DIR="$$stage"; \
+		mv "$$stage/npm-staged/npm" "$$stage/npm"; \
+		mv "$$stage/npm-staged/package-metadata.json" "$$stage/package-metadata.json"; \
+		rm -rf "$$stage/npm-staged" "$$stage/maven-unsigned"; \
+		rm -f "$$stage/maven/maven-signing-public.asc"; \
 		mkdir -p "$$(dirname "$$final")"; \
 		mv "$$stage" "$$final"; \
 		trap - EXIT HUP INT TERM
@@ -1231,6 +1293,54 @@ ci-source-quality:
 	$(MAKE) test-rust-core
 	$(MAKE) test-rn-unit
 	$(MAKE) test-kotlin-unit
+
+# Fast real PostgreSQL 18 + Go adapter + focused black-box correctness smoke for pull requests.
+ci-pull-request-server-smoke:
+	$(MAKE) test-rust-pg
+	@set -eu; \
+		mkdir -p "$(CURDIR)/.ignore/r2/tmp"; \
+		state="$$(mktemp -d "$(CURDIR)/.ignore/r2/tmp/pr-server-smoke.XXXXXX")"; \
+		set -- LOCAL_POSTGRES_STATE_DIR="$$state" \
+			LOCAL_POSTGRES_PID_FILE="$$state/postgres.pid" \
+			LOCAL_POSTGRES_LOG_FILE="$$state/postgres.log" \
+			LOCAL_POSTGRES_URL_FILE="$$state/postgres.url" \
+			LOCAL_POSTGRES_ATTACH_ENV_FILE="$$state/attach.env"; \
+		cleanup() { \
+			status=$$?; \
+			trap - EXIT HUP INT TERM; \
+			$(MAKE) --no-print-directory local-postgres-stop "$$@" || { stop_status=$$?; test "$$status" -ne 0 || status=$$stop_status; }; \
+			if [ "$$status" -eq 0 ]; then rm -rf "$$state"; \
+			else echo "PR server smoke fixture logs retained at $$state" >&2; fi; \
+			exit "$$status"; \
+		}; \
+		trap 'cleanup "$$@"' EXIT; \
+		trap 'exit 129' HUP; \
+		trap 'exit 130' INT; \
+		trap 'exit 143' TERM; \
+		$(MAKE) --no-print-directory local-postgres-start "$$@"; \
+		adapter_url="$$(cat "$$state/postgres.url")"; \
+		$(MAKE) --no-print-directory test-adapter ADAPTER_TEST_URL="$$adapter_url"
+	$(MAKE) conformance-mod-download test-blackbox-components
+	@set -eu; \
+		cleanup_env=""; \
+		if [ -z "$${SYNCHRO_CONFORMANCE_ADAPTER_ARTIFACT:-}" ]; then \
+			test -x "$(CONFORMANCE_ADAPTER_ARTIFACT_DIR)/synchrod-pg" || $(MAKE) --no-print-directory conformance-adapter-artifact; \
+			test -x "$(CONFORMANCE_SEED_ARTIFACT)" || $(MAKE) --no-print-directory conformance-seed-artifact; \
+			test -f "$(CONFORMANCE_EXTENSION_ARTIFACT)/artifact-manifest.json" || $(MAKE) --no-print-directory conformance-pg18-extension-test-artifact; \
+			env_tmp="$$(mktemp -d "$(CURDIR)/.ignore/r2/tmp/pr-smoke-env.XXXXXX")"; \
+			cleanup_env="$$env_tmp"; \
+			trap 'rm -rf "$$cleanup_env"' EXIT HUP INT TERM; \
+			GITHUB_WORKSPACE="$(CURDIR)" RUNNER_TEMP="$$env_tmp" GITHUB_ENV="$$env_tmp/github.env" scripts/ci/configure-conformance-adapter.sh; \
+			set -a; . "$$env_tmp/github.env"; set +a; \
+		fi; \
+		for test_name in \
+			TestRealAtomicGroupAppliesAllOrNone \
+			TestRealWALRestoresSlotPositionAfterImmediateShutdown \
+			TestRealMutationControlScopeIsolation \
+			TestRealMutationControlChecksumCorrectness; do \
+			(cd conformance && GOFLAGS= GOWORK=off go run ./cmd/testresult suite -- go test -json ./blackbox/integration -count=1 -timeout=10m \
+				-run "^$${test_name}$$" -args --provision --install); \
+		done
 
 # The black-box suites read the stress seed and the update bundles from the environment.
 ci-candidate-server: export SOAK_SEED = 20260914
@@ -2540,7 +2650,9 @@ check-released-update-scripts:
 			target="$${script##*--}"; target="$${target%.sql}"; \
 			case "$$released" in \
 			*" $$target "*) ;; \
-			*) test "$$target" = "$(CURRENT_VERSION)" || { echo "update script targets a version that is neither released nor current: $$script" >&2; exit 1; }; continue ;; \
+			*) \
+				test "$$target" = "$(CURRENT_VERSION)" || { echo "update script targets a version that is neither released nor current: $$script" >&2; exit 1; }; \
+				git rev-parse -q --verify "refs/tags/v$$target^{commit}" >/dev/null || continue ;; \
 			esac; \
 			git rev-parse -q --verify "refs/tags/v$$target^{commit}" >/dev/null || { echo "release tag v$$target is missing. Fetch the release tags." >&2; exit 1; }; \
 			git cat-file -e "v$$target:$$script" 2>/dev/null || { echo "released update script is absent at v$$target: $$script" >&2; exit 1; }; \
@@ -2550,6 +2662,13 @@ check-released-update-scripts:
 		for version in $$origins; do \
 			set -- extensions/synchro-pg/sql/synchro_pg--*--"$$version".sql; \
 			test -f "$$1" || { echo "released update origin $$version has no update script" >&2; exit 1; }; \
+		done; \
+		for tag in $$(git tag --list 'v*'); do \
+			tag_ver="$${tag#v}"; \
+			for tagged_script in $$(git ls-tree --name-only "$$tag" -- extensions/synchro-pg/sql/ 2>/dev/null | grep -E "synchro_pg--.*--$${tag_ver}\.sql$$" || true); do \
+				test -f "$$tagged_script" || { echo "released update script from $$tag was deleted from working tree: $$tagged_script" >&2; exit 1; }; \
+				git show "$$tag:$$tagged_script" | cmp -s - "$$tagged_script" || { echo "released update script differs from $$tag: $$tagged_script" >&2; exit 1; }; \
+			done; \
 		done; \
 		test "$$checked" -gt 0 || { echo "no released update script was checked" >&2; exit 1; }; \
 		echo "$$checked released update scripts match their release tags"

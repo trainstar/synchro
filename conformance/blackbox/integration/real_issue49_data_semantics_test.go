@@ -823,6 +823,8 @@ func TestRealIssue49PortableSeedScopeContinuationAndTokenBindings(t *testing.T) 
 	}
 	committed = true
 
+	registeredControlClients := make([]string, 0, 2)
+
 	t.Run("assertion", func(t *testing.T) {
 		status, response := postConnect(t, ctx, harness.AdapterURL(), token, map[string]any{
 			"client_id":         "issue49-seeded-client",
@@ -837,6 +839,7 @@ func TestRealIssue49PortableSeedScopeContinuationAndTokenBindings(t *testing.T) 
 		if status != http.StatusOK {
 			t.Fatalf("seed receipt connect status = %d, want 200: %#v", status, response)
 		}
+		registeredControlClients = append(registeredControlClients, "issue49-seeded-client")
 		if cursor := issue49AddedScopeCursor(response, "cf:global"); cursor == "" {
 			t.Fatalf("valid seed receipt did not become a client-bound cursor: %#v", response)
 		}
@@ -859,6 +862,7 @@ func TestRealIssue49PortableSeedScopeContinuationAndTokenBindings(t *testing.T) 
 		if status != http.StatusOK {
 			t.Fatalf("forged seed receipt connect status = %d, want 200: %#v", status, response)
 		}
+		registeredControlClients = append(registeredControlClients, "issue49-forged-seed-client")
 		if cursor := issue49AddedScopeCursor(response, "cf:global"); cursor != "" {
 			t.Fatalf("forged seed receipt produced a cursor: %#v", response)
 		}
@@ -872,7 +876,7 @@ func TestRealIssue49PortableSeedScopeContinuationAndTokenBindings(t *testing.T) 
 	if boundary["position_kind"] != "transaction_end" || receiptLSN == "" || !reflect.DeepEqual(boundary, manifest["snapshot_boundary"]) {
 		t.Fatalf("portable seed receipt is not bound to the committed export boundary: %#v", boundary)
 	}
-	for _, controlClient := range []string{"issue49-seeded-client", "issue49-forged-seed-client"} {
+	for _, controlClient := range registeredControlClients {
 		if err := harness.Operator().ExpireRetentionClient(ctx, "diagnostic-user", controlClient); err != nil {
 			t.Fatalf("expire seed control client: %v", err)
 		}
@@ -920,8 +924,8 @@ func TestRealIssue49PortableSeedScopeContinuationAndTokenBindings(t *testing.T) 
 	if err := json.Unmarshal(compactionRaw, &compaction); err != nil {
 		t.Fatalf("decode held compaction: %v", err)
 	}
-	if compaction.DeactivatedClients != 2 || compaction.DeletedEntries <= 0 {
-		t.Fatalf("held compaction did not retire both controls and delete effects: %#v", compaction)
+	if compaction.DeactivatedClients != int64(len(registeredControlClients)) || compaction.DeletedEntries <= 0 {
+		t.Fatalf("held compaction did not retire registered controls and delete effects: %#v", compaction)
 	}
 	var floorKind, floorLSN, floorStream string
 	var floorAboveReceipt bool

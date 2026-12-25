@@ -1208,5 +1208,111 @@ class ReleaseArtifactsTests(unittest.TestCase):
                     ])
 
 
+    def test_sign_maven_and_cryptographic_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gnupg_a = root / "gnupg-a"
+            gnupg_b = root / "gnupg-b"
+            gnupg_a.mkdir(mode=0o700)
+            gnupg_b.mkdir(mode=0o700)
+            for home, identity in ((gnupg_a, "Synchro Test A <a@example.invalid>"), (gnupg_b, "Synchro Test B <b@example.invalid>")):
+                subprocess.run(
+                    ["gpg", "--homedir", str(home), "--batch", "--passphrase", "test-pass",
+                     "--quick-generate-key", identity, "default", "default", "never"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            priv_a = subprocess.run(
+                ["gpg", "--homedir", str(gnupg_a), "--batch", "--pinentry-mode", "loopback",
+                 "--passphrase", "test-pass", "--armor", "--export-secret-keys"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            pub_a_path = root / "pub-a.asc"
+            pub_b_path = root / "pub-b.asc"
+            for home, dest in ((gnupg_a, pub_a_path), (gnupg_b, pub_b_path)):
+                dest.write_text(
+                    subprocess.run(
+                        ["gpg", "--homedir", str(home), "--batch", "--armor", "--export"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout,
+                    encoding="utf-8",
+                )
+            fpr_a = release_artifacts.gpg_key_fingerprints(gnupg_a, "--list-keys")[0]
+            fpr_b = release_artifacts.gpg_key_fingerprints(gnupg_b, "--list-keys")[0]
+
+            repo = root / "maven-unsigned"
+            base_dir = repo / f"fit/trainstar/synchro/{VERSION}"
+            base_dir.mkdir(parents=True)
+            pom = (
+                "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">"
+                f"<groupId>fit.trainstar</groupId><artifactId>synchro</artifactId><version>{VERSION}</version>"
+                "<licenses><license><name>MIT</name><url>https://opensource.org/licenses/MIT</url></license></licenses>"
+                "<developers><developer><id>trainstar</id><name>Trainstar</name></developer></developers>"
+                "</project>"
+            )
+            (base_dir / f"synchro-{VERSION}.pom").write_text(pom, encoding="utf-8")
+            (base_dir / f"synchro-{VERSION}.aar").write_bytes(b"PK\x03\x04aar-payload")
+            (base_dir / f"synchro-{VERSION}-sources.jar").write_bytes(b"PK\x03\x04sources")
+            (base_dir / f"synchro-{VERSION}-javadoc.jar").write_bytes(b"PK\x03\x04javadoc")
+
+            signed_fpr = release_artifacts.sign_maven_repository(
+                repo, VERSION, priv_a, "test-pass", expected_fingerprint=fpr_a
+            )
+            self.assertEqual(signed_fpr, fpr_a)
+            archive = root / f"synchro-maven-{VERSION}.zip"
+            release_artifacts.archive_maven(repo, archive, VERSION)
+            verified_fpr = release_artifacts.verify_maven_archive_signatures(
+                archive, VERSION, pub_a_path, expected_fingerprint=fpr_a
+            )
+            self.assertEqual(verified_fpr, fpr_a)
+
+            with self.assertRaisesRegex(release_artifacts.ReleaseError, "fingerprint mismatch"):
+                release_artifacts.verify_maven_archive_signatures(
+                    archive, VERSION, pub_a_path, expected_fingerprint=fpr_b
+                )
+            with self.assertRaisesRegex(release_artifacts.ReleaseError, "cryptographic verification failed"):
+                release_artifacts.verify_maven_archive_signatures(archive, VERSION, pub_b_path)
+
+            tampered = root / f"synchro-maven-{VERSION}-tampered.zip"
+            with zipfile.ZipFile(archive) as source_zip, zipfile.ZipFile(tampered, "w") as out_zip:
+                for info in source_zip.infolist():
+                    data = source_zip.read(info.filename)
+                    if info.filename.endswith(".aar"):
+                        data = b"PK\x03\x04tampered-aar"
+                    elif info.filename.endswith(".aar.md5"):
+                        data = (hashlib.md5(b"PK\x03\x04tampered-aar").hexdigest() + "\n").encode("ascii")
+                    elif info.filename.endswith(".aar.sha1"):
+                        data = (hashlib.sha1(b"PK\x03\x04tampered-aar").hexdigest() + "\n").encode("ascii")
+                    out_zip.writestr(info, data)
+            with self.assertRaisesRegex(release_artifacts.ReleaseError, "cryptographic verification failed"):
+                release_artifacts.verify_maven_archive_signatures(tampered, VERSION, pub_a_path)
+
+    def test_release_workflow_isolates_gpg_signing_from_js_and_gradle(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("  sign-maven:\n", workflow)
+        self.assertIn("  build-maven-unsigned:\n", workflow)
+        self.assertIn("  build-npm:\n", workflow)
+        sign_job = workflow.split("  sign-maven:\n", 1)[1].split("\n  seal:\n", 1)[0]
+        self.assertIn("environment: release-signing", sign_job)
+        self.assertIn("GPG_PRIVATE_KEY", sign_job)
+        for forbidden in ("yarn", "npm", "gradlew", "setup-node", "setup-java", "make ", "go "):
+            self.assertNotIn(forbidden, sign_job)
+        before_sign = workflow.split("  sign-maven:\n", 1)[0]
+        after_sign = workflow.split("\n  seal:\n", 1)[1]
+        self.assertNotIn("GPG_PRIVATE_KEY", before_sign)
+        self.assertNotIn("GPG_PRIVATE_KEY", after_sign)
+        self.assertNotIn("environment: release-signing", before_sign)
+        self.assertNotIn("environment: release-signing", after_sign)
+        seal_job = after_sign.split("\n  package-", 1)[0]
+        self.assertIn("path: dist/release-components/maven-signed", seal_job)
+        self.assertIn("path: dist/release-components/npm-staged", seal_job)
+        self.assertIn("verify-maven-signatures", seal_job)
+
+
 if __name__ == "__main__":
     unittest.main()

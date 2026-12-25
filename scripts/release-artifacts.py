@@ -358,14 +358,19 @@ def validate_armored_signature(path: Path) -> None:
         raise ReleaseError(f"Maven detached signature armor is invalid: {path}")
 
 
-def validate_signed_maven_payloads(root: Path, version: str) -> list[str]:
+def validate_maven_payload_set(root: Path, version: str, *, require_signatures: bool) -> list[str]:
     files = regular_files(root)
     base, payloads = maven_payload_paths(version)
     names = set(files)
     for payload in payloads:
-        if payload not in names or payload + ".asc" not in names:
-            raise ReleaseError(f"Maven release bundle lacks payload or detached signature: {payload}")
-        validate_armored_signature(root / (payload + ".asc"))
+        if payload not in names:
+            raise ReleaseError(f"Maven release bundle lacks payload: {payload}")
+        if require_signatures:
+            if payload + ".asc" not in names:
+                raise ReleaseError(f"Maven release bundle lacks payload or detached signature: {payload}")
+            validate_armored_signature(root / (payload + ".asc"))
+        elif payload + ".asc" in names:
+            raise ReleaseError(f"unsigned Maven repository unexpectedly contains detached signature: {payload}.asc")
     try:
         pom = ElementTree.parse(root / f"{base}.pom").getroot()
     except (OSError, ElementTree.ParseError) as error:
@@ -389,6 +394,229 @@ def validate_signed_maven_payloads(root: Path, version: str) -> list[str]:
     if any(not name.startswith(artifact_root) or not version_file.fullmatch(name) for name in files):
         raise ReleaseError("Maven release bundle contains an unexpected coordinate entry")
     return files
+
+
+def validate_signed_maven_payloads(root: Path, version: str) -> list[str]:
+    return validate_maven_payload_set(root, version, require_signatures=True)
+
+
+def normalize_gpg_fingerprint(value: str) -> str:
+    cleaned = re.sub(r"\s+", "", value).upper()
+    if not re.fullmatch(r"[0-9A-F]{40}", cleaned):
+        raise ReleaseError("GPG signing key fingerprint must be 40 hexadecimal characters")
+    return cleaned
+
+
+def gpg_key_fingerprints(gnupg_home: Path, list_flag: str) -> list[str]:
+    result = subprocess.run(
+        ["gpg", "--homedir", str(gnupg_home), "--batch", "--with-colons", list_flag],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ReleaseError(f"listing GPG keys failed: {result.stderr.strip()}")
+    fingerprints: list[str] = []
+    for line in result.stdout.splitlines():
+        fields = line.split(":")
+        if fields and fields[0] == "fpr" and len(fields) > 9 and fields[9]:
+            fingerprints.append(fields[9].upper())
+    return fingerprints
+
+
+def verify_maven_signatures_in_home(
+    root: Path,
+    version: str,
+    gnupg_home: Path,
+    expected_fingerprint: str | None = None,
+) -> str:
+    expected = normalize_gpg_fingerprint(expected_fingerprint) if expected_fingerprint else None
+    fingerprints = gpg_key_fingerprints(gnupg_home, "--list-keys")
+    if not fingerprints:
+        raise ReleaseError("GPG public keyring contains no keys")
+    if expected and expected not in fingerprints:
+        raise ReleaseError(f"GPG signing key fingerprint mismatch: expected {expected}")
+    files = validate_signed_maven_payloads(root, version)
+    checksum_suffixes = (".md5", ".sha1", ".sha256", ".sha512")
+    signed_payloads = [
+        relative for relative in files
+        if not relative.endswith(checksum_suffixes) and not relative.endswith(".asc")
+    ]
+    verified_fingerprint = ""
+    for relative in signed_payloads:
+        sig_path = root / f"{relative}.asc"
+        if not sig_path.is_file():
+            raise ReleaseError(f"Maven release bundle lacks detached signature: {relative}.asc")
+        result = subprocess.run(
+            [
+                "gpg",
+                "--homedir", str(gnupg_home),
+                "--batch",
+                "--status-fd", "1",
+                "--verify",
+                str(sig_path),
+                str(root / relative),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ReleaseError(f"GPG cryptographic verification failed for {relative}")
+        validsig = [
+            line.split() for line in result.stdout.splitlines()
+            if line.startswith("[GNUPG:] VALIDSIG ")
+        ]
+        goodsig = any(line.startswith("[GNUPG:] GOODSIG ") for line in result.stdout.splitlines())
+        if not goodsig or len(validsig) != 1 or len(validsig[0]) < 3:
+            raise ReleaseError(f"GPG signature verification lacked VALIDSIG/GOODSIG for {relative}")
+        primary_fpr = validsig[0][-1].upper()
+        subkey_fpr = validsig[0][2].upper()
+        sig_fprs = {token for token in (subkey_fpr, primary_fpr) if re.fullmatch(r"[0-9A-F]{40}", token)}
+        if not sig_fprs:
+            raise ReleaseError(f"GPG signature verification reported no valid key fingerprint for {relative}")
+        if expected and expected not in sig_fprs:
+            raise ReleaseError(f"GPG signature for {relative} was not made by expected key {expected}")
+        signer_id = expected or primary_fpr
+        if not verified_fingerprint:
+            verified_fingerprint = signer_id
+        elif verified_fingerprint != signer_id:
+            raise ReleaseError(f"GPG signatures use inconsistent signer identities: {verified_fingerprint} vs {signer_id}")
+    return verified_fingerprint
+
+
+def sign_maven_repository(
+    root: Path,
+    version: str,
+    private_key: str,
+    passphrase: str,
+    expected_fingerprint: str | None = None,
+    public_key_out: Path | None = None,
+) -> str:
+    if not private_key.strip():
+        raise ReleaseError("GPG private key is required for Maven signing")
+    files = regular_files(root)
+    metadata_file = re.compile(r"^fit/trainstar/synchro/maven-metadata\.xml(?:\.(?:md5|sha1|sha256|sha512))?$")
+    for relative in files:
+        if metadata_file.fullmatch(relative):
+            (root / relative).unlink()
+    files = validate_maven_payload_set(root, version, require_signatures=False)
+    checksum_suffixes = (".md5", ".sha1", ".sha256", ".sha512")
+    payloads = [relative for relative in files if not relative.endswith(checksum_suffixes)]
+    with tempfile.TemporaryDirectory() as directory:
+        gnupg_home = Path(directory) / "gnupg"
+        gnupg_home.mkdir(mode=0o700)
+        imported = subprocess.run(
+            ["gpg", "--homedir", str(gnupg_home), "--batch", "--import"],
+            input=private_key,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if imported.returncode != 0:
+            raise ReleaseError("importing GPG signing key failed")
+        secret_fprs = gpg_key_fingerprints(gnupg_home, "--list-secret-keys")
+        if not secret_fprs:
+            raise ReleaseError("imported GPG material contains no secret key")
+        if expected_fingerprint:
+            target_fpr = normalize_gpg_fingerprint(expected_fingerprint)
+            if target_fpr not in secret_fprs:
+                raise ReleaseError(f"imported GPG secret key does not match expected fingerprint {target_fpr}")
+        else:
+            primary_secret_fprs = []
+            listed = subprocess.run(
+                ["gpg", "--homedir", str(gnupg_home), "--batch", "--with-colons", "--list-secret-keys"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expect_primary_fpr = False
+            for line in listed.stdout.splitlines():
+                fields = line.split(":")
+                if fields and fields[0] == "sec":
+                    expect_primary_fpr = True
+                elif expect_primary_fpr and fields and fields[0] == "fpr" and len(fields) > 9 and fields[9]:
+                    primary_secret_fprs.append(fields[9].upper())
+                    expect_primary_fpr = False
+            if len(primary_secret_fprs) != 1:
+                raise ReleaseError("multiple secret keys imported without --expected-fingerprint")
+            target_fpr = primary_secret_fprs[0]
+        for relative in payloads:
+            sig_path = root / f"{relative}.asc"
+            signed = subprocess.run(
+                [
+                    "gpg",
+                    "--homedir", str(gnupg_home),
+                    "--batch",
+                    "--yes",
+                    "--local-user", target_fpr,
+                    "--pinentry-mode", "loopback",
+                    "--passphrase-fd", "0",
+                    "--armor",
+                    "--detach-sign",
+                    "--output", str(sig_path),
+                    str(root / relative),
+                ],
+                input=passphrase + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if signed.returncode != 0:
+                raise ReleaseError(f"GPG signing failed for {relative}")
+        verified_fpr = verify_maven_signatures_in_home(root, version, gnupg_home, target_fpr)
+        if public_key_out is not None:
+            exported = subprocess.run(
+                ["gpg", "--homedir", str(gnupg_home), "--batch", "--armor", "--export", target_fpr],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if exported.returncode != 0 or not exported.stdout.strip():
+                raise ReleaseError("exporting GPG public key failed")
+            public_key_out.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(public_key_out, exported.stdout)
+    prepare_maven_repository(root, version)
+    return verified_fpr
+
+
+def verify_maven_archive_signatures(
+    archive_path: Path,
+    version: str,
+    public_key_path: Path,
+    expected_fingerprint: str | None = None,
+) -> str:
+    public_key = public_key_path.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "repo"
+        root.mkdir()
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                seen: set[str] = set()
+                for info in archive.infolist():
+                    relative = safe_relative(info.filename, "Maven archive path").as_posix()
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode) or info.is_dir() or relative in seen:
+                        raise ReleaseError("Maven archive contains a link, directory, or duplicate entry")
+                    seen.add(relative)
+                    destination = root / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(archive.read(info))
+        except (OSError, zipfile.BadZipFile) as error:
+            raise ReleaseError(f"Maven archive is invalid: {error}") from error
+        maven_repository_files(root, version)
+        gnupg_home = Path(directory) / "gnupg"
+        gnupg_home.mkdir(mode=0o700)
+        imported = subprocess.run(
+            ["gpg", "--homedir", str(gnupg_home), "--batch", "--import"],
+            input=public_key,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if imported.returncode != 0:
+            raise ReleaseError("importing GPG public key failed")
+        return verify_maven_signatures_in_home(root, version, gnupg_home, expected_fingerprint)
 
 
 def prepare_maven_repository(root: Path, version: str) -> None:
@@ -997,6 +1225,18 @@ def main() -> int:
     prepare_maven = subparsers.add_parser("prepare-maven")
     prepare_maven.add_argument("--repository", type=Path, required=True)
     prepare_maven.add_argument("--version", required=True)
+    sign_maven = subparsers.add_parser("sign-maven")
+    sign_maven.add_argument("--repository", type=Path, required=True)
+    sign_maven.add_argument("--version", required=True)
+    sign_maven.add_argument("--key-env", default="GPG_PRIVATE_KEY")
+    sign_maven.add_argument("--passphrase-env", default="GPG_PASSPHRASE")
+    sign_maven.add_argument("--expected-fingerprint")
+    sign_maven.add_argument("--public-key-out", type=Path)
+    verify_maven_sigs = subparsers.add_parser("verify-maven-signatures")
+    verify_maven_sigs.add_argument("--archive", type=Path, required=True)
+    verify_maven_sigs.add_argument("--version", required=True)
+    verify_maven_sigs.add_argument("--public-key", type=Path, required=True)
+    verify_maven_sigs.add_argument("--expected-fingerprint")
     metadata = subparsers.add_parser("server-metadata")
     metadata.add_argument("--output", type=Path, required=True)
     metadata.add_argument("--source-commit", required=True)
@@ -1053,6 +1293,26 @@ def main() -> int:
             archive_maven(args.source, args.output, args.version)
         elif args.command == "prepare-maven":
             prepare_maven_repository(args.repository, args.version)
+        elif args.command == "sign-maven":
+            private_key = os.environ.get(args.key_env, "")
+            passphrase = os.environ.get(args.passphrase_env, "")
+            fingerprint = sign_maven_repository(
+                args.repository,
+                args.version,
+                private_key,
+                passphrase,
+                expected_fingerprint=args.expected_fingerprint,
+                public_key_out=args.public_key_out,
+            )
+            print(fingerprint)
+        elif args.command == "verify-maven-signatures":
+            fingerprint = verify_maven_archive_signatures(
+                args.archive,
+                args.version,
+                args.public_key,
+                expected_fingerprint=args.expected_fingerprint,
+            )
+            print(fingerprint)
         elif args.command == "server-metadata":
             binaries = []
             for value in args.binary:
