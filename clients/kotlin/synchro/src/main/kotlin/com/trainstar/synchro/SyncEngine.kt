@@ -1079,7 +1079,51 @@ internal class SyncEngine(
                 }
                 attempt = restartScopeRebuild(scopeId)
                 nextReplayRequestJSON = null
+            } catch (e: SynchroError.ServerError) {
+                if (e.status == 400 && attempt.cursor == null) {
+                    if (reconcileRevokedScopeDuringRebuild(scopeId)) {
+                        return
+                    }
+                }
+                throw e
             }
+        }
+    }
+
+    private suspend fun reconcileRevokedScopeDuringRebuild(scopeId: String): Boolean {
+        val (currentScopeSetVersion, scopes) = database.readTransaction { db ->
+            SynchroMeta.getInt64(db, MetaKey.SCOPE_SET_VERSION) to
+                SynchroMeta.getAllScopes(db).associate { scope ->
+                    scope.scopeID to ScopeCursorRef(cursor = scope.cursor)
+                }
+        }
+        if (scopeId !in scopes) {
+            return true
+        }
+        val request = PullRequest(
+            clientID = clientID,
+            clientGeneration = clientGeneration,
+            schema = SchemaRef(version = schemaVersion, hash = schemaHash),
+            scopeSetVersion = currentScopeSetVersion,
+            scopes = scopes,
+            limit = config.effectivePullPageSize,
+        )
+        val requestJSON = httpClient.pullRequestJSON(request)
+        val response = httpClient.pullExact(request, requestJSON)
+        response.validate(scopes.keys, request.scopeSetVersion)
+        pullProcessor.applyScopeChangesResolvingBackoff(
+            changes = response.changes,
+            syncedTables = syncedTables,
+            scopeCursors = response.scopeCursors,
+            checksums = response.checksums,
+            schemaHash = schemaHash,
+            scopeUpdates = response.scopeUpdates,
+            scopeSetVersion = response.scopeSetVersion,
+            rebuildScopes = response.rebuild.toSet(),
+            requestJSON = requestJSON,
+        )
+        return database.readTransaction { db ->
+            SynchroMeta.getScope(db, scopeId) == null
         }
     }
 
@@ -1171,7 +1215,12 @@ internal class SyncEngine(
                         throw SynchroError.InvalidResponse("unsupported schema response regresses client generation")
                     }
                     SynchroMeta.setInt64(db, MetaKey.CLIENT_GENERATION, response.clientGeneration)
+                    SynchroMeta.clearSeedReceipts(db)
+                    for (removedScopeId in response.scopes.remove) {
+                        SynchroMeta.deleteScope(db, removedScopeId)
+                    }
                 }
+                clientGeneration = response.clientGeneration
                 throw SynchroError.UnsupportedSchema(reason)
             }
         }

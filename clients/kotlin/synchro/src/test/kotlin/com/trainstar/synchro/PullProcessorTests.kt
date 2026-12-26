@@ -2302,4 +2302,70 @@ class PullProcessorTests {
         assertNull(db.queryOne("SELECT id FROM typed_orders WHERE id = ?", arrayOf("typed-invalid")))
     }
 
+    @Test
+    fun testRowlessDeletePreservesChecksumOnlyForMatchingServerVersion() {
+        val (db, pullProcessor) = makeTestEnv()
+        val scopeID = "orders:user1"
+        val matchingID = "rowless-delete-match"
+        val advancedID = "rowless-delete-advance"
+        val matchingVersion = "server-v10"
+        val matchingChecksum = ChecksumObject("sha256", 1, "hex", "a".repeat(64))
+        val priorChecksum = ChecksumObject("sha256", 1, "hex", "b".repeat(64))
+
+        installCanonicalScopeRow(
+            db,
+            pullProcessor,
+            scopeID,
+            matchingID,
+            shipAddress = "matching",
+            serverVersion = matchingVersion,
+        )
+        installCanonicalScopeRow(
+            db,
+            pullProcessor,
+            scopeID,
+            advancedID,
+            shipAddress = "advanced",
+            serverVersion = "server-v1",
+        )
+        db.writeSyncLockedTransaction { conn ->
+            SynchroMeta.upsertRowVersion(conn, "orders", matchingID, matchingVersion, matchingChecksum)
+            SynchroMeta.upsertRowVersion(conn, "orders", advancedID, "server-v1", priorChecksum)
+        }
+
+        val matchingDelete = ChangeRecord(
+            scope = scopeID,
+            table = localTestTable.tableID,
+            op = Operation.DELETE,
+            pk = buildJsonObject { put("id", matchingID) },
+            row = null,
+            rowChecksum = null,
+            serverVersion = matchingVersion,
+        )
+        val advancedDelete = ChangeRecord(
+            scope = scopeID,
+            table = localTestTable.tableID,
+            op = Operation.DELETE,
+            pk = buildJsonObject { put("id", advancedID) },
+            row = null,
+            rowChecksum = null,
+            serverVersion = "server-v2",
+        )
+
+        pullProcessor.applyScopeChanges(
+            changes = listOf(matchingDelete, advancedDelete),
+            syncedTables = listOf(localTestTable),
+            scopeCursors = emptyMap(),
+            checksums = null,
+            schemaHash = PROTOCOL_TEST_SCHEMA_HASH,
+        )
+
+        val matchingMeta = db.readTransaction { SynchroMeta.getRowVersionWithChecksum(it, "orders", matchingID) }
+        val advancedMeta = db.readTransaction { SynchroMeta.getRowVersionWithChecksum(it, "orders", advancedID) }
+        assertEquals(matchingVersion, matchingMeta?.serverVersion)
+        assertEquals(matchingChecksum, matchingMeta?.rowChecksum)
+        assertEquals("server-v2", advancedMeta?.serverVersion)
+        assertNull(advancedMeta?.rowChecksum)
+    }
+
 }

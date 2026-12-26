@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1218,6 +1219,185 @@ func TestRealWALFoldPreservesOrderedImages(t *testing.T) {
 		}
 		if currentRows != 0 {
 			t.Fatal("typed fold retained a row after its hard delete")
+		}
+	})
+
+	t.Run("unchanged-toast-bytea-and-array-preserve-bytes", func(t *testing.T) {
+		if _, err := admin.ExecContext(ctx, `
+			CREATE TABLE public.cf_toast_bytes_arrays (
+				id UUID PRIMARY KEY,
+				owner_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				blob BYTEA NOT NULL,
+				tags TEXT[] NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+				deleted_at TIMESTAMPTZ
+			);
+			ALTER TABLE public.cf_toast_bytes_arrays ALTER COLUMN blob SET STORAGE EXTERNAL;
+			ALTER TABLE public.cf_toast_bytes_arrays ALTER COLUMN tags SET STORAGE EXTERNAL;
+			GRANT SELECT, INSERT, UPDATE ON TABLE public.cf_toast_bytes_arrays TO synchro_owner;
+			GRANT SELECT ON TABLE public.cf_toast_bytes_arrays TO synchro_worker;
+			ALTER TABLE public.cf_toast_bytes_arrays ENABLE ROW LEVEL SECURITY;
+			CREATE POLICY synchro_owner_all ON public.cf_toast_bytes_arrays
+				AS PERMISSIVE FOR ALL TO synchro_owner USING (true) WITH CHECK (true);
+			SELECT synchro.synchro_prepare_projection_view(
+				'public.cf_toast_bytes_arrays',
+				'cf_toast_bytes_arrays',
+				ARRAY['owner_id']
+			);
+			CREATE OR REPLACE FUNCTION public.cf_toast_bytes_arrays_scopes(p_key uuid)
+			RETURNS SETOF text
+			LANGUAGE sql STABLE SECURITY INVOKER
+			SET search_path = pg_catalog, synchro
+			BEGIN ATOMIC
+				SELECT 'user:diagnostic-user'::text;
+			END;
+			REVOKE ALL ON FUNCTION public.cf_toast_bytes_arrays_scopes(uuid) FROM PUBLIC;
+			GRANT EXECUTE ON FUNCTION public.cf_toast_bytes_arrays_scopes(uuid) TO synchro_owner, synchro_worker;
+			SELECT synchro.synchro_register_table(
+				'public.cf_toast_bytes_arrays',
+				'public.cf_toast_bytes_arrays_scopes',
+				'single_scope',
+				'id', 'updated_at', 'deleted_at', 'enabled'
+			);
+		`); err != nil {
+			t.Fatalf("setup bytea/array toast fixture: %v", err)
+		}
+		if err := func() error {
+			var lastErr error
+			deadline := time.Now().Add(30 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, lastErr = fetchRealSchemaTableReference(ctx, harness.AdapterURL(), "cf_toast_bytes_arrays"); lastErr == nil {
+					return nil
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			return lastErr
+		}(); err != nil {
+			t.Fatalf("activate bytea/array toast registry: %v; %s", err, harness.FailureDiagnostics())
+		}
+
+		// Build incompressible binary payload (>10 KB) with non-UTF8 bytes (0x00..0xff)
+		// and a >10 KB text[] array so PostgreSQL stores both externally in TOAST.
+		rawBytes := make([]byte, 12*1024)
+		for i := range rawBytes {
+			h := sha256.Sum256([]byte(fmt.Sprintf("bytea-toast-%d", i/32)))
+			rawBytes[i] = h[i%32]
+		}
+		rawBytes[0] = 0x00
+		rawBytes[1] = 0xff
+		rawBytes[2] = 0xde
+		rawBytes[3] = 0xad
+		expectedBase64 := base64.RawURLEncoding.EncodeToString(rawBytes)
+
+		tags := make([]string, 320)
+		for i := range tags {
+			tags[i] = fmt.Sprintf("tag-%04d-%x", i, sha256.Sum256([]byte(fmt.Sprintf("arr-%d", i))))
+		}
+		expectedTagsJSON, err := json.Marshal(tags)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rowID := "00000000-0000-4000-8d11-000000000039"
+		if _, err := admin.ExecContext(ctx, `
+			INSERT INTO public.cf_toast_bytes_arrays (id, owner_id, title, blob, tags)
+			VALUES ($1, 'diagnostic-user', 'v1', $2, $3)`,
+			rowID, rawBytes, tags,
+		); err != nil {
+			t.Fatalf("insert bytea/array toast row: %v", err)
+		}
+		var externalBoth bool
+		if err := admin.QueryRowContext(ctx, `
+			SELECT pg_column_size(blob) > current_setting('block_size')::integer
+			       AND pg_column_size(tags) > current_setting('block_size')::integer
+			FROM public.cf_toast_bytes_arrays WHERE id = $1`, rowID,
+		).Scan(&externalBoth); err != nil || !externalBoth {
+			t.Fatalf("bytea/array fixture not externally toasted: external=%t err=%v", externalBoth, err)
+		}
+		witnessInit := "00000000-0000-4000-8d11-000000000301"
+		if err := harness.Source().ExecContext(ctx,
+			"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, 'diagnostic-user', 'toast-witness-v1')",
+			witnessInit,
+		); err != nil {
+			t.Fatal(err)
+		}
+		waitForRealWALRecords(t, ctx, harness, "cf_items", witnessInit)
+
+		blobField := loadRealProtocolFieldID(t, ctx, harness, "cf_toast_bytes_arrays", "blob")
+		tagsField := loadRealProtocolFieldID(t, ctx, harness, "cf_toast_bytes_arrays", "tags")
+		titleField := loadRealProtocolFieldID(t, ctx, harness, "cf_toast_bytes_arrays", "title")
+
+		// Perform 3 separate cross-transaction updates touching ONLY title so WAL emits
+		// TupleValue::Unchanged for both blob (bytea) and tags (text[]).
+		for step := 2; step <= 4; step++ {
+			title := fmt.Sprintf("v%d", step)
+			if _, err := admin.ExecContext(ctx,
+				"UPDATE public.cf_toast_bytes_arrays SET title = $2, updated_at = now() WHERE id = $1",
+				rowID, title,
+			); err != nil {
+				t.Fatalf("unchanged-toast update %s: %v", title, err)
+			}
+			witness := fmt.Sprintf("00000000-0000-4000-8d11-0000000003%02d", step)
+			if err := harness.Source().ExecContext(ctx,
+				"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, 'diagnostic-user', $2)",
+				witness, "toast-witness-"+title,
+			); err != nil {
+				t.Fatal(err)
+			}
+			waitForRealWALRecords(t, ctx, harness, "cf_items", witness)
+
+			var gotTitle, gotBlob, gotTags string
+			if err := admin.QueryRowContext(ctx, `
+				SELECT row_data->>$2, row_data->>$3, row_data->>$4
+				FROM synchro.sync_captured_rows
+				WHERE record_id = $1`,
+				rowID, titleField, blobField, tagsField,
+			).Scan(&gotTitle, &gotBlob, &gotTags); err != nil {
+				t.Fatalf("read captured bytea/array row after %s: %v", title, err)
+			}
+			if gotTitle != title {
+				t.Fatalf("step %s: got title %q, want %q", title, gotTitle, title)
+			}
+			if gotBlob != expectedBase64 {
+				t.Fatalf("step %s: unchanged TOAST bytea corrupted (got len=%d want len=%d)", title, len(gotBlob), len(expectedBase64))
+			}
+			if gotTags != string(expectedTagsJSON) {
+				t.Fatalf("step %s: unchanged TOAST text[] corrupted (got len=%d want len=%d)", title, len(gotTags), len(expectedTagsJSON))
+			}
+		}
+
+		// Also verify replacing blob and tags with new values after unchanged updates captures cleanly.
+		newBytes := []byte{0x01, 0x02, 0xfe, 0xff}
+		newTags := []string{"final-tag"}
+		if _, err := admin.ExecContext(ctx,
+			"UPDATE public.cf_toast_bytes_arrays SET title = 'v5', blob = $2, tags = $3, updated_at = now() WHERE id = $1",
+			rowID, newBytes, newTags,
+		); err != nil {
+			t.Fatalf("update bytea/array values: %v", err)
+		}
+		witnessFinal := "00000000-0000-4000-8d11-000000000399"
+		if err := harness.Source().ExecContext(ctx,
+			"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, 'diagnostic-user', 'toast-witness-v5')",
+			witnessFinal,
+		); err != nil {
+			t.Fatal(err)
+		}
+		waitForRealWALRecords(t, ctx, harness, "cf_items", witnessFinal)
+		var finalBlob, finalTags string
+		if err := admin.QueryRowContext(ctx, `
+			SELECT row_data->>$2, row_data->>$3
+			FROM synchro.sync_captured_rows
+			WHERE record_id = $1`,
+			rowID, blobField, tagsField,
+		).Scan(&finalBlob, &finalTags); err != nil {
+			t.Fatalf("read final bytea/array row: %v", err)
+		}
+		if finalBlob != base64.RawURLEncoding.EncodeToString(newBytes) {
+			t.Fatalf("updated bytea mismatch: got %q", finalBlob)
+		}
+		if finalTags != `["final-tag"]` {
+			t.Fatalf("updated text[] mismatch: got %q", finalTags)
 		}
 	})
 

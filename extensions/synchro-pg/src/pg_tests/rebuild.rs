@@ -529,3 +529,159 @@
         );
         assert_eq!(response["error"]["current_client_generation"], 1);
     }
+
+    #[pg_test]
+    fn test_rebuild_revoked_scope_blocks_before_reconcile() {
+        setup_test_tables();
+        Spi::run("SELECT synchro.synchro_grant_user_scope('u1', 'team:secret')").unwrap();
+        connect_client(
+            "u1",
+            json!({
+                "client_id": "c1",
+                "platform": "ios",
+                "app_version": "1.0.0",
+                "protocol_version": 3,
+                "schema": { "version": 0, "hash": "" },
+                "scope_set_version": 0,
+                "known_scopes": {}
+            }),
+        );
+
+        for (id, name) in [
+            ("41414141-4141-4141-4141-414141414141", "Secret One"),
+            ("42424242-4242-4242-4242-424242424242", "Secret Two"),
+        ] {
+            Spi::run_with_args(
+                "INSERT INTO test_products (id, name, price) VALUES ($1::uuid, $2, 10)",
+                &[id.into(), name.into()],
+            )
+            .unwrap();
+            insert_edge("test_products", id, "team:secret");
+            insert_changelog("team:secret", "test_products", id, 1);
+        }
+
+        let (schema_version, schema_hash) = latest_schema_ref();
+        let active_rebuild_id = test_uuid("rebuild-revoked-active");
+        let page0: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_rebuild($1, $2::jsonb)",
+            &[
+                "u1".into(),
+                json!({
+                    "client_id": "c1",
+                    "client_generation": 1,
+                    "schema": { "version": schema_version, "hash": schema_hash },
+                    "scope": "team:secret",
+                    "rebuild_id": active_rebuild_id,
+                    "cursor": null,
+                    "limit": 1
+                })
+                .to_string()
+                .into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(page0.0["has_more"].as_bool(), Some(true), "{}", page0.0);
+        let continuation_cursor = page0.0["cursor"]
+            .as_str()
+            .expect("page0 continuation cursor")
+            .to_string();
+
+        // Revoke authoritative access without connecting or pulling first.
+        Spi::run("SELECT synchro.synchro_revoke_user_scope('u1', 'team:secret')").unwrap();
+
+        // Fresh rebuild must reject with invalid_request and stage no session.
+        let fresh_rebuild_id = test_uuid("rebuild-revoked-fresh");
+        let fresh: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_rebuild($1, $2::jsonb)",
+            &[
+                "u1".into(),
+                json!({
+                    "client_id": "c1",
+                    "client_generation": 1,
+                    "schema": { "version": schema_version, "hash": schema_hash },
+                    "scope": "team:secret",
+                    "rebuild_id": fresh_rebuild_id,
+                    "cursor": null,
+                    "limit": 1
+                })
+                .to_string()
+                .into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fresh.0["error"]["code"].as_str(),
+            Some("invalid_request"),
+            "{}",
+            fresh.0
+        );
+        let fresh_sessions: i64 = Spi::get_one_with_args(
+            "SELECT count(*) FROM sync_rebuild_sessions WHERE rebuild_id = $1::uuid",
+            &[fresh_rebuild_id.into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fresh_sessions, 0);
+
+        // Continuation of the active session must fail with rebuild_restart_required and leak no rows.
+        let cont: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_rebuild($1, $2::jsonb)",
+            &[
+                "u1".into(),
+                json!({
+                    "client_id": "c1",
+                    "client_generation": 1,
+                    "schema": { "version": schema_version, "hash": schema_hash },
+                    "scope": "team:secret",
+                    "rebuild_id": active_rebuild_id,
+                    "cursor": continuation_cursor,
+                    "limit": 1
+                })
+                .to_string()
+                .into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            cont.0["error"]["code"].as_str(),
+            Some("rebuild_restart_required"),
+            "{}",
+            cont.0
+        );
+        assert_eq!(cont.0["error"]["scope_id"].as_str(), Some("team:secret"));
+        assert_eq!(cont.0["error"]["retryable"].as_bool(), Some(false));
+        assert!(cont.0.get("records").is_none());
+        assert!(cont.0.get("cursor").is_none());
+        assert!(cont.0.get("checksum").is_none());
+
+        // Retrying cached page 0 for the revoked session must also fail without leaking rows.
+        let retry_page0: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_rebuild($1, $2::jsonb)",
+            &[
+                "u1".into(),
+                json!({
+                    "client_id": "c1",
+                    "client_generation": 1,
+                    "schema": { "version": schema_version, "hash": schema_hash },
+                    "scope": "team:secret",
+                    "rebuild_id": active_rebuild_id,
+                    "cursor": null,
+                    "limit": 1
+                })
+                .to_string()
+                .into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            retry_page0.0["error"]["code"].as_str(),
+            Some("rebuild_restart_required"),
+            "{}",
+            retry_page0.0
+        );
+        assert!(retry_page0.0.get("records").is_none());
+    }

@@ -798,3 +798,162 @@
         assert_eq!(key_rule_lock(part_b, &["code"]), NoKeyUpdate);
         assert_eq!(key_rule_lock(part_b1, &["code"]), NoKeyUpdate);
     }
+
+    #[pg_test]
+    fn push_native_json_sql_null_vs_json_null() {
+        setup_test_tables();
+        Spi::run(
+            "CREATE TABLE IF NOT EXISTS test_native_json_docs (
+                 id UUID PRIMARY KEY,
+                 owner_id TEXT NOT NULL DEFAULT current_setting('synchro.user_id', true),
+                 jb JSONB,
+                 j JSON,
+                 tags TEXT[],
+                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 deleted_at TIMESTAMPTZ
+             );
+             SELECT synchro.synchro_prepare_projection_view(
+                 'public.test_native_json_docs',
+                 'test_native_json_docs',
+                 ARRAY['owner_id']
+             );
+             SELECT tests.register_test_table(
+                 'test_native_json_docs',
+                 $$SELECT 'user:' || (owner_id #>> '{}')
+                   FROM synchro_projection.test_native_json_docs
+                  WHERE record_id = p_key::text$$,
+                 'single_scope',
+                 'id', 'updated_at', 'deleted_at', 'enabled'
+             )",
+        )
+        .expect("create and register native json test table");
+        activate_pending_registry_for_test();
+
+        let user_id = "native-json-user";
+        let client_id = "native-json-client";
+        let record_id = "92000000-0000-4000-8000-000000000001";
+        register_client(user_id, client_id);
+
+        // 1. Insert JSON document null into both jsonb and json columns (plus a PG text[] array).
+        let insert_resp = push_client(
+            user_id,
+            client_id,
+            "native-json-insert-doc-null",
+            vec![push_mutation(
+                (user_id, client_id),
+                "native-json-insert-doc-null",
+                "test_native_json_docs",
+                "insert",
+                record_id,
+                None,
+                Some(&[
+                    ("jb", json!("null")),
+                    ("j", json!("null")),
+                    ("tags", json!("[\"alpha\",\"beta\"]")),
+                ]),
+            )],
+        );
+        let outcome = &insert_resp.json["accepted"][0];
+        assert_eq!(outcome["status"], "applied", "{}", insert_resp.json);
+        let mut version = outcome["server_version"]
+            .as_str()
+            .expect("insert version")
+            .to_string();
+        assert_eq!(
+            outcome["server_row"][field_id("test_native_json_docs", "jb")],
+            json!("null")
+        );
+        assert_eq!(
+            outcome["server_row"][field_id("test_native_json_docs", "j")],
+            json!("null")
+        );
+        let row: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT jsonb_build_object(
+                 'jb_is_null', jb IS NULL,
+                 'jb_typeof', jsonb_typeof(jb),
+                 'j_is_null', j IS NULL,
+                 'j_text', j::text,
+                 'tags', tags
+             )
+             FROM public.test_native_json_docs
+             WHERE id = $1::uuid",
+            &[record_id.into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.0["jb_is_null"].as_bool(), Some(false));
+        assert_eq!(row.0["jb_typeof"].as_str(), Some("null"));
+        assert_eq!(row.0["j_is_null"].as_bool(), Some(false));
+        assert_eq!(row.0["j_text"].as_str(), Some("null"));
+        assert_eq!(row.0["tags"], json!(["alpha", "beta"]));
+
+        // 2. Update both columns to SQL NULL.
+        let update_sql_null = push_client(
+            user_id,
+            client_id,
+            "native-json-update-sql-null",
+            vec![push_mutation(
+                (user_id, client_id),
+                "native-json-update-sql-null",
+                "test_native_json_docs",
+                "update",
+                record_id,
+                Some(&version),
+                Some(&[("jb", serde_json::Value::Null), ("j", serde_json::Value::Null)]),
+            )],
+        );
+        let outcome = &update_sql_null.json["accepted"][0];
+        assert_eq!(outcome["status"], "applied", "{}", update_sql_null.json);
+        version = outcome["server_version"].as_str().unwrap().to_string();
+        assert!(outcome["server_row"][field_id("test_native_json_docs", "jb")].is_null());
+        assert!(outcome["server_row"][field_id("test_native_json_docs", "j")].is_null());
+        let both_sql_null: Option<bool> = Spi::get_one_with_args(
+            "SELECT jb IS NULL AND j IS NULL FROM public.test_native_json_docs WHERE id = $1::uuid",
+            &[record_id.into()],
+        )
+        .unwrap();
+        assert_eq!(both_sql_null, Some(true));
+
+        // 3. Update back to JSON document null vs JSON string "null".
+        let update_doc_and_str = push_client(
+            user_id,
+            client_id,
+            "native-json-update-doc-and-str",
+            vec![push_mutation(
+                (user_id, client_id),
+                "native-json-update-doc-and-str",
+                "test_native_json_docs",
+                "update",
+                record_id,
+                Some(&version),
+                Some(&[("jb", json!("null")), ("j", json!("\"null\""))]),
+            )],
+        );
+        let outcome = &update_doc_and_str.json["accepted"][0];
+        assert_eq!(outcome["status"], "applied", "{}", update_doc_and_str.json);
+        assert_eq!(
+            outcome["server_row"][field_id("test_native_json_docs", "jb")],
+            json!("null")
+        );
+        assert_eq!(
+            outcome["server_row"][field_id("test_native_json_docs", "j")],
+            json!("\"null\"")
+        );
+        let stored: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT jsonb_build_object(
+                 'jb_is_null', jb IS NULL,
+                 'jb_typeof', jsonb_typeof(jb),
+                 'j_is_null', j IS NULL,
+                 'j_text', j::text
+             )
+             FROM public.test_native_json_docs
+             WHERE id = $1::uuid",
+            &[record_id.into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.0["jb_is_null"].as_bool(), Some(false));
+        assert_eq!(stored.0["jb_typeof"].as_str(), Some("null"));
+        assert_eq!(stored.0["j_is_null"].as_bool(), Some(false));
+        assert_eq!(stored.0["j_text"].as_str(), Some("\"null\""));
+    }

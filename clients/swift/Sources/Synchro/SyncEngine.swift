@@ -1276,7 +1276,68 @@ final class SyncEngine: @unchecked Sendable {
                 }
                 attempt = try restartScopeRebuild(scopeID: scopeID)
                 replayRequestBody = nil
+            } catch let error as SynchroError {
+                let isInvalidRequest: Bool
+                switch error {
+                case .protocolError(status: 400, code: .invalidRequest, _),
+                     .serverError(status: 400, _):
+                    isInvalidRequest = true
+                default:
+                    isInvalidRequest = false
+                }
+                if isInvalidRequest, attempt.cursor == nil {
+                    let removed = try await reconcileRevokedScopeDuringRebuild(scopeID: scopeID)
+                    if removed {
+                        return
+                    }
+                }
+                throw error
             }
+        }
+    }
+
+    private func reconcileRevokedScopeDuringRebuild(scopeID: String) async throws -> Bool {
+        let localState = try database.readTransaction { db in
+            (
+                scopeSetVersion: try SynchroMeta.getInt64(db, key: .scopeSetVersion),
+                scopes: Dictionary(
+                    uniqueKeysWithValues: try SynchroMeta.getAllScopes(db).map { scope in
+                        (scope.scopeID, ScopeCursorRef(cursor: scope.cursor))
+                    }
+                )
+            )
+        }
+        guard localState.scopes[scopeID] != nil else {
+            return true
+        }
+        let request = PullRequest(
+            clientID: clientID,
+            clientGeneration: clientGeneration,
+            schema: SchemaRef(version: schemaVersion, hash: schemaHash),
+            scopeSetVersion: localState.scopeSetVersion,
+            scopes: localState.scopes,
+            limit: config.pullPageSize
+        )
+        let requestBody = try httpClient.pullRequestBody(request)
+        let requestJSON = try exactRequestJSON(requestBody)
+        let response = try await httpClient.pull(request: request, requestBody: requestBody)
+        try response.validate(
+            activeScopes: Set(localState.scopes.keys),
+            requestScopeSetVersion: request.scopeSetVersion
+        )
+        try pullProcessor.applyScopeChanges(
+            changes: response.changes,
+            syncedTables: syncedTables,
+            scopeCursors: response.scopeCursors,
+            checksums: response.checksums,
+            schemaHash: schemaHash,
+            scopeUpdates: response.scopeUpdates,
+            scopeSetVersion: response.scopeSetVersion,
+            rebuildScopes: Set(response.rebuild),
+            completedPullRequestJSON: requestJSON
+        )
+        return try database.readTransaction { db in
+            try SynchroMeta.getScope(db, scopeID: scopeID) == nil
         }
     }
 
@@ -1338,6 +1399,20 @@ final class SyncEngine: @unchecked Sendable {
             guard let reason = response.schema.reason else {
                 throw SynchroError.invalidResponse(message: "unsupported schema action has no reason")
             }
+            try database.writeTransaction { db in
+                let existingGeneration = try SynchroMeta.getInt64(db, key: .clientGeneration)
+                if existingGeneration > response.clientGeneration {
+                    throw SynchroError.invalidResponse(message: "unsupported schema response regresses client generation")
+                }
+                try SynchroMeta.setInt64(db, key: .clientGeneration, value: response.clientGeneration)
+                for receiptScopeID in try SynchroMeta.getSeedReceipts(db).keys {
+                    try SynchroMeta.deleteSeedReceipt(db, scopeID: receiptScopeID)
+                }
+                for removedScopeID in response.scopes.remove {
+                    try SynchroMeta.deleteScope(db, scopeID: removedScopeID)
+                }
+            }
+            clientGeneration = response.clientGeneration
             let failure = SyncFailure(
                 operation: .schema,
                 code: .unsupportedSchema,

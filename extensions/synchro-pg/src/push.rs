@@ -2855,6 +2855,7 @@ fn sql_wire_value(field: &FieldRegistration, value: &serde_json::Value) -> serde
         return serde_json::Value::Null;
     }
     match field.portable_type.as_str() {
+        "json" if field.native_json => value.clone(),
         "json" => value
             .as_str()
             .and_then(|text| serde_json::from_str(text).ok())
@@ -2876,6 +2877,95 @@ fn sql_wire_value(field: &FieldRegistration, value: &serde_json::Value) -> serde
     }
 }
 
+fn pg_quote_literal(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn load_native_json_column_types(
+    client: &SpiClient<'_>,
+    table_reg: &TableRegistration,
+    columns: &[String],
+) -> std::collections::HashMap<String, &'static str> {
+    let native_json_cols = columns
+        .iter()
+        .filter(|column| {
+            table_reg
+                .fields
+                .iter()
+                .find(|field| field.physical_column == **column)
+                .is_some_and(|field| field.native_json)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if native_json_cols.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let rows = client
+        .select(
+            "SELECT a.attname::text AS column_name,
+                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type
+             FROM pg_catalog.pg_attribute a
+             WHERE a.attrelid = $1::oid
+               AND a.attname = ANY($2::text[])
+               AND a.attnum > 0
+               AND NOT a.attisdropped",
+            None,
+            &[
+                i64::from(table_reg.physical_relation_oid).into(),
+                native_json_cols.clone().into(),
+            ],
+        )
+        .unwrap_or_else(|_| pgrx::error!("loading native JSON column types failed"));
+    let mut types = std::collections::HashMap::with_capacity(native_json_cols.len());
+    for row in rows {
+        let column_name = row
+            .get_by_name::<String, &str>("column_name")
+            .unwrap_or_else(|_| pgrx::error!("reading native JSON column name failed"))
+            .unwrap_or_else(|| pgrx::error!("native JSON column name is missing"));
+        let sql_type = row
+            .get_by_name::<String, &str>("sql_type")
+            .unwrap_or_else(|_| pgrx::error!("reading native JSON SQL type failed"))
+            .unwrap_or_else(|| pgrx::error!("native JSON SQL type is missing"));
+        let cast_type = match sql_type.as_str() {
+            "json" => "pg_catalog.json",
+            "jsonb" => "pg_catalog.jsonb",
+            other => pgrx::error!("unsupported native JSON SQL type {other:?}"),
+        };
+        types.insert(column_name, cast_type);
+    }
+    if types.len() != native_json_cols.len() {
+        pgrx::error!("native JSON column metadata is incomplete");
+    }
+    types
+}
+
+fn populate_record_payload_expr(
+    columns: &[String],
+    native_json_types: &std::collections::HashMap<String, &'static str>,
+) -> String {
+    if native_json_types.is_empty() {
+        return "$1::jsonb".to_string();
+    }
+    let excluded = columns
+        .iter()
+        .filter(|column| native_json_types.contains_key(*column))
+        .map(|column| pg_quote_literal(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("($1::jsonb - ARRAY[{excluded}]::text[])")
+}
+
+fn push_column_value_expr(
+    column: &str,
+    native_json_types: &std::collections::HashMap<String, &'static str>,
+) -> String {
+    if let Some(cast_type) = native_json_types.get(column) {
+        format!("($1::jsonb ->> {})::{cast_type}", pg_quote_literal(column))
+    } else {
+        format!("r.{}", pg_quote_ident(column))
+    }
+}
+
 fn push_insert(
     client: &mut SpiClient<'_>,
     mutation_id: &str,
@@ -2889,6 +2979,8 @@ fn push_insert(
         .unwrap_or_else(|| pgrx::error!("push insert payload is not an object"));
     let mut columns = object.keys().cloned().collect::<Vec<_>>();
     columns.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    let native_json_types = load_native_json_column_types(client, table_reg, &columns);
+    let payload_expr = populate_record_payload_expr(&columns, &native_json_types);
     let col_list = std::iter::once(pg_quote_ident(&table_reg.pk_column))
         .chain(columns.iter().map(|column| pg_quote_ident(column)))
         .collect::<Vec<_>>()
@@ -2897,18 +2989,19 @@ fn push_insert(
         .chain(
             columns
                 .iter()
-                .map(|column| format!("r.{}", pg_quote_ident(column))),
+                .map(|column| push_column_value_expr(column, &native_json_types)),
         )
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "INSERT INTO {} ({col_list})
-         SELECT {select_list} FROM jsonb_populate_record(NULL::{table}, $1::jsonb) r
+         SELECT {select_list} FROM jsonb_populate_record(NULL::{table}, {payload_expr}) r
          ON CONFLICT ({pk}) DO NOTHING RETURNING true AS applied",
         qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         col_list = col_list,
         select_list = select_list,
         table = qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
+        payload_expr = payload_expr,
         pk = pg_quote_ident(&table_reg.pk_column),
     );
     execute_push_dml(
@@ -2937,9 +3030,17 @@ fn push_update(
     if columns.is_empty() {
         pgrx::error!("push update has no writable fields")
     }
+    let native_json_types = load_native_json_column_types(client, table_reg, &columns);
+    let payload_expr = populate_record_payload_expr(&columns, &native_json_types);
     let mut assignments = columns
         .iter()
-        .map(|column| format!("{} = r.{}", pg_quote_ident(column), pg_quote_ident(column)))
+        .map(|column| {
+            format!(
+                "{} = {}",
+                pg_quote_ident(column),
+                push_column_value_expr(column, &native_json_types)
+            )
+        })
         .collect::<Vec<_>>();
     if table_reg.has_updated_at {
         assignments.push(format!(
@@ -2949,11 +3050,12 @@ fn push_update(
     }
     let sql = format!(
         "UPDATE {} AS target SET {assignments}
-         FROM jsonb_populate_record(NULL::{table}, $1::jsonb) r
+         FROM jsonb_populate_record(NULL::{table}, {payload_expr}) r
          WHERE target.{pk} = $2::{pk_type} RETURNING true AS applied",
         qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         assignments = assignments.join(", "),
         table = qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
+        payload_expr = payload_expr,
         pk = pg_quote_ident(&table_reg.pk_column),
         pk_type = table_reg.pk_type,
     );

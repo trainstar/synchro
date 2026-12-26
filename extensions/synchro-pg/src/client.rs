@@ -210,11 +210,15 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
             .unwrap_or_else(|err| pgrx::error!("locking connect decision state: {}", err));
         let current_manifest = crate::schema::load_latest_schema_manifest(client);
         let server_scopes = load_authoritative_scopes(client, p_user_id);
+        let withdrawn_seeded_scopes = if prior.is_none() {
+            crate::portable_seed::verified_withdrawn_seed_scopes(client, &request, &server_scopes)
+        } else {
+            std::collections::BTreeSet::new()
+        };
         if prior.is_none()
-            && request
-                .known_scopes
-                .keys()
-                .any(|scope| !server_scopes.contains(scope))
+            && request.known_scopes.keys().any(|scope| {
+                !server_scopes.contains(scope) && !withdrawn_seeded_scopes.contains(scope)
+            })
         {
             return protocol_error_response(
                 ProtocolErrorCode::InvalidRequest,
@@ -357,7 +361,13 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
                 false,
             );
         }
-        if !known_scopes_were_assigned(client, p_user_id, &request, &proposal) {
+        if !known_scopes_were_assigned(
+            client,
+            p_user_id,
+            &request,
+            &proposal,
+            &withdrawn_seeded_scopes,
+        ) {
             return protocol_error_response(
                 ProtocolErrorCode::InvalidRequest,
                 "connect contains an unknown scope",
@@ -910,9 +920,13 @@ fn known_scopes_were_assigned(
     user_id: &str,
     request: &ConnectRequest,
     proposal: &ClientConnectProposal,
+    withdrawn_seeded_scopes: &std::collections::BTreeSet<String>,
 ) -> bool {
     let mut unrecorded = request.known_scopes.keys().filter(|scope| {
-        !proposal.assigned_history.contains(scope) && !proposal.removed_history.contains(scope)
+        let recorded = proposal.assigned_history.contains(scope)
+            || proposal.removed_history.contains(scope)
+            || (request.client_generation.is_none() && withdrawn_seeded_scopes.contains(*scope));
+        !recorded
     });
     match request.client_generation {
         Some(generation) => {

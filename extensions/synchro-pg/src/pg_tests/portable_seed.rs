@@ -593,3 +593,149 @@ fn test_private_scope_is_revocable_for_one_user() {
         .unwrap_or(false);
     assert!(other_holds, "revocation reached another user: {other}");
 }
+
+#[pg_test]
+fn test_withdrawn_seeded_scope_first_connect_removes() {
+    setup_test_tables();
+    register_shared_scope("shared:keep", true);
+    register_shared_scope("shared:withdrawn", true);
+
+    let keep_receipt = mint_portable_seed_receipt("shared:keep");
+    let withdrawn_receipt = mint_portable_seed_receipt("shared:withdrawn");
+    let schema = schema_ref_value();
+
+    // Withdraw shared:withdrawn before the seeded client connects.
+    Spi::run("DELETE FROM sync_shared_scopes WHERE scope_id = 'shared:withdrawn'").unwrap();
+
+    // 1. Authenticated withdrawn seeded scope reconciles cleanly and is emitted in scopes.remove.
+    let response = connect_client(
+        "seed-withdraw-user",
+        json!({
+            "client_id": "seed-withdraw-client",
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": schema,
+            "scope_set_version": 0,
+            "known_scopes": {
+                "shared:keep": { "cursor": null },
+                "shared:withdrawn": { "cursor": null }
+            },
+            "seed_receipts": {
+                "shared:keep": keep_receipt,
+                "shared:withdrawn": withdrawn_receipt
+            }
+        }),
+    );
+    assert!(response.get("error").is_none(), "{response}");
+    let removed = response["scopes"]["remove"]
+        .as_array()
+        .expect("scopes.remove array");
+    assert!(
+        removed.iter().any(|s| s.as_str() == Some("shared:withdrawn")),
+        "withdrawn seeded scope missing from scopes.remove: {response}"
+    );
+    assert!(
+        response["scope_cursor_updates"]
+            .as_object()
+            .is_none_or(|updates| !updates.contains_key("shared:withdrawn")),
+        "withdrawn scope must not receive a cursor update: {response}"
+    );
+    let withdrawn_history: i64 = Spi::get_one(
+        "SELECT count(*)
+         FROM sync_client_scope_history
+         WHERE user_id = 'seed-withdraw-user'
+           AND client_id = 'seed-withdraw-client'
+           AND scope_id = 'shared:withdrawn'",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(withdrawn_history, 0);
+    let withdrawn_checkpoints: i64 = Spi::get_one(
+        "SELECT count(*)
+         FROM sync_client_checkpoints
+         WHERE user_id = 'seed-withdraw-user'
+           AND client_id = 'seed-withdraw-client'
+           AND bucket_id = 'shared:withdrawn'",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(withdrawn_checkpoints, 0);
+
+    // 2. Forged/corrupted receipt for a withdrawn known scope must still fail closed.
+    let tampered = connect_client(
+        "seed-withdraw-user-bad-mac",
+        json!({
+            "client_id": "seed-withdraw-client-bad-mac",
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": schema,
+            "scope_set_version": 0,
+            "known_scopes": {
+                "shared:keep": { "cursor": null },
+                "shared:withdrawn": { "cursor": null }
+            },
+            "seed_receipts": {
+                "shared:keep": keep_receipt,
+                "shared:withdrawn": corrupt_mac(&withdrawn_receipt)
+            }
+        }),
+    );
+    assert_eq!(
+        tampered["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "{tampered}"
+    );
+
+    // 3. Invented unknown scope without a valid receipt must still fail closed.
+    let invented = connect_client(
+        "seed-withdraw-user-invented",
+        json!({
+            "client_id": "seed-withdraw-client-invented",
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": schema,
+            "scope_set_version": 0,
+            "known_scopes": {
+                "shared:keep": { "cursor": null },
+                "shared:never-existed": { "cursor": null }
+            },
+            "seed_receipts": {
+                "shared:keep": keep_receipt
+            }
+        }),
+    );
+    assert_eq!(
+        invented["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "{invented}"
+    );
+
+    // 4. Non-null cursor on a withdrawn seeded scope must still fail closed.
+    let non_null_cursor = connect_client(
+        "seed-withdraw-user-nonnull",
+        json!({
+            "client_id": "seed-withdraw-client-nonnull",
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": schema,
+            "scope_set_version": 0,
+            "known_scopes": {
+                "shared:keep": { "cursor": null },
+                "shared:withdrawn": { "cursor": "bogus-cursor" }
+            },
+            "seed_receipts": {
+                "shared:keep": keep_receipt,
+                "shared:withdrawn": withdrawn_receipt
+            }
+        }),
+    );
+    assert_eq!(
+        non_null_cursor["error"]["code"].as_str(),
+        Some("invalid_request"),
+        "{non_null_cursor}"
+    );
+}

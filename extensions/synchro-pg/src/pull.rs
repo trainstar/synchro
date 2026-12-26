@@ -1199,7 +1199,7 @@ fn build_contract_changes(
                 });
             }
             ChangeOperation::Delete => {
-                let (row, row_checksum) = if entry.projection_image.is_some() {
+                if entry.projection_image.is_some() {
                     if entry.projection_image.as_deref() != Some("after")
                         || entry.projection_record_id.as_deref() != Some(entry.record_id.as_str())
                         || entry.projection_deleted != Some(true)
@@ -1208,7 +1208,7 @@ fn build_contract_changes(
                     }
                     let row = entry
                         .projection_row
-                        .clone()
+                        .as_ref()
                         .ok_or_else(|| "pull delete tombstone is missing".to_string())?;
                     let checksum = entry
                         .projection_checksum
@@ -1248,7 +1248,7 @@ fn build_contract_changes(
                     };
                     let computed = synced_row_digest_with_schema_hash(
                         projection_table,
-                        &row,
+                        row,
                         &entry.record_id,
                         &server_version,
                         schema_hash,
@@ -1256,17 +1256,14 @@ fn build_contract_changes(
                     if computed != checksum {
                         return Err("pull delete projection row digest does not match".to_string());
                     }
-                    (Some(row), Some(ChecksumObject::new(checksum)))
-                } else {
-                    (None, None)
-                };
+                }
                 changes.push(ChangeRecord {
                     scope: entry.bucket_id.clone(),
                     table: table.table_id.clone(),
                     op: Operation::Delete,
                     pk,
-                    row,
-                    row_checksum,
+                    row: None,
+                    row_checksum: None,
                     server_version,
                 });
             }

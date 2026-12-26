@@ -541,7 +541,7 @@
     }
 
     #[pg_test]
-    fn test_pull_delete_includes_tombstone_row() {
+    fn test_pull_delete_omits_tombstone_row() {
         setup_test_tables();
         connect_client(
             "user1",
@@ -561,7 +561,7 @@
              VALUES (
                 '12121212-1212-1212-1212-121212121212',
                 'user1',
-                'Soft Deleted',
+                'Soft Deleted Secret',
                 '2026-01-04T00:00:00Z'::timestamptz,
                 '2026-01-04T00:00:00Z'::timestamptz
              )",
@@ -599,9 +599,45 @@
         let changes = resp["changes"].as_array().unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0]["op"].as_str(), Some("delete"));
+        assert!(changes[0].get("row").is_none() || changes[0]["row"].is_null());
+        assert!(changes[0].get("row_checksum").is_none() || changes[0]["row_checksum"].is_null());
+        assert!(changes[0]["server_version"].as_str().is_some());
         assert_eq!(
-            changes[0]["row"][field_id("test_orders", "deleted_at")].as_str(),
-            Some("2026-01-04T00:00:00.000000Z")
+            changes[0]["pk"][field_id("test_orders", "id")].as_str(),
+            Some("12121212-1212-1212-1212-121212121212")
+        );
+
+        // Corrupting the internal tombstone digest must still fail closed.
+        Spi::run(
+            "UPDATE sync_captured_projections
+             SET checksum = decode(repeat('00', 32), 'hex')
+             WHERE record_id = '12121212-1212-1212-1212-121212121212'",
+        )
+        .unwrap();
+        let tampered: Option<pgrx::JsonB> = Spi::get_one_with_args(
+            "SELECT synchro_pull($1, $2::jsonb)",
+            &[
+                "user1".into(),
+                json!({
+                    "client_id": "client1",
+                    "client_generation": 1,
+                    "schema": { "version": schema_version, "hash": schema_hash },
+                    "scope_set_version": 1,
+                    "scopes": {
+                        "user:user1": scope_cursor_ref("user1", "client1", "user:user1", 0)
+                    },
+                    "limit": 100
+                })
+                .to_string()
+                .into(),
+            ],
+        )
+        .unwrap();
+        let tampered = tampered.unwrap().0;
+        assert_eq!(
+            tampered["error"]["code"].as_str(),
+            Some("sync_integrity_failure"),
+            "{tampered}"
         );
     }
 

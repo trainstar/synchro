@@ -2639,4 +2639,86 @@ final class PullProcessorTests: XCTestCase {
         XCTAssertEqual(try pendingChangeCount(db), 0)
     }
 
+    func testRowlessDeletePreservesChecksumOnlyForMatchingServerVersion() throws {
+        let (db, processor) = try makeTestEnv()
+        let scopeID = "orders:user1"
+        let matchingID = "rowless-delete-match"
+        let advancedID = "rowless-delete-advance"
+        let matchingVersion = "2026-01-10T00:00:00.000000Z"
+        let priorVersion = "2026-01-01T00:00:00.000000Z"
+        let advancedVersion = "2026-01-02T00:00:00.000000Z"
+        let matchingChecksum = ChecksumObject(algorithm: "sha256", version: 1, encoding: "hex", digest: String(repeating: "a", count: 64))
+        let priorChecksum = ChecksumObject(algorithm: "sha256", version: 1, encoding: "hex", digest: String(repeating: "b", count: 64))
+
+        _ = try installCanonicalScopeRow(
+            db,
+            scopeID: scopeID,
+            recordID: matchingID,
+            shipAddress: "matching",
+            serverVersion: matchingVersion
+        )
+        _ = try installCanonicalScopeRow(
+            db,
+            scopeID: scopeID,
+            recordID: advancedID,
+            shipAddress: "advanced",
+            serverVersion: priorVersion
+        )
+        try db.writeSyncLockedTransaction { conn in
+            try SynchroMeta.upsertRowVersion(
+                conn,
+                tableName: self.testTable.tableName,
+                recordID: matchingID,
+                serverVersion: matchingVersion,
+                rowChecksum: matchingChecksum
+            )
+            try SynchroMeta.upsertRowVersion(
+                conn,
+                tableName: self.testTable.tableName,
+                recordID: advancedID,
+                serverVersion: priorVersion,
+                rowChecksum: priorChecksum
+            )
+        }
+
+        let matchingDelete = ChangeRecord(
+            scope: scopeID,
+            table: testTable.tableID,
+            op: .delete,
+            pk: ["id": AnyCodable(matchingID)],
+            row: nil,
+            rowChecksum: nil,
+            serverVersion: matchingVersion
+        )
+        let advancedDelete = ChangeRecord(
+            scope: scopeID,
+            table: testTable.tableID,
+            op: .delete,
+            pk: ["id": AnyCodable(advancedID)],
+            row: nil,
+            rowChecksum: nil,
+            serverVersion: advancedVersion
+        )
+
+        try processor.applyScopeChanges(
+            changes: [matchingDelete, advancedDelete],
+            syncedTables: [testTable.localSchema],
+            scopeCursors: [:],
+            checksums: nil,
+            schemaHash: protocolTestSchemaHash
+        )
+
+        let matchingMeta = try db.readTransaction {
+            try SynchroMeta.getRowMetadata($0, tableName: self.testTable.tableName, recordID: matchingID)
+        }
+        let advancedMeta = try db.readTransaction {
+            try SynchroMeta.getRowMetadata($0, tableName: self.testTable.tableName, recordID: advancedID)
+        }
+        XCTAssertEqual(matchingMeta?.serverVersion, matchingVersion)
+        XCTAssertNotNil(matchingMeta?.rowChecksum)
+        XCTAssertTrue(matchingMeta?.rowChecksum?.contains(matchingChecksum.digest) == true)
+        XCTAssertEqual(advancedMeta?.serverVersion, advancedVersion)
+        XCTAssertNil(advancedMeta?.rowChecksum)
+    }
+
 }

@@ -3608,6 +3608,173 @@ class SyncEngineTests {
     }
 
     @Test
+    fun testRebuildRevokedScopeReconcilesWithoutBlockingFailure() = runTest {
+        var rebuildCalls = 0
+        var pullCalls = 0
+        val (engine, db) = makeIntegrationEnv { request ->
+            val path = request.path ?: ""
+            when {
+                path.endsWith("/sync/connect") -> mockResponse(connectJSON)
+                path.endsWith("/sync/rebuild") -> {
+                    rebuildCalls++
+                    when (rebuildCalls) {
+                        1 -> mockResponse(rebuildJSON(cursor = "page-2", hasMore = true))
+                        2 -> mockResponse(
+                            """{"error":{"code":"rebuild_restart_required","message":"revoked","retryable":false,"scope_id":"$scopeID"}}""",
+                            409,
+                        )
+                        3 -> mockResponse(
+                            """{"error":{"code":"invalid_request","message":"scope revoked","retryable":false}}""",
+                            400,
+                        )
+                        else -> mockResponse("""{"error":"unexpected"}""", 500)
+                    }
+                }
+                path.endsWith("/sync/pull") -> {
+                    pullCalls++
+                    if (pullCalls == 1) {
+                        mockResponse(
+                            """
+                            {
+                                "changes": [],
+                                "scope_set_version": 2,
+                                "scope_cursors": {},
+                                "scope_updates": {"add": [], "remove": ["$scopeID"]},
+                                "rebuild": [],
+                                "has_more": false,
+                                "checksums": {}
+                            }
+                            """.trimIndent(),
+                        )
+                    } else {
+                        mockResponse(
+                            """
+                            {
+                                "changes": [],
+                                "scope_set_version": 2,
+                                "scope_cursors": {},
+                                "scope_updates": {"add": [], "remove": []},
+                                "rebuild": [],
+                                "has_more": false,
+                                "checksums": {}
+                            }
+                            """.trimIndent(),
+                        )
+                    }
+                }
+                else -> mockResponse("""{"error":"unexpected"}""", 500)
+            }
+        }
+        try {
+            engine.start()
+            assertEquals(3, rebuildCalls)
+            assertTrue(pullCalls >= 1)
+            assertNull(db.readTransaction { SynchroMeta.getScope(it, scopeID) })
+            assertTrue(engine.getSyncStatus() !is SyncStatus.Error)
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun testSeededUnsupportedSchemaPersistsGenerationAndClearsReceiptsForReset() = runTest {
+        val withdrawnScope = "shared:withdrawn"
+        var connectCalls = 0
+        var secondConnectBody: JsonObject? = null
+        val (engine, db) = makeIntegrationEnv { request ->
+            val path = request.path ?: ""
+            when {
+                path.endsWith("/sync/connect") -> {
+                    connectCalls++
+                    val body = Json.decodeFromString<JsonObject>(request.body.readUtf8())
+                    if (connectCalls == 1) {
+                        mockResponse(
+                            """
+                            {
+                              "server_time":"2026-01-01T00:00:00.000000Z",
+                              "protocol_version":3,
+                              "client_generation":1,
+                              "scope_set_version":1,
+                              "schema":{"version":2,"hash":"${"f".repeat(64)}","action":"unsupported","reason":"incompatible_schema_transition"},
+                              "scopes":{"add":[],"remove":["$withdrawnScope"]},
+                              "scope_cursor_updates":{}
+                            }
+                            """.trimIndent(),
+                        )
+                    } else {
+                        secondConnectBody = body
+                        mockResponse(connectRebuildLocalJSON)
+                    }
+                }
+                path.endsWith("/sync/rebuild") -> mockResponse(
+                    rebuildJSON(
+                        finalCursor = "scope_cursor_reset",
+                        checksum = Integrity.scopeDigest(connectRebuildLocalSchemaHash, scopeID, emptyList()),
+                    ),
+                )
+                path.endsWith("/sync/pull") -> mockResponse(
+                    scopePullJSON(
+                        cursor = "scope_cursor_reset",
+                        scopeSetVersion = 2,
+                        checksum = Integrity.scopeDigest(connectRebuildLocalSchemaHash, scopeID, emptyList()),
+                    ),
+                )
+                else -> mockResponse("""{"error":"unexpected"}""", 500)
+            }
+        }
+        val emptyWithdrawnChecksum = checksumJSON(protocolEmptyScopeChecksum(withdrawnScope))
+        installTestSchema(db, 1L, PROTOCOL_TEST_SCHEMA_HASH, listOf(ordersLocalSchemaTable(includeNotes = false)))
+        db.writeTransaction { conn ->
+            SynchroMeta.setInt64(conn, MetaKey.CLIENT_GENERATION, 0)
+            SynchroMeta.upsertScope(conn, scopeID, cursor = null, checksum = null)
+            SynchroMeta.upsertScope(conn, withdrawnScope, cursor = null, checksum = null)
+            conn.execSQL(
+                """
+                INSERT INTO _synchro_seed_receipts (
+                    scope_id, receipt, schema_version, schema_hash, cardinality, checksum
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(
+                    withdrawnScope,
+                    "seed-receipt-1",
+                    1L,
+                    PROTOCOL_TEST_SCHEMA_HASH,
+                    0L,
+                    emptyWithdrawnChecksum,
+                ),
+            )
+            Unit
+        }
+        try {
+            try {
+                engine.start()
+                fail("Expected UnsupportedSchema")
+            } catch (error: SynchroError.UnsupportedSchema) {
+                assertEquals(SchemaUnsupportedReason.INCOMPATIBLE_SCHEMA_TRANSITION, error.reason)
+            }
+            val (gen, receipts, withdrawn) = db.readTransaction { conn ->
+                Triple(
+                    SynchroMeta.getInt64(conn, MetaKey.CLIENT_GENERATION),
+                    SynchroMeta.getSeedReceipts(conn),
+                    SynchroMeta.getScope(conn, withdrawnScope),
+                )
+            }
+            assertEquals(1L, gen)
+            assertTrue(receipts.isEmpty())
+            assertNull(withdrawn)
+
+            engine.resetSchema()
+            val resetBody = requireNotNull(secondConnectBody)
+            assertEquals("1", resetBody["client_generation"]?.jsonPrimitive?.content)
+            assertNull(resetBody["seed_receipts"])
+            assertEquals("true", resetBody["schema_reset"]?.jsonPrimitive?.content)
+            assertFalse(resetBody["known_scopes"]?.jsonObject?.containsKey(withdrawnScope) == true)
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
     fun testStatusTransitionsDuringSyncCycle() = runTest {
         val (engine, _) = makeIntegrationEnv { request ->
             val path = request.path ?: ""

@@ -32,9 +32,9 @@ diff --git a/extensions/synchro-pg/src/rebuild.rs b/extensions/synchro-pg/src/re
              let row_ordinal = continuation
                  .as_ref()
                  .map(|continuation| continuation.next_row_ordinal)
-@@ -229,13 +222,6 @@
+@@ -234,13 +227,6 @@
  
-         if continuation.is_some() || !client_state.bucket_subs.contains(&request.scope) {
+         if continuation.is_some() || !scope_authorized {
              return invalid_request_response();
 -        }
 -        if crate::pull::client_has_pending_fence(client, p_user_id, &request.client_id) {

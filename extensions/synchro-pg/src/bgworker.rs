@@ -128,14 +128,15 @@ enum SyncedRowRef {
 #[derive(Clone)]
 struct SyncedFoldState {
     row: SyncedRowRef,
-    raw: serde_json::Map<String, serde_json::Value>,
+    raw_by_column: serde_json::Map<String, serde_json::Value>,
+    canonical_by_field: serde_json::Map<String, serde_json::Value>,
 }
 
 struct PendingSyncedAfter {
     registration_index: usize,
     event_index: usize,
     raw: serde_json::Value,
-    native_json_values: serde_json::Map<String, serde_json::Value>,
+    canonical_overlay: serde_json::Map<String, serde_json::Value>,
 }
 
 struct FoldedSyncedEvent {
@@ -5094,7 +5095,7 @@ fn load_capture_dependency_rows_batch(
     Ok(loaded)
 }
 
-fn synced_raw_state(
+fn synced_canonical_state(
     registration: &TableRegistration,
     captured: &CapturedRow,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
@@ -5102,15 +5103,15 @@ fn synced_raw_state(
         .row_data
         .as_object()
         .ok_or_else(|| "captured row data is not an object".to_string())?;
-    let mut raw = serde_json::Map::new();
+    let mut canonical = serde_json::Map::new();
     for field in &registration.fields {
         let value = row_data
             .get(&field.field_id)
             .cloned()
             .ok_or_else(|| format!("captured row omits synced field {}", field.field_id))?;
-        raw.insert(field.physical_column.clone(), value);
+        canonical.insert(field.field_id.clone(), value);
     }
-    Ok(raw)
+    Ok(canonical)
 }
 
 fn capture_dependency_raw_state(
@@ -5137,47 +5138,66 @@ fn capture_dependency_raw_state(
     Ok(raw)
 }
 
-fn synced_after_raw(
+struct SyncedAfterState {
+    raw_by_column: serde_json::Map<String, serde_json::Value>,
+    canonical_by_field: serde_json::Map<String, serde_json::Value>,
+}
+
+fn synced_after_state(
     registration: &TableRegistration,
     image: &TupleImage,
-    prior: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> Result<
-    (
-        serde_json::Value,
-        serde_json::Map<String, serde_json::Value>,
-    ),
-    String,
-> {
-    let mut raw = serde_json::Map::new();
-    let mut native_json_values = serde_json::Map::new();
+    prior: Option<&SyncedFoldState>,
+) -> Result<SyncedAfterState, String> {
+    let mut raw_by_column = serde_json::Map::new();
+    let mut canonical_by_field = serde_json::Map::new();
     for field in &registration.fields {
         let column = &field.physical_column;
         let value = image
             .get(column)
             .ok_or_else(|| format!("source after image omits synced column {column}"))?;
-        let value = match value {
-            TupleValue::Null => serde_json::Value::Null,
-            TupleValue::Text(bytes) => serde_json::Value::String(
-                std::str::from_utf8(bytes)
+        match value {
+            TupleValue::Null => {
+                if field.native_json {
+                    canonical_by_field.insert(field.field_id.clone(), serde_json::Value::Null);
+                } else {
+                    raw_by_column.insert(column.clone(), serde_json::Value::Null);
+                }
+            }
+            TupleValue::Text(bytes) => {
+                let text = std::str::from_utf8(bytes)
                     .map_err(|_| format!("synced column {column} has invalid text"))?
-                    .to_string(),
-            ),
+                    .to_string();
+                if field.native_json {
+                    canonical_by_field
+                        .insert(field.field_id.clone(), serde_json::Value::String(text));
+                } else {
+                    raw_by_column.insert(column.clone(), serde_json::Value::String(text));
+                }
+            }
             TupleValue::Binary(_) => {
                 return Err(format!(
                     "synced column {column} uses unsupported binary output"
                 ));
             }
-            TupleValue::Unchanged => prior
-                .and_then(|prior| prior.get(column))
-                .cloned()
-                .ok_or_else(|| format!("unchanged synced column {column} has no prior value"))?,
-        };
-        if field.native_json {
-            native_json_values.insert(field.field_id.clone(), value.clone());
+            TupleValue::Unchanged => {
+                if let Some(raw_value) = prior.and_then(|state| state.raw_by_column.get(column)) {
+                    raw_by_column.insert(column.clone(), raw_value.clone());
+                } else if let Some(canonical_value) =
+                    prior.and_then(|state| state.canonical_by_field.get(&field.field_id))
+                {
+                    canonical_by_field.insert(field.field_id.clone(), canonical_value.clone());
+                } else {
+                    return Err(format!(
+                        "unchanged synced column {column} has no prior value"
+                    ));
+                }
+            }
         }
-        raw.insert(column.clone(), value);
     }
-    Ok((serde_json::Value::Object(raw), native_json_values))
+    Ok(SyncedAfterState {
+        raw_by_column,
+        canonical_by_field,
+    })
 }
 
 fn capture_dependency_after_raw(
@@ -5417,7 +5437,7 @@ fn convert_synced_after_batches(
                 let row_object = row_data
                     .as_object_mut()
                     .ok_or_else(|| "canonical captured row is not an object".to_string())?;
-                row_object.extend(pending_item.native_json_values.clone());
+                row_object.extend(pending_item.canonical_overlay.clone());
                 crate::pull::canonicalize_synced_row_data(registration, &mut row_data)?;
                 let event = events
                     .get(pending_item.event_index)
@@ -6194,13 +6214,14 @@ fn fold_and_persist_projection_rows(
 
     let mut synced_states = HashMap::<(usize, String), Option<SyncedFoldState>>::new();
     for (key, row) in loaded_synced {
-        let raw = synced_raw_state(&registry[key.0], &row)
+        let canonical_by_field = synced_canonical_state(&registry[key.0], &row)
             .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
         synced_states.insert(
             key,
             Some(SyncedFoldState {
                 row: SyncedRowRef::Existing(row),
-                raw,
+                raw_by_column: serde_json::Map::new(),
+                canonical_by_field,
             }),
         );
     }
@@ -6246,27 +6267,24 @@ fn fold_and_persist_projection_rows(
                         .after
                         .as_ref()
                         .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?;
-                    let (raw, native_json_values) = synced_after_raw(
-                        event.registration,
-                        image,
-                        prior.as_ref().map(|state| &state.raw),
-                    )
-                    .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
+                    let SyncedAfterState {
+                        raw_by_column,
+                        canonical_by_field,
+                    } = synced_after_state(event.registration, image, prior.as_ref())
+                        .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
                     let index = pending_synced.len();
-                    let state_raw = raw.as_object().cloned().ok_or_else(|| {
-                        failure("projection_write_failed", transaction.commit_lsn)
-                    })?;
                     pending_synced.push(PendingSyncedAfter {
                         registration_index,
                         event_index,
-                        raw,
-                        native_json_values,
+                        raw: serde_json::Value::Object(raw_by_column.clone()),
+                        canonical_overlay: canonical_by_field.clone(),
                     });
                     synced_states.insert(
                         key,
                         Some(SyncedFoldState {
                             row: SyncedRowRef::Pending(index),
-                            raw: state_raw,
+                            raw_by_column,
+                            canonical_by_field,
                         }),
                     );
                     Some(index)
@@ -8304,6 +8322,179 @@ mod tests {
                 &row_identities(&[("child", "k"), ("child", "k")])
             ),
             None
+        );
+    }
+
+    #[test]
+    fn synced_after_state_preserves_canonical_bytes_and_arrays_across_unchanged_toast() {
+        let registration = TableRegistration {
+            registry_generation: 1,
+            relation_id: "rel-1".to_string(),
+            registration_kind: RegistrationKind::Synced,
+            table_id: "tbl-1".to_string(),
+            primary_key_field_id: "f-id".to_string(),
+            table_name: "docs".to_string(),
+            physical_schema: "public".to_string(),
+            physical_relation: "docs".to_string(),
+            physical_relation_oid: 1,
+            replica_identity: "f".to_string(),
+            composition: synchro_core::contract::CompositionClass::SingleScope,
+            membership_function: crate::registry::RegisteredFunction {
+                oid: 1,
+                schema: "public".to_string(),
+                name: "docs_scopes".to_string(),
+            },
+            membership_function_fingerprint: Vec::new(),
+            max_scope_fanout: 1,
+            pk_column: "id".to_string(),
+            pk_type: "uuid".to_string(),
+            pk_portable_type: "string".to_string(),
+            capture_key_columns: vec!["id".to_string()],
+            updated_at_col: "updated_at".to_string(),
+            deleted_at_col: "deleted_at".to_string(),
+            push_policy: crate::registry::PushPolicy::Enabled,
+            sync_columns: Vec::new(),
+            exclude_columns: Vec::new(),
+            has_updated_at: false,
+            has_deleted_at: false,
+            fields: vec![
+                crate::registry::FieldRegistration {
+                    field_id: "f-id".to_string(),
+                    physical_column: "id".to_string(),
+                    portable_type: "string".to_string(),
+                    native_json: false,
+                    decimal_precision: None,
+                    decimal_scale: None,
+                    nullable: false,
+                    writable: false,
+                    primary_key: true,
+                },
+                crate::registry::FieldRegistration {
+                    field_id: "f-title".to_string(),
+                    physical_column: "title".to_string(),
+                    portable_type: "string".to_string(),
+                    native_json: false,
+                    decimal_precision: None,
+                    decimal_scale: None,
+                    nullable: false,
+                    writable: true,
+                    primary_key: false,
+                },
+                crate::registry::FieldRegistration {
+                    field_id: "f-blob".to_string(),
+                    physical_column: "blob".to_string(),
+                    portable_type: "bytes".to_string(),
+                    native_json: false,
+                    decimal_precision: None,
+                    decimal_scale: None,
+                    nullable: true,
+                    writable: true,
+                    primary_key: false,
+                },
+                crate::registry::FieldRegistration {
+                    field_id: "f-tags".to_string(),
+                    physical_column: "tags".to_string(),
+                    portable_type: "json".to_string(),
+                    native_json: false,
+                    decimal_precision: None,
+                    decimal_scale: None,
+                    nullable: true,
+                    writable: true,
+                    primary_key: false,
+                },
+            ],
+            capture_fields: Vec::new(),
+        };
+
+        let persisted = CapturedRow {
+            row_data: serde_json::json!({
+                "f-id": "00000000-0000-4000-8000-000000000001",
+                "f-title": "initial",
+                "f-blob": "3q2-7w",
+                "f-tags": "[\"alpha\",\"beta\"]"
+            }),
+            row_version: "1".to_string(),
+            digest: synchro_core::checksum::Sha256Digest::from_lower_hex(&"0".repeat(64)).unwrap(),
+            deleted: false,
+            registry_generation: 1,
+        };
+        let prior = SyncedFoldState {
+            row: SyncedRowRef::Existing(persisted.clone()),
+            raw_by_column: serde_json::Map::new(),
+            canonical_by_field: synced_canonical_state(&registration, &persisted).unwrap(),
+        };
+
+        // Cross-transaction update with unchanged TOAST bytea + PG array:
+        // unchanged columns must stay in canonical_by_field and NEVER re-enter raw_by_column.
+        let mut image = TupleImage::new();
+        image.insert(
+            "id".to_string(),
+            TupleValue::Text(b"00000000-0000-4000-8000-000000000001".to_vec()),
+        );
+        image.insert("title".to_string(), TupleValue::Text(b"updated".to_vec()));
+        image.insert("blob".to_string(), TupleValue::Unchanged);
+        image.insert("tags".to_string(), TupleValue::Unchanged);
+
+        let SyncedAfterState {
+            raw_by_column: raw1,
+            canonical_by_field: canonical1,
+        } = synced_after_state(&registration, &image, Some(&prior)).unwrap();
+        assert_eq!(raw1.get("title"), Some(&serde_json::json!("updated")));
+        assert!(!raw1.contains_key("blob"));
+        assert!(!raw1.contains_key("tags"));
+        assert_eq!(canonical1.get("f-blob"), Some(&serde_json::json!("3q2-7w")));
+        assert_eq!(
+            canonical1.get("f-tags"),
+            Some(&serde_json::json!("[\"alpha\",\"beta\"]"))
+        );
+
+        // Same-transaction follow-up changing blob to raw hex, then another unchanged update.
+        let state1 = SyncedFoldState {
+            row: SyncedRowRef::Pending(0),
+            raw_by_column: raw1,
+            canonical_by_field: canonical1,
+        };
+        let mut image2 = TupleImage::new();
+        image2.insert(
+            "id".to_string(),
+            TupleValue::Text(b"00000000-0000-4000-8000-000000000001".to_vec()),
+        );
+        image2.insert("title".to_string(), TupleValue::Unchanged);
+        image2.insert("blob".to_string(), TupleValue::Text(b"\\x0102".to_vec()));
+        image2.insert("tags".to_string(), TupleValue::Unchanged);
+        let SyncedAfterState {
+            raw_by_column: raw2,
+            canonical_by_field: canonical2,
+        } = synced_after_state(&registration, &image2, Some(&state1)).unwrap();
+        assert_eq!(raw2.get("blob"), Some(&serde_json::json!("\\x0102")));
+        assert_eq!(raw2.get("title"), Some(&serde_json::json!("updated")));
+        assert!(!canonical2.contains_key("f-blob"));
+        assert_eq!(
+            canonical2.get("f-tags"),
+            Some(&serde_json::json!("[\"alpha\",\"beta\"]"))
+        );
+
+        let state2 = SyncedFoldState {
+            row: SyncedRowRef::Pending(1),
+            raw_by_column: raw2,
+            canonical_by_field: canonical2,
+        };
+        let mut image3 = TupleImage::new();
+        image3.insert(
+            "id".to_string(),
+            TupleValue::Text(b"00000000-0000-4000-8000-000000000001".to_vec()),
+        );
+        image3.insert("title".to_string(), TupleValue::Text(b"third".to_vec()));
+        image3.insert("blob".to_string(), TupleValue::Unchanged);
+        image3.insert("tags".to_string(), TupleValue::Unchanged);
+        let SyncedAfterState {
+            raw_by_column: raw3,
+            canonical_by_field: canonical3,
+        } = synced_after_state(&registration, &image3, Some(&state2)).unwrap();
+        assert_eq!(raw3.get("blob"), Some(&serde_json::json!("\\x0102")));
+        assert_eq!(
+            canonical3.get("f-tags"),
+            Some(&serde_json::json!("[\"alpha\",\"beta\"]"))
         );
     }
 }
