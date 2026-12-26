@@ -335,6 +335,134 @@ END;
 $$;
 ALTER FUNCTION synchro.synchro_capture_fence_record() OWNER TO synchro_owner;
 
+ALTER TABLE synchro.sync_registry_fields
+    ADD COLUMN IF NOT EXISTS physical_type_oid OID,
+    ADD COLUMN IF NOT EXISTS physical_typmod INTEGER;
+
+UPDATE synchro.sync_registry_fields AS field
+SET physical_type_oid = attr.atttypid,
+    physical_typmod = attr.atttypmod
+FROM synchro.sync_registry reg
+JOIN pg_catalog.pg_attribute attr
+  ON attr.attrelid = reg.physical_relation_oid
+ AND attr.attnum > 0
+ AND NOT attr.attisdropped
+WHERE field.registry_generation = reg.registry_generation
+  AND field.relation_id = reg.relation_id
+  AND attr.attname = field.physical_column
+  AND field.physical_type_oid IS NULL;
+
+ALTER TABLE synchro.sync_capture_dependency_fields
+    ADD COLUMN IF NOT EXISTS physical_type_oid OID,
+    ADD COLUMN IF NOT EXISTS physical_typmod INTEGER;
+
+UPDATE synchro.sync_capture_dependency_fields AS field
+SET physical_type_oid = attr.atttypid,
+    physical_typmod = attr.atttypmod
+FROM synchro.sync_registry reg
+JOIN pg_catalog.pg_attribute attr
+  ON attr.attrelid = reg.physical_relation_oid
+ AND attr.attnum > 0
+ AND NOT attr.attisdropped
+WHERE field.registry_generation = reg.registry_generation
+  AND field.relation_id = reg.relation_id
+  AND attr.attname = field.physical_column
+  AND field.physical_type_oid IS NULL;
+
+CREATE TABLE IF NOT EXISTS synchro.sync_integrity_faults (
+    fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    fault_class TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    scope_id TEXT,
+    lifecycle TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active', 'resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,
+    CHECK ((lifecycle = 'resolved') = (resolved_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_integrity_faults_active
+    ON synchro.sync_integrity_faults (created_at)
+    WHERE lifecycle = 'active';
+ALTER TABLE synchro.sync_integrity_faults OWNER TO synchro_owner;
+REVOKE ALL ON TABLE synchro.sync_integrity_faults FROM PUBLIC;
+GRANT SELECT, INSERT, UPDATE ON synchro.sync_integrity_faults TO synchro_worker;
+
+DO $fingerprints$
+DECLARE
+    prior_path text := pg_catalog.current_setting('search_path');
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, synchro, pg_temp', true);
+
+    UPDATE synchro.sync_registry reg
+    SET membership_function_fingerprint = pg_catalog.sha256(
+        pg_catalog.convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(p.proowner::bigint::text, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+    )
+    FROM pg_catalog.pg_proc p
+    WHERE reg.membership_function_oid = p.oid
+      AND reg.membership_function_fingerprint IS NOT NULL;
+
+    UPDATE synchro.sync_membership_dependencies dep
+    SET impact_function_fingerprint = pg_catalog.sha256(
+        pg_catalog.convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(p.proowner::bigint::text, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+    )
+    FROM pg_catalog.pg_proc p
+    WHERE dep.impact_function_oid = p.oid;
+
+    UPDATE synchro.sync_assignment_function assign_fn
+    SET definition_sha256 = pg_catalog.encode(
+        pg_catalog.sha256(
+            pg_catalog.convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(p.proowner::bigint::text, 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+        ),
+        'hex'
+    )
+    FROM pg_catalog.pg_proc p
+    WHERE assign_fn.function_oid = p.oid;
+
+    PERFORM pg_catalog.set_config('search_path', prior_path, true);
+END
+$fingerprints$;
+
+CREATE FUNCTION synchro."synchro_wakeup_routing_keys"(
+    "p_user_id" TEXT,
+    "p_client_id" TEXT
+) RETURNS jsonb
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'synchro_wakeup_routing_keys_wrapper';
+ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) OWNER TO synchro_owner;
+ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) SECURITY DEFINER SET search_path = pg_catalog, synchro, pg_temp;
+REVOKE ALL ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) TO synchro_adapter;
+
 UPDATE synchro.sync_extension_build
 SET installed_fingerprint = synchro.synchro_build_fingerprint(),
     installed_at = pg_catalog.now()

@@ -455,6 +455,13 @@ SELECT
     (
         NOT EXISTS (SELECT 1 FROM active_poison)
     ) AS poison_clear,
+    (
+        NOT EXISTS (
+            SELECT 1
+            FROM synchro.sync_integrity_faults fault
+            WHERE fault.lifecycle = 'active'
+        )
+    ) AS integrity_faults_clear,
     (SELECT failure_class FROM active_poison) AS poison_failure_class,
     (SELECT failure_detail FROM active_poison) AS poison_failure_detail,
     (SELECT commit_lsn FROM active_poison) AS poison_commit_lsn,
@@ -764,6 +771,7 @@ impl Default for ReadinessStatus {
             "replication_slot",
             "stream_reset",
             "poison",
+            "integrity_faults",
             "materialization_progress",
             "worker",
             "heartbeat",
@@ -822,6 +830,7 @@ struct RawReadiness {
     replication_slot_valid: bool,
     worker_state_valid: bool,
     poison_clear: bool,
+    integrity_faults_clear: bool,
     poison: Option<PoisonObservation>,
     active_slot_name: Option<String>,
     stream_reset_clear: bool,
@@ -919,6 +928,7 @@ fn load_raw_readiness(
         replication_slot_valid: required_bool(&row, "replication_slot_valid")?,
         worker_state_valid: required_bool(&row, "worker_state_valid")?,
         poison_clear: required_bool(&row, "poison_clear")?,
+        integrity_faults_clear: required_bool(&row, "integrity_faults_clear")?,
         poison,
         active_slot_name: optional_value(&row, "active_slot_name")?,
         stream_reset_clear: required_bool(&row, "stream_reset_clear")?,
@@ -1115,6 +1125,10 @@ pub(crate) fn load_readiness_status_with_configuration(
         known_check(raw.replication_slot_valid, "replication_slot_invalid"),
     );
     status.set("poison", known_check(raw.poison_clear, "blocking_poison"));
+    status.set(
+        "integrity_faults",
+        known_check(raw.integrity_faults_clear, "active_integrity_fault"),
+    );
     status.set(
         "assignment_function",
         known_check(assignment_current, "assignment_function_drifted"),

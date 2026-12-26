@@ -1324,14 +1324,11 @@
         assert!(!response.raw.contains(owner));
 
         let deleted_outcome = &rejected[3];
-        assert_eq!(deleted_outcome["status"], "conflict");
-        assert_eq!(deleted_outcome["code"], "row_deleted");
-        assert_eq!(
-            deleted_outcome["server_version"].as_str(),
-            Some(deleted_version.as_str())
-        );
+        assert_policy_rejection(deleted_outcome);
+        assert!(deleted_outcome.get("server_version").is_none());
         assert!(deleted_outcome.get("server_row").is_none());
         assert!(deleted_outcome.get("row_checksum").is_none());
+        assert!(!response.raw.contains(&deleted_version));
 
         let visible_outcome = &rejected[4];
         assert_eq!(visible_outcome["status"], "conflict");

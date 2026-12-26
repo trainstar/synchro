@@ -863,3 +863,58 @@
             assert_eq!(check["reason"], "worker_state_invalid", "{label}: {check}");
         }
     }
+
+    #[pg_test]
+    fn active_integrity_fault_fails_readiness_until_resolved() {
+        setup_test_tables();
+        Spi::run(
+            "CREATE ROLE synchro_fault_worker
+                 LOGIN REPLICATION NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+             GRANT synchro_worker TO synchro_fault_worker",
+        )
+        .expect("provision fault worker");
+        let database: String = Spi::get_one("SELECT current_database()::text")
+            .expect("load database")
+            .expect("database");
+        let cfg = crate::health::ReadinessConfiguration {
+            database: Some(database),
+            publication: Some("synchro_pub".to_string()),
+            worker_login: Some("synchro_fault_worker".to_string()),
+            max_heartbeat_age_seconds: 30,
+            max_wal_lag_bytes: i32::MAX,
+            max_wal_lag_seconds: 30,
+            max_retained_wal_mib: 1024,
+        };
+
+        let clean = crate::health::load_readiness_status_with_configuration(cfg.clone()).detail();
+        assert_eq!(clean["checks"]["integrity_faults"]["state"], "ok", "{clean}");
+
+        Spi::run(
+            "INSERT INTO synchro.sync_integrity_faults (fault_class, detail, scope_id)
+             VALUES ('checksum_mismatch', 'test fault', 'user:u1')",
+        )
+        .expect("insert active fault");
+        let faulted = crate::health::load_readiness_status_with_configuration(cfg.clone()).detail();
+        assert_eq!(faulted["ready"], false, "{faulted}");
+        assert_eq!(
+            faulted["checks"]["integrity_faults"]["state"], "failed",
+            "{faulted}"
+        );
+        assert_eq!(
+            faulted["checks"]["integrity_faults"]["reason"],
+            "active_integrity_fault",
+            "{faulted}"
+        );
+
+        Spi::run(
+            "UPDATE synchro.sync_integrity_faults
+             SET lifecycle = 'resolved', resolved_at = now()
+             WHERE lifecycle = 'active'",
+        )
+        .expect("resolve fault");
+        let cleared = crate::health::load_readiness_status_with_configuration(cfg).detail();
+        assert_eq!(
+            cleared["checks"]["integrity_faults"]["state"], "ok",
+            "{cleared}"
+        );
+    }

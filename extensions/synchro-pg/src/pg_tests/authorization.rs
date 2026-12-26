@@ -726,3 +726,34 @@ fn fixed_group_roles_have_only_negative_role_attributes() {
     .expect("fixed group role attribute query");
     assert_eq!(valid, Some(true));
 }
+
+#[pg_test]
+fn rls_rejects_extra_write_policy_allows_shared_select() {
+    setup_test_tables();
+
+    // A second permissive SELECT policy for synchro_owner is allowed (shared read).
+    Spi::run(
+        "CREATE POLICY extra_shared_select ON public.test_orders
+         AS PERMISSIVE FOR SELECT TO synchro_owner USING (true)",
+    )
+    .expect("create shared select policy");
+    let ok_with_select = Spi::connect(|client| {
+        crate::registry::load_registry_from_client(client).map(|_| ())
+    })
+    .is_ok();
+    assert!(ok_with_select, "shared SELECT policy must remain allowed");
+
+    // Adding an extra permissive UPDATE policy for synchro_owner must fail validation.
+    Spi::run(
+        "CREATE POLICY extra_write_bypass ON public.test_orders
+         AS PERMISSIVE FOR UPDATE TO synchro_owner USING (true) WITH CHECK (true)",
+    )
+    .expect("create extra write policy");
+    let rejected = PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        Spi::connect(|client| crate::registry::load_registry_from_client(client).map(|_| ()))
+            .is_ok()
+    }))
+    .catch_others(|_| false)
+    .execute();
+    assert!(!rejected, "extra permissive write policy must be rejected");
+}

@@ -25,6 +25,7 @@ mod seed_token;
 mod spi_helpers;
 mod stream_position;
 mod stream_reset;
+mod wakeup;
 mod wal_decoder;
 
 pgrx::pg_module_magic!();
@@ -266,6 +267,8 @@ CREATE TABLE IF NOT EXISTS sync_registry_fields (
     nullable BOOLEAN NOT NULL,
     writable BOOLEAN NOT NULL,
     primary_key BOOLEAN NOT NULL,
+    physical_type_oid OID,
+    physical_typmod INTEGER,
     PRIMARY KEY (registry_generation, relation_id, field_id),
     UNIQUE (registry_generation, relation_id, physical_column),
     FOREIGN KEY (registry_generation, relation_id)
@@ -285,6 +288,8 @@ CREATE TABLE IF NOT EXISTS sync_capture_dependency_fields (
     portable_type TEXT NOT NULL,
     nullable BOOLEAN NOT NULL,
     capture_key BOOLEAN NOT NULL,
+    physical_type_oid OID,
+    physical_typmod INTEGER,
     PRIMARY KEY (registry_generation, relation_id, physical_column),
     FOREIGN KEY (registry_generation, relation_id)
         REFERENCES sync_registry(registry_generation, relation_id) ON DELETE CASCADE
@@ -2045,6 +2050,20 @@ CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
     ON sync_slot_operations (slot_name, operation_kind, created_at)
     WHERE state = 'pending';
 
+CREATE TABLE IF NOT EXISTS sync_integrity_faults (
+    fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    fault_class TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    scope_id TEXT,
+    lifecycle TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active', 'resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,
+    CHECK ((lifecycle = 'resolved') = (resolved_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_integrity_faults_active
+    ON sync_integrity_faults (created_at)
+    WHERE lifecycle = 'active';
+
 CREATE OR REPLACE FUNCTION synchro_capture_truncate_guard()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -2187,7 +2206,7 @@ BEGIN
             WHEN function_record.proname IN (
                 'synchro_contract_info', 'synchro_connect', 'synchro_pull', 'synchro_push',
                 'synchro_rebuild', 'synchro_schema_manifest', 'synchro_tables', 'synchro_readiness',
-                'synchro_build_fingerprint'
+                'synchro_build_fingerprint', 'synchro_wakeup_routing_keys'
             ) THEN 'synchro_adapter'
              WHEN function_record.proname IN (
                  'synchro_portable_seed_manifest', 'synchro_portable_seed_scope'
@@ -2278,7 +2297,7 @@ GRANT SELECT, UPDATE ON synchro.sync_write_fences TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_wal_transactions,
     synchro.sync_wal_events, synchro.sync_wal_progress,
     synchro.sync_wal_poison, synchro.sync_wal_worker_state,
-    synchro.sync_slot_operations TO synchro_worker;
+    synchro.sync_slot_operations, synchro.sync_integrity_faults TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_captured_rows,
     synchro.sync_capture_dependency_rows, synchro.sync_bucket_edges TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_captured_projections TO synchro_worker;

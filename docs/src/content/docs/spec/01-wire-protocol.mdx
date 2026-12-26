@@ -679,7 +679,7 @@ HTTP 200 push success has only these per-mutation statuses:
 | Status | Array | Codes | Required authoritative data |
 | --- | --- | --- | --- |
 | `applied` | `accepted` | No `code` | New `server_version` is required. The outcome reports the row state after its push unit, for every operation. A row that exists after the unit, which includes a source tombstone, requires full `server_row` and matching `row_checksum`. A row that does not exist after the unit, such as after a fence-only delete, omits both. |
-| `conflict` | `rejected` | `version_conflict`, `row_already_exists`, `row_deleted`, `row_not_found` | `message` plus current authoritative state. A live row or source tombstone includes row, matching checksum, and version. A fence-only delete includes version without row or checksum. True absence includes neither. |
+| `conflict` | `rejected` | `version_conflict`, `row_already_exists`, `row_deleted`, `row_not_found` | `message` plus current authoritative state. A live row or visible source tombstone includes row, matching checksum, and version. A fence-only delete without current row-level authorization returns `policy_rejected` with no metadata; a caller's own same-transaction fence-only delete includes version without row or checksum. True absence includes neither. |
 | `rejected_terminal` | `rejected` | `schema_incompatible`, `table_not_synced`, `policy_rejected`, `validation_failed`, `atomic_batch_rejected` | `message`; no `server_row` or `server_version`. `schema_incompatible` also requires `retryable: false`, authored and current schema references, and sorted `incompatible_field_ids`. |
 
 Every row in this table also requires `outcome_schema`. A first execution uses
@@ -714,7 +714,7 @@ When multiple terminal semantic rules apply, classification order is `schema_inc
 
 A write policy denial by the source relation has `rejected_terminal` with `policy_rejected` and no `server_row`, `row_checksum`, or `server_version`. The server detects these denials during row-state evaluation and the source write, after the checks above pass:
 
-- Row security hides a live target row from the caller. That row is not `absent`. The rule applies to every operation and base relation. The server identifies a hidden row from its authoritative row version state. A row that this state marks as deleted keeps the `row_deleted` conflict. A row that another transaction commits during the evaluation is not hidden when the caller can see it.
+- Row security hides a live target row from the caller, or a prior transaction hard-deleted the row leaving no visible source row for row security to authorize. Neither state is `absent`. The rule applies to every operation and base relation. The server identifies these states from its authoritative row version state and returns `policy_rejected` with no row content, checksum, or version. A visible source tombstone (soft-deleted row authorized by row security) keeps the `row_deleted` conflict. A row that another transaction commits during the evaluation is not hidden when the caller can see it.
 - An update or delete changes zero rows, although the server holds the lock on the target row. A row security clause or a `BEFORE` trigger that returns `NULL` causes this result.
 - An insert changes zero rows, and the caller can see no conflicting row.
 - A new or changed row fails a row security `WITH CHECK` expression.

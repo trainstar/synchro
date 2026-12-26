@@ -1467,21 +1467,32 @@ pub(crate) fn hydrate_records(
         return Ok(vec![]);
     }
 
-    // Build timestamp expressions.
+    // Build timestamp expressions (respect physical timestamptz vs naive timestamp).
+    let timestamp_col_is_naive = |col: &str| {
+        table_reg
+            .fields
+            .iter()
+            .find(|f| f.physical_column == col)
+            .is_some_and(|f| f.physical_type_oid == Some(1114))
+    };
     let updated_at_expr = if table_reg.has_updated_at {
-        format!(
-            "to_char(timezone('UTC', t.{}), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
-            pg_quote_ident(&table_reg.updated_at_col)
-        )
+        let col = pg_quote_ident(&table_reg.updated_at_col);
+        if timestamp_col_is_naive(&table_reg.updated_at_col) {
+            format!("to_char(t.{col}, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
+        } else {
+            format!("to_char(timezone('UTC', t.{col}), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
+        }
     } else {
         "NULL::text".into()
     };
 
     let deleted_at_expr = if table_reg.has_deleted_at {
-        format!(
-            "to_char(timezone('UTC', t.{}), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
-            pg_quote_ident(&table_reg.deleted_at_col)
-        )
+        let col = pg_quote_ident(&table_reg.deleted_at_col);
+        if timestamp_col_is_naive(&table_reg.deleted_at_col) {
+            format!("to_char(t.{col}, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
+        } else {
+            format!("to_char(timezone('UTC', t.{col}), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
+        }
     } else {
         "NULL::text".into()
     };
@@ -1578,9 +1589,17 @@ pub(crate) fn synced_row_projection_sql(table_reg: &TableRegistration, row_alias
                 "decimal" => format!("to_jsonb(trim_scale(({column})::numeric)::text)"),
                 "float" => format!("to_jsonb(({column})::float8)"),
                 "boolean" => format!("to_jsonb(({column})::boolean)"),
-                "datetime" => format!(
-                    "to_jsonb(to_char(timezone('UTC', {column}), 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
-                ),
+                "datetime" => {
+                    if field.physical_type_oid == Some(1114) {
+                        format!(
+                            "to_jsonb(to_char({column}, 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
+                        )
+                    } else {
+                        format!(
+                            "to_jsonb(to_char(timezone('UTC', {column}), 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))"
+                        )
+                    }
+                }
                 "date" => format!("to_jsonb(to_char({column}, 'YYYY-MM-DD'))"),
                 "time" => format!("to_jsonb(to_char({column}, 'HH24:MI:SS.US'))"),
                 "json" => format!("to_jsonb(to_jsonb({column})::text)"),

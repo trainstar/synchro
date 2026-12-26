@@ -1373,3 +1373,31 @@
         assert!(second["checksums"]["user:u1"]["digest"].as_str().is_some());
         assert!(second["checksums"]["shared:alpha"]["digest"].as_str().is_some());
     }
+
+    #[pg_test]
+    fn test_wakeup_routing_keys_returns_opaque_keys_for_client() {
+        setup_test_tables();
+        register_shared_scope("shared:live", false);
+        register_client("u1", "c1");
+
+        let resp: pgrx::JsonB =
+            Spi::get_one("SELECT synchro_wakeup_routing_keys('u1', 'c1')")
+                .unwrap()
+                .expect("wakeup routing keys");
+        assert!(resp.0.get("error").is_none(), "{}", resp.0);
+        let keys = resp.0["routing_keys"]
+            .as_array()
+            .expect("routing_keys array");
+        assert_eq!(keys.len(), 2, "{}", resp.0);
+        for key in keys {
+            let s = key.as_str().expect("hex routing key");
+            assert_eq!(s.len(), 32);
+            assert!(!s.contains("u1") && !s.contains("shared"));
+        }
+
+        let unknown: pgrx::JsonB =
+            Spi::get_one("SELECT synchro_wakeup_routing_keys('nobody', 'c9')")
+                .unwrap()
+                .expect("unknown wakeup response");
+        assert_eq!(unknown.0["error"]["code"].as_str(), Some("auth_required"));
+    }

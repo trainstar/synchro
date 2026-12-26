@@ -93,14 +93,16 @@ struct RowState {
     data: Option<serde_json::Value>,
     row_version: Option<String>,
     deleted: bool,
+    deleted_in_current_tx: bool,
 }
 
 impl RowState {
     /// The capture fence trigger updates `sync_row_versions` in the transaction of each
-    /// source write. Thus, a live version without a visible source row identifies a
-    /// present row that the row security of the source relation hides from the caller.
+    /// source write. A live version without a visible source row identifies an RLS-hidden
+    /// live row, and a hard-deleted version from a prior transaction has no remaining source
+    /// row for RLS to authorize. Both must return policy_rejected with no conflict metadata.
     fn hidden_by_row_security(&self) -> bool {
-        self.data.is_none() && !self.deleted
+        self.data.is_none() && !(self.deleted && self.deleted_in_current_tx)
     }
 }
 
@@ -1514,6 +1516,16 @@ fn evaluate_mutation(
         },
     );
 
+    if existing
+        .as_ref()
+        .is_some_and(RowState::hidden_by_row_security)
+    {
+        return policy_evaluation(
+            mutation,
+            outcome_schema,
+            registered_target(table_reg, &pk_field_id, &pk_value, row_identity),
+        );
+    }
     if existing.as_ref().is_some_and(|row| row.deleted) {
         return conflict_evaluation(
             mutation,
@@ -1527,16 +1539,6 @@ fn evaluate_mutation(
                 record_id: &record_id,
                 row_identity,
             },
-        );
-    }
-    if existing
-        .as_ref()
-        .is_some_and(RowState::hidden_by_row_security)
-    {
-        return policy_evaluation(
-            mutation,
-            outcome_schema,
-            registered_target(table_reg, &pk_field_id, &pk_value, row_identity),
         );
     }
 
@@ -2612,10 +2614,19 @@ fn load_existing_record(
     let mut source = load_source(false);
     let versions = client
         .select(
-            "SELECT row_version::text AS row_version, deleted
-             FROM sync_row_versions
-             WHERE relation_id = $1::uuid AND record_id = $2
-             FOR UPDATE",
+            "SELECT v.row_version::text AS row_version,
+                    v.deleted,
+                    COALESCE(
+                        f.transaction_xid = pg_catalog.pg_current_xact_id()
+                        AND f.mutation_id IS NOT NULL
+                        AND f.user_id = NULLIF(pg_catalog.current_setting('synchro.user_id', true), '')
+                        AND f.client_id = NULLIF(pg_catalog.current_setting('synchro.client_id', true), ''),
+                        false
+                    ) AS deleted_in_current_tx
+             FROM sync_row_versions v
+             LEFT JOIN sync_write_fences f ON f.fence_id = v.fence_id
+             WHERE v.relation_id = $1::uuid AND v.record_id = $2
+             FOR UPDATE OF v",
             None,
             &[table_reg.relation_id.as_str().into(), record_id.into()],
         )
@@ -2627,9 +2638,12 @@ fn load_existing_record(
             row.get_by_name::<bool, &str>("deleted")
                 .unwrap_or(Some(false))
                 .unwrap_or(false),
+            row.get_by_name::<bool, &str>("deleted_in_current_tx")
+                .unwrap_or(Some(false))
+                .unwrap_or(false),
         )
     });
-    if source.is_none() && version.as_ref().is_some_and(|(_, deleted)| !deleted) {
+    if source.is_none() && version.as_ref().is_some_and(|(_, deleted, _)| !deleted) {
         // A writer can commit a new row between the two reads. Each writer changes the version
         // row in its own transaction, so the locked version fixes the committed source state.
         // A writer locks the source row before the version row. NOWAIT fails this push with a
@@ -2640,11 +2654,13 @@ fn load_existing_record(
         (None, None) => None,
         (source, version) => {
             let (source_deleted, data) = source.unwrap_or((false, None));
-            let (row_version, version_deleted) = version.unwrap_or((None, false));
+            let (row_version, version_deleted, deleted_in_current_tx) =
+                version.unwrap_or((None, false, false));
             Some(RowState {
                 data,
                 row_version,
                 deleted: source_deleted || version_deleted,
+                deleted_in_current_tx,
             })
         }
     }

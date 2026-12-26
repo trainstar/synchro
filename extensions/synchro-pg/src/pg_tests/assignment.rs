@@ -120,9 +120,25 @@ fn assignment_registration() -> Option<Value> {
                  'function_schema', function_schema,
                  'function_name', function_name,
                  'max_scopes', max_scopes,
-                 'definition_matches', definition_sha256 = encode(
-                     sha256(convert_to(pg_get_functiondef(function_oid), 'UTF8')),
-                     'hex'
+                 'definition_matches', definition_sha256 = (
+                     SELECT encode(
+                         sha256(
+                             convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+                             || decode('00', 'hex')
+                             || convert_to(p.proowner::bigint::text, 'UTF8')
+                             || decode('00', 'hex')
+                             || convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+                             || decode('00', 'hex')
+                             || convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+                             || decode('00', 'hex')
+                             || convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+                             || decode('00', 'hex')
+                             || convert_to(pg_get_functiondef(p.oid), 'UTF8')
+                         ),
+                         'hex'
+                     )
+                     FROM pg_catalog.pg_proc p
+                     WHERE p.oid = function_oid
                  )
              )
              FROM synchro.sync_assignment_function

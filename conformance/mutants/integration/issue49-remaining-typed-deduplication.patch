@@ -1,10 +1,17 @@
 diff --git a/extensions/synchro-pg/src/pull.rs b/extensions/synchro-pg/src/pull.rs
 --- a/extensions/synchro-pg/src/pull.rs
 +++ b/extensions/synchro-pg/src/pull.rs
-@@ -857,4 +857,4 @@ fn query_scope_candidates(
--                 SELECT DISTINCT ON (relation_id, record_id) *
-+                 SELECT DISTINCT ON (record_id, operation) *
-                  FROM eligible
--                 ORDER BY relation_id, record_id,
-+                 ORDER BY record_id, operation,
-                           commit_lsn::pg_lsn DESC, event_ordinal DESC, effect_ordinal DESC
+@@ -1057,5 +1057,5 @@ fn query_all_scope_candidates(
+              ), retained AS (
+-                 SELECT DISTINCT ON (c.bucket_id, c.relation_id, c.record_id)
++                 SELECT DISTINCT ON (c.bucket_id, c.record_id, c.operation)
+                         c.bucket_id, c.table_name, c.record_id, c.operation,
+                         c.stream_generation, c.commit_lsn,
+                         c.event_ordinal, c.effect_ordinal,
+@@ -1075,5 +1075,5 @@ fn query_all_scope_candidates(
+                            (c.commit_lsn, c.event_ordinal, c.effect_ordinal) >
+                            (rs.after_lsn, rs.after_event, rs.after_effect))
+                    )
+-                 ORDER BY c.bucket_id, c.relation_id, c.record_id,
++                 ORDER BY c.bucket_id, c.record_id, c.operation,
+                           c.commit_lsn DESC, c.event_ordinal DESC, c.effect_ordinal DESC

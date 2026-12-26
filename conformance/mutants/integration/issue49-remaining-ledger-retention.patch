@@ -1,7 +1,7 @@
 diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 --- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 +++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-@@ -553,11 +553,7 @@
+@@ -578,11 +578,7 @@
         AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
          RETURN NEW;
      END IF;
@@ -14,7 +14,7 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
          RETURN OLD;
      END IF;
      RAISE EXCEPTION 'push ledger rows are immutable outside client retirement'
-@@ -570,11 +566,7 @@
+@@ -595,11 +591,7 @@
  LANGUAGE plpgsql
  AS $$
  BEGIN
@@ -27,21 +27,21 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
          RETURN OLD;
      END IF;
      IF TG_OP = 'DELETE'
-@@ -2144,7 +2136,7 @@
+@@ -2212,7 +2204,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/compaction.rs:81
-+-- synchro-pg/src/compaction.rs:91
+--- synchro-pg/src/compaction.rs:83
++-- synchro-pg/src/compaction.rs:93
  -- synchro_pg::compaction::synchro_inject_client_retention_expiry
  CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
  	"p_user_id" TEXT, /* core::option::Option<&str> */
-@@ -2580,7 +2572,7 @@
+@@ -2647,7 +2639,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2029
-+-- synchro-pg/src/lib.rs:2021
+--- synchro-pg/src/lib.rs:2086
++-- synchro-pg/src/lib.rs:2078
  -- finalize
  
  DO $roles$
@@ -51,6 +51,7 @@ diff --git a/extensions/synchro-pg/src/compaction.rs b/extensions/synchro-pg/src
 @@ -68,6 +68,16 @@
          validate_stale_inputs(client, p_stale_threshold);
          let deactivated = deactivate_stale_clients(client, p_stale_threshold, p_batch_size);
+         let deleted_expired_rebuilds = collect_expired_rebuilds(client, p_batch_size);
          let (deleted_entries, last_deleted_seq) = delete_acknowledged_effects(client, p_batch_size);
 +        let _ = client
 +            .update("DELETE FROM sync_push_mutations", None, &[])
@@ -68,7 +69,7 @@ diff --git a/extensions/synchro-pg/src/compaction.rs b/extensions/synchro-pg/src
 diff --git a/extensions/synchro-pg/src/lib.rs b/extensions/synchro-pg/src/lib.rs
 --- a/extensions/synchro-pg/src/lib.rs
 +++ b/extensions/synchro-pg/src/lib.rs
-@@ -582,11 +582,7 @@
+@@ -609,11 +609,7 @@
         AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
          RETURN NEW;
      END IF;
@@ -81,7 +82,7 @@ diff --git a/extensions/synchro-pg/src/lib.rs b/extensions/synchro-pg/src/lib.rs
          RETURN OLD;
      END IF;
      RAISE EXCEPTION 'push ledger rows are immutable outside client retirement'
-@@ -599,11 +595,7 @@
+@@ -626,11 +622,7 @@
  LANGUAGE plpgsql
  AS $$
  BEGIN

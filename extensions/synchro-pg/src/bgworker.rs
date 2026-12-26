@@ -4017,39 +4017,70 @@ fn materialize_transaction(
     )
     .map_err(|_| failure("scope_evaluation_failed", transaction.commit_lsn))?;
 
-    client
+    let wakeup_row = client
         .update(
-            "UPDATE synchro.sync_wal_transactions
-             SET effect_count = $3
-             WHERE stream_generation = $1 AND commit_lsn = $2::pg_lsn",
-            None,
-            &[
-                stream_generation.as_str().into(),
-                format_lsn(transaction.commit_lsn).as_str().into(),
-                effect_count.into(),
-            ],
-        )
-        .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
-
-    client
-        .update(
-            "UPDATE synchro.sync_wal_progress
-             SET stream_generation = $1,
-                 materialized_commit_lsn = $2::pg_lsn,
-                 materialized_end_lsn = $3::pg_lsn,
-                 processed_end_lsn = $3::pg_lsn,
-                 registry_generation = $4,
-                 updated_at = now()
-             WHERE singleton = true",
+            "WITH updated_tx AS (
+                 UPDATE synchro.sync_wal_transactions
+                 SET effect_count = $5
+                 WHERE stream_generation = $1 AND commit_lsn = $2::pg_lsn
+                 RETURNING 1
+             ), updated_progress AS (
+                 UPDATE synchro.sync_wal_progress
+                 SET stream_generation = $1,
+                     materialized_commit_lsn = $2::pg_lsn,
+                     materialized_end_lsn = $3::pg_lsn,
+                     processed_end_lsn = $3::pg_lsn,
+                     registry_generation = $4,
+                     updated_at = now()
+                 WHERE singleton = true
+                 RETURNING 1
+             )
+             SELECT r.cursor_secret,
+                    CASE WHEN $5 > 0 THEN
+                        ARRAY(
+                            SELECT DISTINCT c.bucket_id
+                            FROM synchro.sync_changelog c
+                            WHERE c.stream_generation = $1
+                              AND c.commit_lsn = $2::pg_lsn
+                            ORDER BY c.bucket_id
+                            LIMIT 65
+                        )
+                    ELSE ARRAY[]::text[]
+                    END AS affected_scopes
+             FROM synchro.sync_runtime_state r
+             CROSS JOIN updated_tx
+             CROSS JOIN updated_progress
+             WHERE r.singleton = true",
             None,
             &[
                 stream_generation.as_str().into(),
                 format_lsn(transaction.commit_lsn).as_str().into(),
                 format_lsn(transaction.end_lsn).as_str().into(),
                 active_generation.into(),
+                effect_count.into(),
             ],
         )
         .map_err(|_| failure("transaction_commit_failed", transaction.commit_lsn))?;
+    if effect_count > 0 {
+        if let Some(row) = wakeup_row.into_iter().next() {
+            let cursor_secret = row
+                .get_by_name::<String, &str>("cursor_secret")
+                .ok()
+                .flatten();
+            let affected_scopes = row
+                .get_by_name::<Vec<String>, &str>("affected_scopes")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if let Some(secret) = cursor_secret {
+                let _ = crate::wakeup::emit_wakeup_notify_with_secret(
+                    client,
+                    &secret,
+                    &affected_scopes,
+                );
+            }
+        }
+    }
     repair_same_position_poison(client, &stream_generation, transaction.commit_lsn)?;
 
     Ok(MaterializedTransaction {
@@ -8481,6 +8512,8 @@ mod tests {
             nullable: true,
             writable: false,
             primary_key: false,
+            physical_type_oid: None,
+            physical_typmod: None,
         };
 
         assert_eq!(
@@ -8647,6 +8680,8 @@ mod tests {
                     nullable: false,
                     writable: false,
                     primary_key: true,
+                    physical_type_oid: None,
+                    physical_typmod: None,
                 },
                 crate::registry::FieldRegistration {
                     field_id: "f-title".to_string(),
@@ -8658,6 +8693,8 @@ mod tests {
                     nullable: false,
                     writable: true,
                     primary_key: false,
+                    physical_type_oid: None,
+                    physical_typmod: None,
                 },
                 crate::registry::FieldRegistration {
                     field_id: "f-blob".to_string(),
@@ -8669,6 +8706,8 @@ mod tests {
                     nullable: true,
                     writable: true,
                     primary_key: false,
+                    physical_type_oid: None,
+                    physical_typmod: None,
                 },
                 crate::registry::FieldRegistration {
                     field_id: "f-tags".to_string(),
@@ -8680,6 +8719,8 @@ mod tests {
                     nullable: true,
                     writable: true,
                     primary_key: false,
+                    physical_type_oid: None,
+                    physical_typmod: None,
                 },
             ],
             capture_fields: Vec::new(),
