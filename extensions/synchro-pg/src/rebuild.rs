@@ -19,7 +19,7 @@ use crate::rebuild_token::{
 };
 use crate::registry::{load_registry_from_client, TableRegistration};
 use crate::spi_helpers::{
-    column_arrays, current_utc_timestamp, decode_digest, encoded_batches, required_text,
+    column_arrays, current_utc_timestamp, decode_digest, required_text, sized_batches,
 };
 use crate::stream_position::{StreamBoundary, StreamPosition};
 
@@ -87,7 +87,9 @@ struct RebuildSession {
 
 struct StagedRecord {
     row_identity: Vec<u8>,
-    record: RebuildRecord,
+    table: String,
+    checksum: ChecksumObject,
+    encoded: Vec<u8>,
 }
 
 enum RebuildOutput {
@@ -364,10 +366,7 @@ fn rebuild(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildOutput {
             }
         };
         snapshot.release();
-        let chunks = match pack_chunks(&staged_records, request.limit as usize) {
-            Ok(chunks) => chunks,
-            Err(_) => return integrity_failure_with_log("encoding snapshot"),
-        };
+        let chunks = pack_chunks(&staged_records, request.limit as usize);
         let session = create_session(
             client,
             p_user_id,
@@ -689,26 +688,24 @@ fn verify_staged_record(
 ) -> Result<StagedRecord, String> {
     let table = prepared_table.registration;
     let table_name = row
-        .get_by_name::<String, &str>("table_name")
+        .get::<String>(2)
         .map_err(|error| format!("reading rebuild table_name: {error}"))?
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "rebuild table_name is missing".to_string())?;
     let record_id = row
-        .get_by_name::<String, &str>("record_id")
+        .get::<String>(3)
         .map_err(|error| format!("reading rebuild record_id: {error}"))?
         .ok_or_else(|| "rebuild record_id is missing".to_string())?;
     if table.table_name != table_name {
         return Err("rebuild edge table identity is invalid".to_string());
     }
-    let row_identity = row
-        .get_by_name::<Vec<u8>, _>("edge_identity")
-        .map_err(|e| e.to_string())?;
+    let row_identity = row.get::<Vec<u8>>(4).map_err(|e| e.to_string())?;
     let edge_checksum = row
-        .get_by_name::<Vec<u8>, &str>("edge_checksum")
+        .get::<Vec<u8>>(5)
         .map_err(|error| format!("reading rebuild edge checksum: {error}"))?
         .ok_or_else(|| "rebuild edge checksum is missing".to_string())?;
     let captured_checksum = row
-        .get_by_name::<Vec<u8>, &str>("captured_checksum")
+        .get::<Vec<u8>>(9)
         .map_err(|error| format!("reading rebuild captured checksum: {error}"))?
         .ok_or_else(|| "rebuild captured row is missing".to_string())?;
     let row_checksum = decode_digest(
@@ -719,12 +716,12 @@ fn verify_staged_record(
         return Err("rebuild edge checksum differs from captured row".to_string());
     }
     let edge_version = row
-        .get_by_name::<String, &str>("edge_row_version")
+        .get::<String>(6)
         .map_err(|error| format!("reading rebuild edge version: {error}"))?
         .filter(|version| !version.is_empty())
         .ok_or_else(|| "rebuild edge version is missing".to_string())?;
     let server_version = row
-        .get_by_name::<String, &str>("captured_row_version")
+        .get::<String>(8)
         .map_err(|error| format!("reading rebuild captured version: {error}"))?
         .filter(|version| !version.is_empty())
         .ok_or_else(|| "rebuild captured version is missing".to_string())?;
@@ -732,30 +729,30 @@ fn verify_staged_record(
         return Err("rebuild edge version differs from captured row".to_string());
     }
     let deleted = row
-        .get_by_name::<bool, &str>("captured_deleted")
+        .get::<bool>(10)
         .map_err(|error| format!("reading rebuild captured deletion state: {error}"))?
         .ok_or_else(|| "rebuild captured deletion state is missing".to_string())?;
     if deleted {
         return Err("rebuild edge references a captured tombstone".to_string());
     }
-    let source_stream_generation = snapshot_required_text(&row, "source_stream_generation")?;
-    let captured_generation = snapshot_required_positive_i64(&row, "registry_generation")?;
+    let source_stream_generation = snapshot_required_text(&row, 11, "source_stream_generation")?;
+    let captured_generation = snapshot_required_positive_i64(&row, 17, "registry_generation")?;
     if source_stream_generation != boundary.stream_generation
         || captured_generation != table.registry_generation
     {
         return Err("rebuild captured row binding is invalid".to_string());
     }
     let source_reset_id = row
-        .get_by_name::<String, &str>("source_reset_id")
+        .get::<String>(14)
         .map_err(|error| format!("reading rebuild reset provenance: {error}"))?;
     if source_reset_id.is_some() {
-        let reset_stream_generation = snapshot_required_text(&row, "reset_stream_generation")?;
-        let reset_lifecycle = snapshot_required_text(&row, "reset_lifecycle")?;
+        let reset_stream_generation = snapshot_required_text(&row, 15, "reset_stream_generation")?;
+        let reset_lifecycle = snapshot_required_text(&row, 16, "reset_lifecycle")?;
         let source_commit_lsn = row
-            .get_by_name::<String, &str>("source_commit_lsn")
+            .get::<String>(12)
             .map_err(|error| format!("reading rebuild source LSN: {error}"))?;
         let source_event_ordinal = row
-            .get_by_name::<i64, &str>("source_event_ordinal")
+            .get::<i64>(13)
             .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?;
         if reset_stream_generation != boundary.stream_generation
             || !matches!(reset_lifecycle.as_str(), "activated" | "cleanup_complete")
@@ -765,8 +762,8 @@ fn verify_staged_record(
             return Err("rebuild reset baseline binding is invalid".to_string());
         }
     } else {
-        let source_commit_lsn = snapshot_required_text(&row, "source_commit_lsn")?;
-        row.get_by_name::<i64, &str>("source_event_ordinal")
+        let source_commit_lsn = snapshot_required_text(&row, 12, "source_commit_lsn")?;
+        row.get::<i64>(13)
             .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?
             .filter(|ordinal| *ordinal >= 0)
             .ok_or_else(|| "rebuild source event ordinal is invalid".to_string())?;
@@ -778,7 +775,7 @@ fn verify_staged_record(
         }
     }
     let row = row
-        .get_by_name::<pgrx::JsonB, &str>("row_data")
+        .get::<pgrx::JsonB>(7)
         .map_err(|error| format!("reading rebuild captured row: {error}"))?
         .map(|value| value.0)
         .filter(serde_json::Value::is_object)
@@ -804,12 +801,19 @@ fn verify_staged_record(
         row_checksum: ChecksumObject::new(row_checksum),
         server_version,
     };
+    stage_record(canonical.identity, record)
+}
+
+fn stage_record(row_identity: Vec<u8>, record: RebuildRecord) -> Result<StagedRecord, String> {
     record
         .validate()
         .map_err(|error| format!("invalid rebuild record: {error}"))?;
     Ok(StagedRecord {
-        row_identity: canonical.identity,
-        record,
+        row_identity,
+        encoded: encode_record(&record)
+            .map_err(|error| format!("encoding rebuild record: {error}"))?,
+        table: record.table,
+        checksum: record.row_checksum,
     })
 }
 
@@ -862,9 +866,29 @@ fn stage_records(
             &[scope_id.into()],
             1000,
             |rows| -> Result<(), String> {
+                rows.check_columns(&[
+                    "relation_id",
+                    "table_name",
+                    "record_id",
+                    "edge_identity",
+                    "edge_checksum",
+                    "edge_row_version",
+                    "row_data",
+                    "captured_row_version",
+                    "captured_checksum",
+                    "captured_deleted",
+                    "source_stream_generation",
+                    "source_commit_lsn",
+                    "source_event_ordinal",
+                    "source_reset_id",
+                    "reset_stream_generation",
+                    "reset_lifecycle",
+                    "registry_generation",
+                ])
+                .map_err(|_| "invalid rebuild staging projection".to_string())?;
                 for row in rows {
                     let relation_id = row
-                        .get_by_name::<String, &str>("relation_id")
+                        .get::<String>(1)
                         .map_err(|error| format!("reading rebuild relation_id: {error}"))?
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| "rebuild relation_id is missing".to_string())?;
@@ -891,10 +915,9 @@ fn stage_records(
         )
         .map_err(|error| format!("loading rebuild source projections: {error}"))??;
     staged.sort_by(|left, right| {
-        left.record
-            .table
+        left.table
             .as_bytes()
-            .cmp(right.record.table.as_bytes())
+            .cmp(right.table.as_bytes())
             .then_with(|| left.row_identity.cmp(&right.row_identity))
     });
     let schema_hash = SchemaHash::from_lower_hex(schema_hash)
@@ -908,12 +931,7 @@ fn stage_records(
     .map_err(|error| format!("initializing rebuild snapshot checksum: {error}"))?;
     let mut by_identity = staged
         .iter()
-        .map(|record| {
-            (
-                record.row_identity.as_slice(),
-                record.record.row_checksum.digest(),
-            )
-        })
+        .map(|record| (record.row_identity.as_slice(), record.checksum.digest()))
         .collect::<Vec<_>>();
     // This sorted index spans the entire snapshot, including page boundaries.
     by_identity.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -1025,41 +1043,91 @@ struct Chunk {
     digest: [u8; 32],
 }
 
-fn pack_chunks(staged: &[StagedRecord], limit: usize) -> Result<Option<Vec<Chunk>>, String> {
-    let mut chunks = Vec::new();
-    let mut first = 0;
-    let mut flush = |mut records: Vec<u8>, count| {
-        records.push(b']');
-        chunks.push(Chunk {
-            first,
-            count,
-            digest: Sha256::digest(&records).into(),
-            records,
-        });
-        first += i64::from(count);
-    };
-    for page in staged.chunks(limit) {
-        let mut records = vec![b'['];
-        let mut count = 0;
-        for row in page {
-            let encoded = canonical_bytes(&row.record)?;
-            if encoded.len() + 2 > MAX_CHUNK_BYTES {
-                return Ok(None);
-            }
-            if count > 0 && records.len() + encoded.len() + 2 > CHUNK_TARGET {
-                flush(records, count);
-                records = vec![b'['];
-                count = 0;
-            }
-            if count > 0 {
-                records.push(b',');
-            }
-            records.extend_from_slice(&encoded);
-            count += 1;
+// RFC 8785 orders these fixed members by UTF-16 code unit. The validated
+// field maps normally contain only ASCII UUIDs in sorted order. Use the
+// general encoder for other key orders, nested containers and binary64.
+fn encode_fields(out: &mut Vec<u8>, fields: &serde_json::Value) -> serde_json::Result<()> {
+    let object = fields.as_object().expect("validated rebuild object");
+    let start = out.len();
+    let mut previous = "";
+    out.push(b'{');
+    for (i, (key, value)) in object.iter().enumerate() {
+        if !key.is_ascii() || key.as_str() <= previous {
+            out.truncate(start);
+            return serde_json_canonicalizer::to_writer(fields, out);
         }
-        flush(records, count);
+        previous = key;
+        if i != 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key)?;
+        out.push(b':');
+        match value {
+            serde_json::Value::Number(_)
+            | serde_json::Value::Object(_)
+            | serde_json::Value::Array(_) => serde_json_canonicalizer::to_writer(value, out)?,
+            _ => serde_json::to_writer(&mut *out, value)?,
+        }
     }
-    Ok(Some(chunks))
+    out.push(b'}');
+    Ok(())
+}
+
+fn encode_record(record: &RebuildRecord) -> serde_json::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(br#"{"pk":"#);
+    encode_fields(&mut out, &record.pk)?;
+    out.extend_from_slice(br#","row":"#);
+    encode_fields(&mut out, &record.row)?;
+    out.extend_from_slice(br#","row_checksum":{"algorithm":"sha256","digest":""#);
+    out.extend_from_slice(record.row_checksum.digest().to_lower_hex().as_bytes());
+    out.extend_from_slice(br#"","encoding":"hex","version":1},"server_version":"#);
+    serde_json::to_writer(&mut out, &record.server_version)?;
+    out.extend_from_slice(br#","table":"#);
+    serde_json::to_writer(&mut out, &record.table)?;
+    out.push(b'}');
+    Ok(out)
+}
+
+fn pack_chunks(staged: &[StagedRecord], limit: usize) -> Option<Vec<Chunk>> {
+    let mut chunks = Vec::with_capacity(staged.len().div_ceil(limit));
+    let mut first = 0;
+    for mut page in staged.chunks(limit) {
+        while !page.is_empty() {
+            let mut bytes = 2;
+            let mut count = 0;
+            for row in page {
+                let size = row.encoded.len() + usize::from(count > 0);
+                if count > 0 && bytes + size > CHUNK_TARGET {
+                    break;
+                }
+                bytes += size;
+                if bytes > MAX_CHUNK_BYTES {
+                    return None;
+                }
+                count += 1;
+            }
+            let (rows, rest) = page.split_at(count);
+            let mut records = Vec::with_capacity(bytes);
+            records.push(b'[');
+            for (index, row) in rows.iter().enumerate() {
+                if index > 0 {
+                    records.push(b',');
+                }
+                records.extend_from_slice(&row.encoded);
+            }
+            records.push(b']');
+            chunks.push(Chunk {
+                first,
+                count: count as i32,
+                digest: Sha256::digest(&records).into(),
+                records,
+            });
+            first += count as i64;
+            page = rest;
+        }
+    }
+    Some(chunks)
 }
 
 fn insert_chunks(session: &RebuildSession, chunks: &[Chunk]) -> Result<(), String> {
@@ -1366,25 +1434,26 @@ fn insert_staged_records(
     records: &[StagedRecord],
 ) -> Result<(), String> {
     let mut base = 0i64;
-    for chunk in encoded_batches(records, REBUILD_STAGE_INSERT_CHUNK_SIZE, |staged| {
-        // Include both JSON datums, binary identity, text fields and space
-        // for the digest and array element headers.
-        (
-            (&staged.record.row, &staged.record.pk),
-            staged.record.table.len()
-                + staged.row_identity.len()
-                + staged.record.server_version.len()
-                + 128,
-        )
+    for chunk in sized_batches(records, REBUILD_STAGE_INSERT_CHUNK_SIZE, |staged| {
+        Ok(staged.encoded.len() + staged.row_identity.len() + 128)
     })? {
+        // Only snapshots containing an oversized record need legacy JSONB columns.
+        let decoded = chunk
+            .iter()
+            .map(|staged| {
+                serde_json::from_slice::<RebuildRecord>(&staged.encoded)
+                    .map(|record| (staged, record))
+                    .map_err(|error| format!("decoding legacy rebuild record: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let arrays = column_arrays!(
-            chunk,
-            |staged| tables = staged.record.table.as_str(),
-            identities = staged.row_identity.as_slice(),
-            keys = pgrx::JsonB(staged.record.pk.clone()),
-            rows = pgrx::JsonB(staged.record.row.clone()),
-            checksums = staged.record.row_checksum.digest().as_bytes().to_vec(),
-            versions = staged.record.server_version.as_str(),
+            decoded,
+            |pair| tables = pair.0.table.as_str(),
+            identities = pair.0.row_identity.as_slice(),
+            keys = pgrx::JsonB(pair.1.pk),
+            rows = pgrx::JsonB(pair.1.row),
+            checksums = pair.0.checksum.digest().as_bytes().to_vec(),
+            versions = pair.1.server_version,
         )?;
         let mut params = vec![session.session_id.as_str().into(), base.into()];
         params.extend(arrays);
@@ -1620,9 +1689,10 @@ fn issue_metadata(
 
 fn snapshot_required_text(
     row: &crate::read_snapshot::SnapshotRow<'_, '_>,
+    column: i32,
     name: &str,
 ) -> Result<String, String> {
-    row.get_by_name::<String, &str>(name)
+    row.get::<String>(column)
         .map_err(|error| format!("reading rebuild {name}: {error}"))?
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("rebuild {name} is missing"))
@@ -1630,9 +1700,10 @@ fn snapshot_required_text(
 
 fn snapshot_required_positive_i64(
     row: &crate::read_snapshot::SnapshotRow<'_, '_>,
+    column: i32,
     name: &str,
 ) -> Result<i64, String> {
-    row.get_by_name::<i64, &str>(name)
+    row.get::<i64>(column)
         .map_err(|error| format!("reading rebuild {name}: {error}"))?
         .filter(|value| *value > 0)
         .ok_or_else(|| format!("rebuild {name} is invalid"))
@@ -1708,4 +1779,66 @@ fn rebuild_restart_response(scope_id: &str) -> RebuildOutput {
     RebuildOutput::Immediate(pgrx::JsonB(serde_json::to_value(response).unwrap_or_else(
         |error| pgrx::error!("encoding rebuild restart response: {error}"),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use synchro_core::checksum::Sha256Digest;
+
+    #[test]
+    fn staged_chunks_match_rfc8785_records_and_pages() {
+        let controls: String = (0..32).map(char::from).collect();
+        let cases = [
+            json!({"a": null, "b": true, "c": false, "d": controls, "e": "🚲\n\\\"/\u{2028}"}),
+            json!({"a": -0.0, "b": 1e-7, "c": 1e-6, "d": 1e20, "e": 1e21, "f": 5e-324, "g": f64::MAX}),
+            json!({"key": [null, false, [1, 1.25, -1e30], {"\u{e000}": 0, "😀": "x"}], "nested": {"z": [], "a": {}}}),
+            json!({"\u{e000}": 9007199254740991i64, "😀": -2147483648i64, "a": "{\"k\":true}"}),
+            json!({"long": "x".repeat(CHUNK_TARGET)}),
+        ];
+        let records: Vec<_> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| RebuildRecord {
+                table: format!("t\t\"{index}"),
+                pk: if index % 2 == 0 {
+                    json!({"id":index})
+                } else {
+                    json!({"pk\\":"a\"\r\n🦊"})
+                },
+                row,
+                row_checksum: ChecksumObject::new(Sha256Digest::from_bytes([index as u8 * 53; 32])),
+                server_version: format!("v\\\n{index}"),
+            })
+            .collect();
+        let staged: Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(i, record)| {
+                let staged = stage_record(vec![i as u8], record.clone()).unwrap();
+                assert_eq!(staged.encoded, canonical_bytes(record).unwrap());
+                staged
+            })
+            .collect();
+        for limit in [1, 2, 3, 1000] {
+            let mut next = 0;
+            for chunk in pack_chunks(&staged, limit).unwrap() {
+                let end = next + chunk.count as usize;
+                assert_eq!(chunk.first, next as i64);
+                assert_eq!(next / limit, (end - 1) / limit);
+                assert!(chunk.records.len() <= CHUNK_TARGET || chunk.count == 1);
+                assert_eq!(
+                    chunk.records,
+                    canonical_bytes(&&records[next..end]).unwrap()
+                );
+                assert_eq!(
+                    chunk.digest,
+                    <[u8; 32]>::from(Sha256::digest(&chunk.records))
+                );
+                next = end;
+            }
+            assert_eq!(next, records.len());
+        }
+    }
 }

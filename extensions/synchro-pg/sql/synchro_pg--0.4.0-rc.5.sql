@@ -1888,6 +1888,13 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION synchro.synchro_capture_fence_fields(record, text, text)
+RETURNS text[]
+LANGUAGE c STRICT STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS 'MODULE_PATHNAME', 'synchro_capture_fence_fields_wrapper';
+
 CREATE OR REPLACE FUNCTION synchro_capture_fence_record()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1899,12 +1906,14 @@ DECLARE
     v_row_version UUID := gen_random_uuid();
     v_xid XID8 := pg_current_xact_id();
     v_ordinal BIGINT;
+    v_relation_id UUID;
+    v_operation TEXT := lower(TG_OP);
     v_registration_kind TEXT;
     v_table_id UUID;
     v_key_columns JSONB;
     v_key_column TEXT;
-    v_old_row JSONB;
-    v_new_row JSONB;
+    v_fields TEXT[];
+    v_image JSONB;
     v_old_record_id TEXT;
     v_new_record_id TEXT;
     v_old_capture_key JSONB;
@@ -1949,42 +1958,58 @@ BEGIN
     PERFORM pg_advisory_xact_lock_shared(
         pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
     );
+    v_deleted := TG_OP = 'DELETE';
     IF TG_OP <> 'INSERT' THEN
-        v_old_row := to_jsonb(OLD);
-        IF v_registration_kind = 'synced' THEN
-            v_old_record_id := v_old_row ->> v_key_column;
+        v_fields := synchro.synchro_capture_fence_fields(OLD, v_key_column, '');
+        IF v_fields IS NULL THEN
+            v_image := to_jsonb(OLD);
+            IF v_registration_kind = 'synced' THEN
+                v_old_record_id := v_image ->> v_key_column;
+            ELSE
+                v_old_capture_key := jsonb_build_object(v_key_column, v_image -> v_key_column);
+            END IF;
+        ELSIF v_registration_kind = 'synced' THEN
+            v_old_record_id := v_fields[1];
         ELSE
-            v_old_capture_key := jsonb_build_object(v_key_column, v_old_row -> v_key_column);
+            v_old_capture_key := jsonb_build_object(v_key_column,
+                CASE WHEN v_fields[3]::boolean THEN to_jsonb(v_fields[1]::bigint)
+                     ELSE to_jsonb(v_fields[1]) END);
         END IF;
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        v_new_row := to_jsonb(NEW);
-        IF v_registration_kind = 'synced' THEN
-            v_new_record_id := v_new_row ->> v_key_column;
+        v_fields := synchro.synchro_capture_fence_fields(NEW, v_key_column, TG_ARGV[4]);
+        IF v_fields IS NULL THEN
+            v_image := to_jsonb(NEW);
+            IF v_registration_kind = 'synced' THEN
+                v_new_record_id := v_image ->> v_key_column;
+                IF TG_ARGV[4] <> '' THEN
+                    v_deleted := COALESCE((v_image -> TG_ARGV[4]) <> 'null'::jsonb, false);
+                END IF;
+            ELSE
+                v_new_capture_key := jsonb_build_object(v_key_column, v_image -> v_key_column);
+            END IF;
+        ELSIF v_registration_kind = 'synced' THEN
+            v_new_record_id := v_fields[1];
+            v_deleted := v_fields[2]::boolean;
         ELSE
-            v_new_capture_key := jsonb_build_object(v_key_column, v_new_row -> v_key_column);
+            v_new_capture_key := jsonb_build_object(v_key_column,
+                CASE WHEN v_fields[3]::boolean THEN to_jsonb(v_fields[1]::bigint)
+                     ELSE to_jsonb(v_fields[1]) END);
         END IF;
     END IF;
 
-    v_ordinal := COALESCE(
+    v_ordinal := set_config('synchro.dml_ordinal', (COALESCE(
         NULLIF(current_setting('synchro.dml_ordinal', true), '')::bigint,
         0
-    ) + 1;
-    PERFORM set_config('synchro.dml_ordinal', v_ordinal::text, true);
+    ) + 1)::text, true)::bigint;
 
     IF v_registration_kind = 'synced' THEN
         v_mutation_id := NULLIF(current_setting('synchro.mutation_id', true), '');
         v_user_id := NULLIF(current_setting('synchro.user_id', true), '');
         v_client_id := NULLIF(current_setting('synchro.client_id', true), '');
     END IF;
-    v_deleted := TG_OP = 'DELETE';
-    IF v_registration_kind = 'synced' AND TG_OP <> 'DELETE' AND TG_ARGV[4] <> '' THEN
-        v_deleted := COALESCE(
-            (v_new_row -> TG_ARGV[4]) <> 'null'::jsonb,
-            false
-        );
-    END IF;
 
+    v_relation_id := TG_ARGV[0]::uuid;
     INSERT INTO sync_write_fences (
         fence_id,
         transaction_xid,
@@ -2008,13 +2033,13 @@ BEGIN
         v_fence_id,
         v_xid,
         v_ordinal,
-        TG_ARGV[0]::uuid,
+        v_relation_id,
         v_registration_kind,
         v_table_id,
         TG_TABLE_SCHEMA,
         TG_TABLE_NAME,
         TG_RELID,
-        lower(TG_OP),
+        v_operation,
         v_old_record_id,
         v_new_record_id,
         v_old_capture_key,
@@ -2035,7 +2060,7 @@ BEGIN
             deleted,
             updated_at
         ) VALUES (
-            TG_ARGV[0]::uuid,
+            v_relation_id,
             COALESCE(v_new_record_id, v_old_record_id),
             v_row_version,
             v_fence_id,
@@ -2058,25 +2083,32 @@ BEGIN
         END IF;
     END IF;
 
-    v_message := jsonb_build_object(
-        'fence_id', v_fence_id,
-        'dml_ordinal', v_ordinal,
-        'registration_kind', v_registration_kind,
-        'relation_id', TG_ARGV[0]::uuid,
-        'physical_schema', TG_TABLE_SCHEMA,
-        'physical_relation', TG_TABLE_NAME,
-        'physical_relation_oid', TG_RELID::bigint,
-        'operation', lower(TG_OP),
-        'row_version', v_row_version
-    );
     IF v_registration_kind = 'synced' THEN
-        v_message := v_message || jsonb_build_object(
+        v_message := jsonb_build_object(
+            'fence_id', v_fence_id,
+            'dml_ordinal', v_ordinal,
+            'registration_kind', v_registration_kind,
+            'relation_id', v_relation_id,
+            'physical_schema', TG_TABLE_SCHEMA,
+            'physical_relation', TG_TABLE_NAME,
+            'physical_relation_oid', TG_RELID::bigint,
+            'operation', v_operation,
+            'row_version', v_row_version,
             'table_id', v_table_id,
             'old_record_id', v_old_record_id,
             'new_record_id', v_new_record_id
         );
     ELSE
-        v_message := v_message || jsonb_build_object(
+        v_message := jsonb_build_object(
+            'fence_id', v_fence_id,
+            'dml_ordinal', v_ordinal,
+            'registration_kind', v_registration_kind,
+            'relation_id', v_relation_id,
+            'physical_schema', TG_TABLE_SCHEMA,
+            'physical_relation', TG_TABLE_NAME,
+            'physical_relation_oid', TG_RELID::bigint,
+            'operation', v_operation,
+            'row_version', v_row_version,
             'old_capture_key', v_old_capture_key,
             'new_capture_key', v_new_capture_key
         );
@@ -2210,6 +2242,12 @@ CREATE  FUNCTION "synchro_build_fingerprint"() RETURNS TEXT /* alloc::string::St
 STRICT
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'synchro_build_fingerprint_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
+-- synchro-pg/src/capture_fence.rs:582
+-- synchro_pg::capture_fence::synchro_capture_fence_fields
+-- Skipped due to `#[pgrx(sql = false)]`
 /* </end connected objects> */
 
 /* <begin connected objects> */
@@ -2490,7 +2528,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_status_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/pull.rs:25
+-- synchro-pg/src/pull.rs:26
 -- synchro_pg::pull::synchro_pull
 CREATE  FUNCTION "synchro_pull"(
 	"p_user_id" TEXT, /* &str */
@@ -2523,7 +2561,7 @@ AS 'MODULE_PATHNAME', 'synchro_readiness_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:104
+-- synchro-pg/src/rebuild.rs:106
 -- synchro_pg::rebuild::synchro_rebuild
 CREATE  FUNCTION "synchro_rebuild"(
 	"p_user_id" TEXT, /* &str */
@@ -2535,7 +2573,7 @@ AS 'MODULE_PATHNAME', 'synchro_rebuild_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:115
+-- synchro-pg/src/rebuild.rs:117
 -- synchro_pg::rebuild::synchro_rebuild_wire
 CREATE  FUNCTION "synchro_rebuild_wire"(
 	"p_user_id" TEXT, /* &str */
@@ -2630,7 +2668,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:981
+-- synchro-pg/src/bgworker.rs:985
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2757,7 +2795,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2190
+-- synchro-pg/src/lib.rs:2222
 -- finalize
 
 DO $roles$

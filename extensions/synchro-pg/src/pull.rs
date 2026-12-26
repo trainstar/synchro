@@ -2,8 +2,9 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use synchro_core::change::ChangeOperation;
 use synchro_core::checksum::{
-    row_digest_from_value, row_identity, row_identity_from_value, CanonicalField, CanonicalTable,
-    ChecksumObject, FieldSpec, PortableType, SchemaHash, ScopeDigestEntry, Sha256Digest,
+    normalize_and_digest_row, row_identity, row_identity_from_value, CanonicalField,
+    CanonicalTable, ChecksumObject, FieldSpec, PortableType, SchemaHash, ScopeDigestEntry,
+    Sha256Digest,
 };
 use synchro_core::contract::{
     ChangeRecord, Operation, ProtocolErrorCode, PullRequest, PullResponse,
@@ -683,10 +684,10 @@ fn final_scope_checksums_snapshot(
     Ok((Some(response), fills))
 }
 
-pub(crate) fn canonicalize_synced_row_data(
+fn map_synced_fields<'a>(
     table_reg: &TableRegistration,
-    data: &mut serde_json::Value,
-) -> Result<(), String> {
+    data: &'a mut serde_json::Value,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, String> {
     if let Some(obj) = data.as_object_mut() {
         for field in &table_reg.fields {
             if let Some(value) = obj.remove(&field.physical_column) {
@@ -700,32 +701,41 @@ pub(crate) fn canonicalize_synced_row_data(
             }
         }
 
-        for field in &table_reg.fields {
-            let Some(value) = obj.get_mut(&field.field_id) else {
-                continue;
-            };
-            if field.portable_type == "json" {
-                if let Some(json_text) = value.as_str() {
-                    let parsed: serde_json::Value =
-                        serde_json::from_str(json_text).map_err(|error| {
-                            format!("field {:?} has invalid JSON: {error}", field.field_id)
-                        })?;
-                    let canonical = serde_json_canonicalizer::to_vec(&parsed).map_err(|error| {
-                        format!(
-                            "field {:?} JSON is not canonicalizable: {error}",
-                            field.field_id
-                        )
-                    })?;
-                    *value = serde_json::Value::String(String::from_utf8(canonical).map_err(
-                        |error| format!("field {:?} JSON is not UTF-8: {error}", field.field_id),
-                    )?);
-                }
-            }
-        }
-        Ok(())
+        Ok(obj)
     } else {
         Err("wire row is not a JSON object".to_string())
     }
+}
+
+pub(crate) fn canonicalize_synced_row_data(
+    table_reg: &TableRegistration,
+    data: &mut serde_json::Value,
+) -> Result<(), String> {
+    let obj = map_synced_fields(table_reg, data)?;
+    for field in &table_reg.fields {
+        let Some(value) = obj.get_mut(&field.field_id) else {
+            continue;
+        };
+        if field.portable_type == "json" {
+            if let Some(json_text) = value.as_str() {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(json_text).map_err(|error| {
+                        format!("field {:?} has invalid JSON: {error}", field.field_id)
+                    })?;
+                let canonical = serde_json_canonicalizer::to_vec(&parsed).map_err(|error| {
+                    format!(
+                        "field {:?} JSON is not canonicalizable: {error}",
+                        field.field_id
+                    )
+                })?;
+                *value =
+                    serde_json::Value::String(String::from_utf8(canonical).map_err(|error| {
+                        format!("field {:?} JSON is not UTF-8: {error}", field.field_id)
+                    })?);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn canonical_table(table_reg: &TableRegistration) -> Result<CanonicalTable, String> {
@@ -844,7 +854,7 @@ pub(crate) fn synced_row_digest_with_schema_hash(
 /// The registration owns the validated physical to logical field mapping.
 pub(crate) struct PreparedTable<'a> {
     pub(crate) registration: &'a TableRegistration,
-    table: CanonicalTable,
+    table: std::borrow::Cow<'a, CanonicalTable>,
     schema_hash: SchemaHash,
 }
 
@@ -862,9 +872,21 @@ impl<'a> PreparedTable<'a> {
     ) -> Result<Self, String> {
         Ok(Self {
             registration,
-            table: canonical_table(registration)?,
+            table: std::borrow::Cow::Owned(canonical_table(registration)?),
             schema_hash,
         })
+    }
+
+    pub(crate) fn from_cached(
+        registration: &'a TableRegistration,
+        schema_hash: SchemaHash,
+        table: &'a CanonicalTable,
+    ) -> Self {
+        Self {
+            registration,
+            table: std::borrow::Cow::Borrowed(table),
+            schema_hash,
+        }
     }
 
     pub(crate) fn identity(&self, record_id: &str) -> Result<Vec<u8>, String> {
@@ -880,11 +902,16 @@ impl<'a> PreparedTable<'a> {
         record_id: &str,
         version: &str,
     ) -> Result<CanonicalizedRow, String> {
-        canonicalize_synced_row_data(self.registration, &mut data)?;
+        map_synced_fields(self.registration, &mut data)?;
         let primary_key = row_primary_key_json(self.registration, record_id)?;
-        let (identity, digest) =
-            row_digest_from_value(self.schema_hash, &self.table, &primary_key, &data, version)
-                .map_err(|error| format!("computing row digest: {error}"))?;
+        let (identity, digest) = normalize_and_digest_row(
+            self.schema_hash,
+            &self.table,
+            &primary_key,
+            &mut data,
+            version,
+        )
+        .map_err(|error| format!("computing row digest: {error}"))?;
         Ok(CanonicalizedRow {
             data,
             primary_key,

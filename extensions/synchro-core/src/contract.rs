@@ -1968,7 +1968,7 @@ where
         })
 }
 
-fn deserialize_strict_json_value<'de, D>(deserializer: D) -> Result<Value, D::Error>
+pub(crate) fn deserialize_strict_json_value<'de, D>(deserializer: D) -> Result<Value, D::Error>
 where
     D: Deserializer<'de>,
 {

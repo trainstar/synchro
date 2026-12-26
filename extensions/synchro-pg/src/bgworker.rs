@@ -783,6 +783,7 @@ pub extern "C-unwind" fn synchro_wal_worker_main(_arg: pg_sys::Datum) {
 }
 
 fn reload_worker_configuration() {
+    batch::clear_registry();
     unsafe {
         // SAFETY: The worker is outside a transaction, as PostgreSQL requires for a configuration reload.
         std::ptr::addr_of_mut!(pg_sys::ConfigReloadPending).write_volatile(0);
@@ -804,6 +805,9 @@ fn poll_worker_once(
     transient_failure_logged: &mut bool,
     worker_role_oid: pg_sys::Oid,
 ) -> PollSchedule {
+    // Logical decoding flushes PostgreSQL's historic catalog caches on
+    // every peek. Do not retain metadata across that invalidation boundary.
+    batch::clear_registry();
     let mut blocked = false;
     let mut backlog = false;
     let started = std::time::Instant::now();
@@ -4223,6 +4227,7 @@ fn recover_worker_error<R, E>(
             unsafe {
                 pg_sys::MemoryContextSwitchTo(pg_sys::TopMemoryContext);
                 pg_sys::AbortCurrentTransaction();
+                batch::clear_registry();
             }
             logical::close();
             Err(failed(code))
@@ -4257,7 +4262,7 @@ pub(super) fn poll_runtime_for_test() -> Result<(), String> {
 pub(super) fn materialize_batch_for_test(
     sources: &[WalTransaction],
 ) -> Result<Vec<String>, String> {
-    Spi::connect_mut(|client| batch::materialize(client, sources))
+    Spi::connect_mut(|client| batch::materialize(client, sources, true))
         .map(|result| result.wakeup_payloads)
         .map_err(|failure| failure.class().to_string())
 }
@@ -4289,10 +4294,10 @@ pub(super) fn retry_batch_for_test(sources: &[WalTransaction]) -> (usize, Vec<us
     let result = batch::process(
         sources,
         &vec![1; sources.len()],
-        |group| {
+        |group, retain| {
             attempts += 1;
             test_attempt(group[0].commit_lsn, || {
-                Spi::connect_mut(|client| batch::materialize(client, group))
+                Spi::connect_mut(|client| batch::materialize(client, group, retain))
             })
         },
         |tx| {
@@ -5833,6 +5838,7 @@ fn convert_capture_dependency_key_batches(
 fn prepare_synced_tables<'a>(
     client: &SpiClient<'_>,
     events: &[ApplicableEvent<'a>],
+    cached: Option<&'a HashMap<String, synchro_core::checksum::CanonicalTable>>,
 ) -> Result<HashMap<&'a str, PreparedTable<'a>>, String> {
     let mut hashes = HashMap::new();
     let mut tables = HashMap::new();
@@ -5848,7 +5854,11 @@ fn prepare_synced_tables<'a>(
                     *hash.insert(schema_hash_for_generation(client, generation)?)
                 }
             };
-            entry.insert(PreparedTable::new(registration, hash)?);
+            let prepared = match cached.and_then(|tables| tables.get(&registration.relation_id)) {
+                Some(table) => PreparedTable::from_cached(registration, hash, table),
+                None => PreparedTable::new(registration, hash)?,
+            };
+            entry.insert(prepared);
         }
     }
     Ok(tables)
@@ -6676,7 +6686,7 @@ fn persist_events_and_projections(
     events: &[ApplicableEvent<'_>],
 ) -> Result<PersistedEvents, PoisonFailure> {
     persist_event_rows(target, transaction, events)?;
-    let tables = prepare_synced_tables(client, events)
+    let tables = prepare_synced_tables(client, events, None)
         .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
     let mut persisted = PersistedEvents {
         direct_impacts: Vec::with_capacity(events.len()),
@@ -8724,6 +8734,7 @@ fn run_worker_transaction<R, E, F: FnOnce() -> Result<R, E> + UnwindSafe + RefUn
             );
         } else {
             pg_sys::AbortCurrentTransaction();
+            batch::clear_registry();
             logical::close();
         }
     }

@@ -1041,6 +1041,39 @@
     }
 
     #[pg_test]
+    fn wal_singletons_revalidate_ddl_and_metadata_changes() {
+        let sources = independent_wal_sources(&[1; 5]);
+        let materialize = |index| {
+            let (result, queries) = query_counts::measure(0, || {
+                crate::bgworker::materialize_batch_for_test(&sources[index..=index])
+            });
+            result.unwrap();
+            queries
+        };
+        let cold = materialize(0);
+        let warm = materialize(1);
+        assert!(warm < cold);
+        Spi::run("CREATE TEMP TABLE unrelated_catalog_change (id integer)").unwrap();
+        assert!(materialize(2) > warm);
+        assert_eq!(materialize(3), warm);
+        Spi::run("UPDATE synchro.sync_membership_limits SET max_scope_fanout = max_scope_fanout + 1").unwrap();
+        assert!(materialize(4) > warm);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_changelog").unwrap(), Some(5));
+    }
+
+    #[pg_test]
+    fn wal_singleton_rejects_revoked_access_after_a_warm_batch() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        crate::bgworker::materialize_batch_for_test(&sources[..2]).unwrap();
+        Spi::run("REVOKE SELECT ON test_orders FROM synchro_owner").unwrap();
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources[2..]), (1, vec![], Some(0x300)));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/201' AND (SELECT count(*) FROM synchro.sync_changelog) = 2
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
     fn wal_batch_retries_one_invalidated_window_atomically() {
         let sources = independent_wal_sources(&[1, 1, 1]);
         invalidate_wal_windows(1);

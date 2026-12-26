@@ -268,6 +268,24 @@ impl<'s> SnapshotTable<'s> {
         self.len
     }
 
+    /// Check the projection once per cursor fetch before using 1-based ordinals.
+    pub(crate) fn check_columns(&self, names: &[&str]) -> SpiResult<()> {
+        if self.tuptable.is_null() {
+            return Err(SpiError::InvalidPosition);
+        }
+        let desc = unsafe { (*self.tuptable).tupdesc };
+        if unsafe { (*desc).natts } as usize != names.len() {
+            return Err(SpiError::InvalidPosition);
+        }
+        for (index, name) in names.iter().enumerate() {
+            let name = CString::new(*name).map_err(|_| SpiError::InvalidPosition)?;
+            if unsafe { pg_sys::SPI_fnumber(desc, name.as_ptr()) } != index as i32 + 1 {
+                return Err(SpiError::InvalidPosition);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn first(&self) -> Option<SnapshotRow<'_, 's>> {
         if self.len == 0 || self.tuptable.is_null() {
             None
@@ -363,6 +381,32 @@ impl SnapshotRow<'_, '_> {
                 (index, oid)
             }
         };
+        self.decode(fnumber, type_oid)
+    }
+
+    pub(crate) fn get<T: SnapshotOwnedValue>(&self, column: i32) -> SpiResult<Option<T>> {
+        let desc = unsafe { (*self.table.tuptable).tupdesc };
+        if column <= 0 || column > unsafe { (*desc).natts } {
+            return Err(SpiError::InvalidPosition);
+        }
+        // SAFETY: the index was checked against this fetch's live descriptor.
+        #[cfg(feature = "pg18")]
+        let oid = unsafe { (*pg_sys::TupleDescAttr(desc, column - 1)).atttypid };
+        #[cfg(not(feature = "pg18"))]
+        let oid =
+            unsafe { (*desc).attrs.as_slice((*desc).natts as usize)[column as usize - 1].atttypid };
+        if !T::is_compatible_oid(oid) {
+            return Err(SpiError::InvalidPosition);
+        }
+        self.decode(column, oid)
+    }
+
+    fn decode<T: SnapshotOwnedValue>(
+        &self,
+        fnumber: i32,
+        type_oid: pg_sys::Oid,
+    ) -> SpiResult<Option<T>> {
+        let tupdesc = unsafe { (*self.table.tuptable).tupdesc };
         unsafe {
             let heap_tuple = *(*self.table.tuptable).vals.add(self.index);
             let mut is_null = false;

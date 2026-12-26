@@ -19,11 +19,12 @@ pub(crate) use checked_arrays;
 macro_rules! column_arrays {
     ($rows:expr, |$row:ident| $($column:ident = $value:expr),+ $(,)?) => {{
         let rows = $rows;
-        $(let mut $column = Vec::with_capacity(rows.len());)+
+        let count = rows.len();
+        $(let mut $column = Vec::with_capacity(count);)+
         for $row in rows {
             $($column.push($value);)+
         }
-        $crate::spi_helpers::checked_arrays!(rows.len(), $($column),+)
+        $crate::spi_helpers::checked_arrays!(count, $($column),+)
     }};
 }
 pub(crate) use column_arrays;

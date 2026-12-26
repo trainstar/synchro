@@ -3037,7 +3037,7 @@ fn primary_key_from_catalog(
 /// Fences, the WAL worker, and clients identify a row by the text form of its
 /// key. The output function of each of these built-in types reads no
 /// configuration parameter, and equal text means an equal key.
-const REGISTERED_KEY_TYPE_OIDS: [pg_sys::Oid; 17] = [
+pub(crate) const REGISTERED_KEY_TYPE_OIDS: [pg_sys::Oid; 17] = [
     pg_sys::INT2OID,
     pg_sys::INT4OID,
     pg_sys::INT8OID,
