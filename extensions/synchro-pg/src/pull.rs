@@ -115,51 +115,11 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             return protocol_error_response(ProtocolErrorCode::SyncIntegrityFailure, error, false);
         }
 
-        // Pin one MVCC snapshot after acquiring registry, client, and scope
-        // locks, then re-evaluate authoritative scopes under that exact
-        // snapshot so authorization, boundary, candidates, and terminal
-        // checksums all observe one consistent state.
-        let mut stabilized = false;
-        for _attempt in 0..3 {
-            let check_snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
-            let candidate_server_scopes = crate::client::load_authoritative_scopes_snapshot(
-                client,
-                &check_snapshot,
-                p_user_id,
-            );
-            let candidate_active_scopes: Vec<String> = candidate_server_scopes
-                .iter()
-                .filter(|scope_id: &&String| request.scopes.contains_key(scope_id.as_str()))
-                .cloned()
-                .collect();
-            let all_locked = candidate_active_scopes.iter().all(|scope_id| {
-                locked_scopes
-                    .binary_search_by(|s| s.as_bytes().cmp(scope_id.as_bytes()))
-                    .is_ok()
-            });
-            check_snapshot.release();
-            if all_locked {
-                stabilized = true;
-                break;
-            }
-            locked_scopes.extend(candidate_active_scopes);
-            locked_scopes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-            locked_scopes.dedup();
-            if let Err(error) = lock_scope_states(client, &locked_scopes) {
-                return protocol_error_response(
-                    ProtocolErrorCode::SyncIntegrityFailure,
-                    error,
-                    false,
-                );
-            }
-        }
-        if !stabilized {
-            return protocol_error_response(
-                ProtocolErrorCode::TemporaryUnavailable,
-                "authoritative scope assignment changed concurrently",
-                true,
-            );
-        }
+        // Pin one MVCC snapshot after acquiring registry, client, and sorted
+        // scope locks, then re-evaluate authoritative scopes under that exact
+        // snapshot. If a concurrent assignment added a newly authorized scope
+        // not already in the locked set, fail with retryable TemporaryUnavailable
+        // rather than acquiring additional locks out of canonical order.
         let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
         let server_scopes =
             crate::client::load_authoritative_scopes_snapshot(client, &snapshot, p_user_id);
@@ -1108,7 +1068,12 @@ fn query_all_scope_candidates(
                     p.registry_generation AS projection_registry_generation,
                     p.row_version::text AS projection_row_version,
                     p.checksum AS projection_checksum, p.deleted AS projection_deleted,
-                    counts.scope_totals
+                    CASE
+                        WHEN row_number() OVER (
+                            ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal
+                        ) = 1 THEN counts.scope_totals
+                        ELSE NULL
+                    END AS scope_totals
              FROM page
              CROSS JOIN counts
              LEFT JOIN sync_captured_projections p
@@ -1833,75 +1798,84 @@ fn compute_bucket_checksums_snapshot(
         }
     }
 
-    // Fast path: stream indexed edges directly in (bucket_id, row_identity) order
-    // into ScopeDigestWriter with O(1) per-scope Rust memory.
+    // Fast path: stream indexed edges in bounded 1024-row cursor chunks in
+    // (bucket_id, row_identity) order directly into ScopeDigestWriter.
     if !indexed_misses.is_empty() {
-        let edge_rows = snapshot
-            .select(
+        const DIGEST_CURSOR_FETCH_SIZE: i64 = 1024;
+        let mut active_scope: Option<(String, synchro_core::checksum::ScopeDigestWriter)> = None;
+        snapshot
+            .for_each_chunk::<String, _>(
                 "SELECT bucket_id, checksum, row_identity
                  FROM synchro.sync_bucket_edges
                  WHERE bucket_id = ANY($1)
                    AND row_identity IS NOT NULL
                  ORDER BY bucket_id COLLATE \"C\", row_identity",
                 &[indexed_misses.into()],
+                DIGEST_CURSOR_FETCH_SIZE,
+                |edge_rows| {
+                    for row in edge_rows {
+                        let scope_id = row
+                            .get_by_name::<String, &str>("bucket_id")
+                            .map_err(|_| "scope edge bucket is malformed".to_string())?
+                            .ok_or_else(|| "scope edge bucket is null".to_string())?;
+                        let digest = decode_digest(
+                            row.get_by_name::<Vec<u8>, &str>("checksum")
+                                .map_err(|_| "scope edge row digest is malformed".to_string())?
+                                .ok_or_else(|| "scope edge row digest is null".to_string())?,
+                            "scope edge row digest must contain exactly 32 octets",
+                        )?;
+                        let identity = row
+                            .get_by_name::<Vec<u8>, &str>("row_identity")
+                            .map_err(|_| "scope edge row identity is malformed".to_string())?
+                            .filter(|b| !b.is_empty())
+                            .ok_or_else(|| {
+                                "indexed scope edge row identity is missing".to_string()
+                            })?;
+                        if active_scope
+                            .as_ref()
+                            .is_some_and(|(cur, _)| cur != &scope_id)
+                        {
+                            let (finished_scope, writer) = active_scope.take().unwrap();
+                            let scope_digest = writer.finish().map_err(|error| {
+                                format!("computing scope {finished_scope:?} digest: {error}")
+                            })?;
+                            if let Some(Some(edge_change_xid)) = misses.get(&finished_scope) {
+                                fills.push(serde_json::json!({
+                                    "scope_id": finished_scope.as_str(),
+                                    "edge_change_xid": edge_change_xid.as_str(),
+                                    "schema_hash": schema_hash.to_lower_hex(),
+                                    "digest": scope_digest.to_lower_hex(),
+                                }));
+                            }
+                            checksums.insert(finished_scope, ChecksumObject::new(scope_digest));
+                        }
+                        if active_scope.is_none() {
+                            let expected_count = scope_counts
+                                .get(&scope_id)
+                                .map(|(total, _)| *total)
+                                .ok_or_else(|| {
+                                    format!("scope edge belongs to an unknown scope {scope_id:?}")
+                                })?;
+                            let writer = synchro_core::checksum::ScopeDigestWriter::new(
+                                schema_hash,
+                                &scope_id,
+                                expected_count,
+                            )
+                            .map_err(|error| {
+                                format!("initializing scope {scope_id:?} digest: {error}")
+                            })?;
+                            active_scope = Some((scope_id, writer));
+                        }
+                        if let Some((ref cur_scope, ref mut writer)) = active_scope {
+                            writer.push(&identity, digest).map_err(|error| {
+                                format!("streaming scope {cur_scope:?} digest: {error}")
+                            })?;
+                        }
+                    }
+                    Ok(())
+                },
             )
-            .map_err(|_| "loading indexed scope edges failed".to_string())?;
-        let mut active_scope: Option<(String, synchro_core::checksum::ScopeDigestWriter)> = None;
-        for row in &edge_rows {
-            let scope_id = row
-                .get_by_name::<String, &str>("bucket_id")
-                .map_err(|_| "scope edge bucket is malformed".to_string())?
-                .ok_or_else(|| "scope edge bucket is null".to_string())?;
-            let digest = decode_digest(
-                row.get_by_name::<Vec<u8>, &str>("checksum")
-                    .map_err(|_| "scope edge row digest is malformed".to_string())?
-                    .ok_or_else(|| "scope edge row digest is null".to_string())?,
-                "scope edge row digest must contain exactly 32 octets",
-            )?;
-            let identity = row
-                .get_by_name::<Vec<u8>, &str>("row_identity")
-                .map_err(|_| "scope edge row identity is malformed".to_string())?
-                .filter(|b| !b.is_empty())
-                .ok_or_else(|| "indexed scope edge row identity is missing".to_string())?;
-            if active_scope
-                .as_ref()
-                .is_some_and(|(cur, _)| cur != &scope_id)
-            {
-                let (finished_scope, writer) = active_scope.take().unwrap();
-                let scope_digest = writer.finish().map_err(|error| {
-                    format!("computing scope {finished_scope:?} digest: {error}")
-                })?;
-                if let Some(Some(edge_change_xid)) = misses.get(&finished_scope) {
-                    fills.push(serde_json::json!({
-                        "scope_id": finished_scope.as_str(),
-                        "edge_change_xid": edge_change_xid.as_str(),
-                        "schema_hash": schema_hash.to_lower_hex(),
-                        "digest": scope_digest.to_lower_hex(),
-                    }));
-                }
-                checksums.insert(finished_scope, ChecksumObject::new(scope_digest));
-            }
-            if active_scope.is_none() {
-                let expected_count = scope_counts
-                    .get(&scope_id)
-                    .map(|(total, _)| *total)
-                    .ok_or_else(|| {
-                        format!("scope edge belongs to an unknown scope {scope_id:?}")
-                    })?;
-                let writer = synchro_core::checksum::ScopeDigestWriter::new(
-                    schema_hash,
-                    &scope_id,
-                    expected_count,
-                )
-                .map_err(|error| format!("initializing scope {scope_id:?} digest: {error}"))?;
-                active_scope = Some((scope_id, writer));
-            }
-            if let Some((ref cur_scope, ref mut writer)) = active_scope {
-                writer
-                    .push(&identity, digest)
-                    .map_err(|error| format!("streaming scope {cur_scope:?} digest: {error}"))?;
-            }
-        }
+            .map_err(|_| "loading indexed scope edges failed".to_string())??;
         if let Some((finished_scope, writer)) = active_scope.take() {
             let scope_digest = writer
                 .finish()

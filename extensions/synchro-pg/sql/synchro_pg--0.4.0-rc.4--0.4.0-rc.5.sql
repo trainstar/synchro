@@ -434,18 +434,22 @@ DECLARE
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, synchro, pg_temp', true);
 
-    -- Verify every registered membership, impact, and assignment function still
-    -- matches its rc.4 definition fingerprint before migrating to the v1
-    -- metadata-inclusive fingerprint so pre-existing drift cannot be silently
-    -- rebaselined by an extension upgrade.
+    -- Verify every live (active or pending) registered membership, impact, and
+    -- assignment function still matches its rc.4 definition fingerprint before
+    -- migrating to the v1 metadata-inclusive fingerprint so pre-existing drift
+    -- cannot be silently rebaselined while retired historical generations whose
+    -- functions were legitimately dropped do not block upgrade.
     IF EXISTS (
         SELECT 1
         FROM synchro.sync_registry reg
+        JOIN synchro.sync_registry_generations gen
+          ON gen.generation = reg.registry_generation
+         AND gen.state IN ('active', 'pending')
         LEFT JOIN pg_catalog.pg_proc p ON p.oid = reg.membership_function_oid
         WHERE reg.membership_function_oid IS NOT NULL
-          AND reg.membership_function_fingerprint IS NOT NULL
           AND (
               p.oid IS NULL
+              OR reg.membership_function_fingerprint IS NULL
               OR reg.membership_function_fingerprint IS DISTINCT FROM pg_catalog.sha256(
                   pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
               )
@@ -457,8 +461,12 @@ BEGIN
     IF EXISTS (
         SELECT 1
         FROM synchro.sync_membership_dependencies dep
+        JOIN synchro.sync_registry_generations gen
+          ON gen.generation = dep.registry_generation
+         AND gen.state IN ('active', 'pending')
         LEFT JOIN pg_catalog.pg_proc p ON p.oid = dep.impact_function_oid
         WHERE p.oid IS NULL
+           OR dep.impact_function_fingerprint IS NULL
            OR dep.impact_function_fingerprint IS DISTINCT FROM pg_catalog.sha256(
                pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
            )
@@ -471,6 +479,7 @@ BEGIN
         FROM synchro.sync_assignment_function assign_fn
         LEFT JOIN pg_catalog.pg_proc p ON p.oid = assign_fn.function_oid
         WHERE p.oid IS NULL
+           OR assign_fn.definition_sha256 IS NULL
            OR assign_fn.definition_sha256 IS DISTINCT FROM pg_catalog.encode(
                pg_catalog.sha256(
                    pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
@@ -495,8 +504,11 @@ BEGIN
         || pg_catalog.decode('00', 'hex')
         || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
     )
-    FROM pg_catalog.pg_proc p
-    WHERE reg.membership_function_oid = p.oid
+    FROM synchro.sync_registry_generations gen,
+         pg_catalog.pg_proc p
+    WHERE gen.generation = reg.registry_generation
+      AND gen.state IN ('active', 'pending')
+      AND reg.membership_function_oid = p.oid
       AND reg.membership_function_fingerprint IS NOT NULL;
 
     UPDATE synchro.sync_membership_dependencies dep
@@ -513,8 +525,11 @@ BEGIN
         || pg_catalog.decode('00', 'hex')
         || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
     )
-    FROM pg_catalog.pg_proc p
-    WHERE dep.impact_function_oid = p.oid;
+    FROM synchro.sync_registry_generations gen,
+         pg_catalog.pg_proc p
+    WHERE gen.generation = dep.registry_generation
+      AND gen.state IN ('active', 'pending')
+      AND dep.impact_function_oid = p.oid;
 
     UPDATE synchro.sync_assignment_function assign_fn
     SET definition_sha256 = pg_catalog.encode(

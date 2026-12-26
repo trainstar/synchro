@@ -178,6 +178,11 @@ impl SpillLog {
     fn append(&mut self, record: &SpillRecord) -> Result<(), DecodeError> {
         let payload = serde_json::to_vec(record)
             .map_err(|error| DecodeError::SpillIo(format!("encoding WAL spill record: {error}")))?;
+        if payload.len() > MAX_SPILL_FRAME_BYTES {
+            return Err(DecodeError::SpillIo(
+                "WAL spill record exceeds maximum bounded frame size".to_string(),
+            ));
+        }
         let len = u32::try_from(payload.len())
             .map_err(|_| DecodeError::SpillIo("WAL spill record exceeds u32".to_string()))?;
         self.writer

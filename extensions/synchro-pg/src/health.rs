@@ -1265,6 +1265,8 @@ pub(crate) fn load_readiness_status_with_configuration(
         (None, None) => None,
     };
     status.observations.retained_wal_bytes = max_observed_retained;
+    status.observations.candidate_retained_wal_bytes =
+        raw.candidate_retained_wal_bytes.filter(|value| *value >= 0);
     status.observations.wal_status = raw.wal_status.clone();
     status.observations.safe_wal_size = raw.safe_wal_size;
     status.observations.invalidation_reason = raw.invalidation_reason.clone();

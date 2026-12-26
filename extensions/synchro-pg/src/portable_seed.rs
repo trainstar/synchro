@@ -478,13 +478,48 @@ pub(crate) fn load_assigned_scopes(client: &SpiClient<'_>, user_id: &str) -> Vec
     evaluate().unwrap_or_else(|error| pgrx::error!("evaluating assignment function: {}", error))
 }
 
+fn load_assignment_registration_snapshot(
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+) -> Result<Option<AssignmentRegistration>, pgrx::spi::Error> {
+    let rows = snapshot.select(
+        "SELECT function_oid::bigint AS function_oid,
+                function_schema::text AS function_schema,
+                function_name::text AS function_name,
+                max_scopes, definition_sha256::text AS definition_sha256
+         FROM synchro.sync_assignment_function
+         WHERE singleton",
+        &[],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let function_oid = row
+        .get_by_name::<i64, &str>("function_oid")?
+        .and_then(|oid| u32::try_from(oid).ok())
+        .unwrap_or_else(|| pgrx::error!("registered assignment function OID is invalid"));
+    let text = |name: &str| -> Result<String, pgrx::spi::Error> {
+        Ok(row.get_by_name::<String, &str>(name)?.unwrap_or_else(|| {
+            pgrx::error!("registered assignment function metadata is incomplete")
+        }))
+    };
+    Ok(Some(AssignmentRegistration {
+        function: RegisteredFunction {
+            oid: function_oid,
+            schema: text("function_schema")?,
+            name: text("function_name")?,
+        },
+        max_scopes: row.get_by_name::<i32, &str>("max_scopes")?,
+        definition_sha256: text("definition_sha256")?,
+    }))
+}
+
 pub(crate) fn load_assigned_scopes_snapshot(
     client: &SpiClient<'_>,
     snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
     user_id: &str,
 ) -> Vec<String> {
     let evaluate = || -> Result<Vec<String>, pgrx::spi::Error> {
-        let Some(registration) = load_assignment_registration(client)? else {
+        let Some(registration) = load_assignment_registration_snapshot(snapshot)? else {
             return Ok(Vec::new());
         };
         if !assignment_definition_is_current(client, &registration)? {

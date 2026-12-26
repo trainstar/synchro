@@ -1603,8 +1603,8 @@ fn reconcile_pending_advance_intents(
     slot_name: &str,
     operation_kind: &str,
     stream_generation: &str,
-    actual_lsn: u64,
-    acknowledged_lsn: u64,
+    observed_slot_lsn: u64,
+    original_acknowledged_lsn: u64,
     processed_end_lsn: u64,
 ) -> Result<(), String> {
     let pending_rows = client
@@ -1636,7 +1636,10 @@ fn reconcile_pending_advance_intents(
         let expected_prev = row
             .get_by_name::<String, &str>("expected_previous_lsn")
             .map_err(|_| "reading pending slot advance expected LSN failed".to_string())?
-            .and_then(|value| parse_lsn(&value));
+            .and_then(|value| parse_lsn(&value))
+            .ok_or_else(|| {
+                "pending slot advance intent has no expected previous LSN".to_string()
+            })?;
         let target = row
             .get_by_name::<String, &str>("target_lsn")
             .map_err(|_| "reading pending slot advance target LSN failed".to_string())?
@@ -1645,20 +1648,21 @@ fn reconcile_pending_advance_intents(
         intents.push((operation_id, expected_prev, target));
     }
     for (operation_id, expected_prev, target) in intents {
-        if actual_lsn > processed_end_lsn {
+        if observed_slot_lsn > processed_end_lsn {
             return Err(
                 "replication slot advanced beyond durable materialization boundary".to_string(),
             );
         }
-        let final_state = if actual_lsn == target && target <= processed_end_lsn {
+        if expected_prev != original_acknowledged_lsn {
+            return Err(
+                "pending slot advance intent expected previous LSN does not match durable acknowledgement"
+                    .to_string(),
+            );
+        }
+        let final_state = if observed_slot_lsn == target && target <= processed_end_lsn {
             "reconciled"
-        } else if expected_prev == Some(actual_lsn) {
+        } else if observed_slot_lsn == expected_prev {
             "failed"
-        } else if acknowledged_lsn >= target
-            && actual_lsn == acknowledged_lsn
-            && actual_lsn <= processed_end_lsn
-        {
-            "reconciled"
         } else {
             return Err(
                 "pending slot advance intent does not match observed replication slot boundary"
@@ -1911,63 +1915,61 @@ fn validate_bound_slot(
         .map_err(|_| "active replication processed boundary is invalid".to_string())?
         .and_then(|value| parse_lsn(&value))
         .ok_or_else(|| "active replication processed boundary is invalid".to_string())?;
-    let (reconciled_actual, reconciled_acknowledged) =
-        match startup_slot_reconciliation(actual, generation_start, expected, processed_end)? {
-            SlotReconciliation::Current => (actual, expected),
-            SlotReconciliation::AdoptSlot(reconciled) => {
-                let requested = format_lsn(reconciled);
-                let expected_str = format_lsn(expected);
-                let updated = client
-                    .update(
-                        "UPDATE synchro.sync_wal_progress
-                         SET acknowledged_end_lsn = $1::pg_lsn, updated_at = now()
-                         WHERE singleton
-                           AND stream_generation = $2
-                           AND COALESCE(acknowledged_end_lsn, generation_start_lsn) = $3::pg_lsn
-                           AND processed_end_lsn >= $1::pg_lsn",
-                        None,
-                        &[
-                            requested.as_str().into(),
-                            runtime.stream_generation.as_str().into(),
-                            expected_str.as_str().into(),
-                        ],
-                    )
-                    .map_err(|_| "reconciling active replication slot failed".to_string())?
-                    .len();
-                if updated != 1 {
-                    return Err("active replication slot boundary changed".to_string());
-                }
-                (reconciled, reconciled)
-            }
-            SlotReconciliation::RestoreSlot(acknowledged) => {
-                let requested = format_lsn(acknowledged);
-                // The worker group role has NOREPLICATION. The session login can advance the slot.
-                activate_session_login();
-                let restored = client
-                    .select(
-                        "SELECT end_lsn::text AS end_lsn
-                         FROM pg_catalog.pg_replication_slot_advance($1, $2::pg_lsn)",
-                        None,
-                        &[runtime.slot_name.as_str().into(), requested.as_str().into()],
-                    )
-                    .and_then(|rows| rows.first().get_by_name::<String, &str>("end_lsn"));
-                activate_worker_role_in_transaction(client, worker_role_oid)?;
-                if restored.ok().flatten().and_then(|value| parse_lsn(&value)) != Some(acknowledged)
-                {
-                    return Err("active replication slot restore failed".to_string());
-                }
-                (acknowledged, acknowledged)
-            }
-        };
+    // Validate and reconcile any pending advance_active intent against the
+    // observed slot LSN and original durable acknowledgement before adoption.
     reconcile_pending_advance_intents(
         client,
         &runtime.slot_name,
         "advance_active",
         &runtime.stream_generation,
-        reconciled_actual,
-        reconciled_acknowledged,
+        actual,
+        expected,
         processed_end,
     )?;
+    match startup_slot_reconciliation(actual, generation_start, expected, processed_end)? {
+        SlotReconciliation::Current => {}
+        SlotReconciliation::AdoptSlot(reconciled) => {
+            let requested = format_lsn(reconciled);
+            let expected_str = format_lsn(expected);
+            let updated = client
+                .update(
+                    "UPDATE synchro.sync_wal_progress
+                     SET acknowledged_end_lsn = $1::pg_lsn, updated_at = now()
+                     WHERE singleton
+                       AND stream_generation = $2
+                       AND COALESCE(acknowledged_end_lsn, generation_start_lsn) = $3::pg_lsn
+                       AND processed_end_lsn >= $1::pg_lsn",
+                    None,
+                    &[
+                        requested.as_str().into(),
+                        runtime.stream_generation.as_str().into(),
+                        expected_str.as_str().into(),
+                    ],
+                )
+                .map_err(|_| "reconciling active replication slot failed".to_string())?
+                .len();
+            if updated != 1 {
+                return Err("active replication slot boundary changed".to_string());
+            }
+        }
+        SlotReconciliation::RestoreSlot(acknowledged) => {
+            let requested = format_lsn(acknowledged);
+            // The worker group role has NOREPLICATION. The session login can advance the slot.
+            activate_session_login();
+            let restored = client
+                .select(
+                    "SELECT end_lsn::text AS end_lsn
+                     FROM pg_catalog.pg_replication_slot_advance($1, $2::pg_lsn)",
+                    None,
+                    &[runtime.slot_name.as_str().into(), requested.as_str().into()],
+                )
+                .and_then(|rows| rows.first().get_by_name::<String, &str>("end_lsn"));
+            activate_worker_role_in_transaction(client, worker_role_oid)?;
+            if restored.ok().flatten().and_then(|value| parse_lsn(&value)) != Some(acknowledged) {
+                return Err("active replication slot restore failed".to_string());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2259,7 +2261,8 @@ fn validate_candidate_slot_boundary(
                 .and_then(|value| parse_lsn(&value))
                 .ok_or_else(|| "candidate materialized boundary is unavailable".to_string())?;
 
-            let mut effective_acknowledged = bootstrap.acknowledged_end_lsn;
+            let original_acknowledged = bootstrap.acknowledged_end_lsn;
+            let mut effective_acknowledged = original_acknowledged;
             if actual_lsn > effective_acknowledged
                 && actual_lsn <= materialized_end
                 && actual_lsn <= bootstrap.activation_barrier
@@ -2273,12 +2276,14 @@ fn validate_candidate_slot_boundary(
                                AND operation_kind = 'advance_candidate'
                                AND stream_generation = $2
                                AND state = 'pending'
-                               AND target_lsn = $3::pg_lsn
+                               AND expected_previous_lsn = $3::pg_lsn
+                               AND target_lsn = $4::pg_lsn
                          ) AS matched",
                         None,
                         &[
                             bootstrap.identity.slot_name.as_str().into(),
                             bootstrap.source_stream_generation.as_str().into(),
+                            format_lsn(original_acknowledged).as_str().into(),
                             format_lsn(actual_lsn).as_str().into(),
                         ],
                     )
@@ -2303,7 +2308,7 @@ fn validate_candidate_slot_boundary(
                         &[
                             bootstrap.identity.bootstrap_id.as_str().into(),
                             format_lsn(actual_lsn).as_str().into(),
-                            format_lsn(effective_acknowledged).as_str().into(),
+                            format_lsn(original_acknowledged).as_str().into(),
                         ],
                     )
                     .map_err(|_| "reconciling candidate slot acknowledgement failed".to_string())?
@@ -2324,7 +2329,7 @@ fn validate_candidate_slot_boundary(
                 "advance_candidate",
                 &bootstrap.source_stream_generation,
                 actual_lsn,
-                effective_acknowledged,
+                original_acknowledged,
                 materialized_end,
             )?;
             Ok(effective_acknowledged)

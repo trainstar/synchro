@@ -238,6 +238,9 @@ fn collect_expired_rebuilds(client: &mut SpiClient<'_>, batch_size: i32) -> i64 
             .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild staged rows: {error}"))
             .len() as i64;
         remaining_budget = remaining_budget.saturating_sub(staged_deleted);
+        if remaining_budget <= 0 {
+            break;
+        }
         let deleted = client
             .update(
                 "DELETE FROM synchro.sync_rebuild_sessions s

@@ -89,6 +89,93 @@ impl<'a> PinnedReadSnapshot<'a> {
         })
     }
 
+    /// Streams a read-only query under the pinned snapshot in bounded cursor
+    /// chunks, freeing PostgreSQL's `SPITupleTable` after every chunk.
+    pub(crate) fn for_each_chunk<'mcx, E, F>(
+        &self,
+        query: &str,
+        args: &[DatumWithOid<'mcx>],
+        chunk_size: i64,
+        mut on_chunk: F,
+    ) -> SpiResult<Result<(), E>>
+    where
+        F: FnMut(&SnapshotTable<'_>) -> Result<(), E>,
+    {
+        if !self.active || chunk_size <= 0 {
+            return Err(SpiError::InvalidPosition);
+        }
+        let cmd = CString::new(query).map_err(|_| SpiError::InvalidPosition)?;
+        let mut argtypes = Vec::with_capacity(args.len());
+        let mut datums = Vec::with_capacity(args.len());
+        let mut nulls = Vec::with_capacity(args.len());
+        for arg in args {
+            argtypes.push(arg.oid());
+            match arg.datum() {
+                Some(datum) => {
+                    datums.push(datum.sans_lifetime());
+                    nulls.push(b' ' as c_char);
+                }
+                None => {
+                    datums.push(pg_sys::Datum::from(0usize));
+                    nulls.push(b'n' as c_char);
+                }
+            }
+        }
+        let portal = unsafe {
+            pg_sys::SPI_cursor_open_with_args(
+                std::ptr::null_mut(),
+                cmd.as_ptr(),
+                args.len() as i32,
+                argtypes.as_mut_ptr(),
+                datums.as_mut_ptr(),
+                nulls.as_mut_ptr(),
+                true,
+                0,
+            )
+        };
+        if portal.is_null() {
+            return Err(SpiError::InvalidPosition);
+        }
+        struct PortalGuard(pg_sys::Portal);
+        impl Drop for PortalGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        pg_sys::SPI_cursor_close(self.0);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+        let _portal_guard = PortalGuard(portal);
+
+        loop {
+            let table = unsafe {
+                pg_sys::SPI_tuptable = std::ptr::null_mut();
+                pg_sys::SPI_cursor_fetch(portal, true, chunk_size);
+                let tuptable = pg_sys::SPI_tuptable;
+                let count = if tuptable.is_null() {
+                    0
+                } else {
+                    (*tuptable).numvals as usize
+                };
+                SnapshotTable {
+                    tuptable,
+                    len: count,
+                    _snapshot: PhantomData,
+                }
+            };
+            if table.len() == 0 {
+                break;
+            }
+            if let Err(err) = on_chunk(&table) {
+                return Ok(Err(err));
+            }
+            // `table` drops here, immediately freeing `SPITupleTable` before the next fetch.
+        }
+        Ok(Ok(()))
+    }
+
     pub(crate) fn release(mut self) {
         self.release_inner();
     }
@@ -121,7 +208,7 @@ impl SnapshotOwnedValue for String {
     fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
         matches!(
             oid,
-            pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID | pg_sys::NAMEOID
+            pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID
         )
     }
 }
