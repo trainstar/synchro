@@ -1741,6 +1741,8 @@ var issue49HealthCheckNames = []string{
 	"wal_byte_lag",
 	"wal_time_lag",
 	"assignment_function",
+	"integrity_faults",
+	"wal_retention",
 }
 
 func openIssue49Admin(t *testing.T, ctx context.Context, harness *blackbox.Harness) *sql.DB {

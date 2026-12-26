@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1848,6 +1849,33 @@ func postSync(t *testing.T, ctx context.Context, baseURL, token, path string, pa
 	return status, response
 }
 
+// Rebuilding many scopes or pages can exhaust the per-client burst.
+// Only retry an explicitly rate-limited rebuild with an identical body.
+func sendSyncRequest(client *http.Client, request *http.Request) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		response, err := client.Do(request)
+		if err != nil || request.URL.Path != "/sync/rebuild" || response.StatusCode != http.StatusTooManyRequests || attempt >= 3 {
+			return response, err
+		}
+		delay, err := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 32)
+		if err != nil || delay == 0 || request.GetBody == nil {
+			return response, nil
+		}
+		response.Body.Close()
+		ctx := request.Context()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(delay) * time.Second):
+		}
+		request = request.Clone(ctx)
+		request.Body, err = request.GetBody()
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 func executeSyncRequest(ctx context.Context, baseURL, token, path string, payload map[string]any) (int, map[string]any, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -1859,7 +1887,7 @@ func executeSyncRequest(ctx context.Context, baseURL, token, path string, payloa
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+	response, err := sendSyncRequest(&http.Client{Timeout: 30 * time.Second}, request)
 	if err != nil {
 		return 0, nil, errors.New("send sync request failed")
 	}

@@ -193,6 +193,7 @@ type ExtensionReinstallObservation struct {
 	ActiveSlotName                 string
 	RestartLSN                     string
 	SlotActive                     bool
+	SlotPID                        int
 	RestartLSNAtOrAfterReinstall   bool
 	ActiveRegistryGeneration       int64
 	WorkerRegistryGeneration       int64
@@ -2685,7 +2686,7 @@ func (h *Harness) ReinstallExtension(ctx context.Context) (result ExtensionReins
 	if err := gate.connection.QueryRowContext(ctx, "SELECT pg_catalog.pg_current_wal_lsn()::text").Scan(&result.ReinstallLSN); err != nil || result.ReinstallLSN == "" {
 		return ExtensionReinstallResult{}, errors.New("read extension reinstall WAL position failed")
 	}
-	// The prior worker releases its slot only after it passes the gate and exits.
+	// Let the prior worker observe the new runtime and exit.
 	if err := gate.release(ctx); err != nil {
 		return ExtensionReinstallResult{}, fmt.Errorf("release WAL worker gate after extension reinstall: %w", err)
 	}
@@ -2753,8 +2754,10 @@ func (h *Harness) ResetScenarioServer(ctx context.Context) error {
 			ready, err = h.Operator().ObserveExtensionReinstall(ctx, reinstall.ReinstallLSN)
 			namedFreshSlot := ready.ActiveSlotName == h.names.ReplicationSlot && ready.RestartLSN != "" && ready.RestartLSNAtOrAfterReinstall
 			noSlot := ready.ActiveSlotName == "" && ready.RestartLSN == "" && !ready.SlotActive
-			slotReady := (phase == 0 && (noSlot || namedFreshSlot && !ready.SlotActive)) ||
-				(phase == 1 && namedFreshSlot && ready.SlotActive)
+			slotReady := namedFreshSlot && ready.SlotActive && ready.SlotPID == ready.WorkerPID
+			if phase == 0 {
+				slotReady = slotReady || noSlot || namedFreshSlot && !ready.SlotActive
+			}
 			if err == nil && ready.WorkerPID > 0 && ready.WorkerPID != reinstall.PriorWorkerPID &&
 				slotReady &&
 				ready.ActiveRegistryGeneration > minimumGeneration &&
@@ -3846,23 +3849,27 @@ func (executor *OperatorExecutor) RetryWALPoison(ctx context.Context) (bool, err
 }
 
 // AdvanceActiveSlotPastDurableBoundary simulates an unauthorized slot skip.
-func (executor *OperatorExecutor) AdvanceActiveSlotPastDurableBoundary(ctx context.Context) error {
+func (executor *OperatorExecutor) AdvanceActiveSlotPastDurableBoundary(ctx context.Context) (returnedErr error) {
 	if executor == nil || executor.harness == nil || !executor.harness.sourceReady {
 		return errors.New("operator executor is unavailable")
 	}
-	database, err := executor.harness.openDatabase(ctx, executor.harness.names.Database, executor.harness.env.Admin, false)
+	gate, err := executor.harness.acquireWALWorkerGate(ctx)
 	if err != nil {
-		return errors.New("open slot advance control connection failed")
+		return err
 	}
-	defer database.Close()
-	if _, err := database.ExecContext(ctx, `
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		returnedErr = errors.Join(returnedErr, gate.release(cleanup))
+	}()
+	if _, err := gate.connection.ExecContext(ctx, `
 		CREATE TABLE public.cf_slot_advance_control (id bigint PRIMARY KEY);
 		INSERT INTO public.cf_slot_advance_control (id) VALUES (1)`); err != nil {
 		return errors.New("create slot advance control WAL failed")
 	}
 	return waitUntil(ctx, func(attemptContext context.Context) (bool, error) {
 		var advanced string
-		err := database.QueryRowContext(attemptContext, `
+		err := gate.connection.QueryRowContext(attemptContext, `
 			SELECT advanced.end_lsn::text
 			FROM synchro.sync_runtime_state runtime
 			CROSS JOIN LATERAL pg_catalog.pg_replication_slot_advance(
@@ -5476,7 +5483,7 @@ func (executor *OperatorExecutor) ObserveExtensionReinstall(ctx context.Context,
 			FROM synchro.sync_registry_generations
 			WHERE state = 'active' AND validated
 		), active_slot AS (
-			SELECT slot.slot_name::text, slot.restart_lsn::text, slot.active,
+			SELECT slot.slot_name::text, slot.restart_lsn::text, slot.active, slot.active_pid,
 			       slot.restart_lsn >= $1::pg_lsn AS restart_lsn_is_fresh
 			FROM synchro.sync_runtime_state runtime
 			JOIN pg_catalog.pg_replication_slots slot
@@ -5487,6 +5494,7 @@ func (executor *OperatorExecutor) ObserveExtensionReinstall(ctx context.Context,
 		       COALESCE(active_slot.slot_name, ''),
 		       COALESCE(active_slot.restart_lsn, ''),
 		       COALESCE(active_slot.active, false),
+		       COALESCE(active_slot.active_pid, 0),
 		       COALESCE(active_slot.restart_lsn_is_fresh, false),
 		       COALESCE(active_registry.generation, 0),
 		       COALESCE((
@@ -5507,6 +5515,7 @@ func (executor *OperatorExecutor) ObserveExtensionReinstall(ctx context.Context,
 		&observation.ActiveSlotName,
 		&observation.RestartLSN,
 		&observation.SlotActive,
+		&observation.SlotPID,
 		&observation.RestartLSNAtOrAfterReinstall,
 		&observation.ActiveRegistryGeneration,
 		&observation.WorkerRegistryGeneration,
@@ -5569,14 +5578,12 @@ func (executor *OperatorExecutor) RunWALTransactionReplayRestart(
 	}
 
 	var lockTransaction *sql.Tx
-	var replicationConnection *pgconn.PgConn
+	var intentLock *sql.Tx
 	defer func() {
-		cleanupContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		var cleanupErrors []error
-		if replicationConnection != nil {
-			if err := replicationConnection.Close(cleanupContext); err != nil {
-				cleanupErrors = append(cleanupErrors, errors.New("close WAL replay restart replication connection failed"))
+		if intentLock != nil {
+			if err := intentLock.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+				cleanupErrors = append(cleanupErrors, errors.New("rollback WAL replay intent lock failed"))
 			}
 		}
 		if lockTransaction != nil {
@@ -5620,31 +5627,14 @@ func (executor *OperatorExecutor) RunWALTransactionReplayRestart(
 		return WALReplayRestartObservation{}, errors.New("wait for blocked WAL materialization failed")
 	}
 
-	replicationDSN := postgresDSN("127.0.0.1", harness.port, harness.names.Database, harness.worker, true) + " replication=database"
-	replicationConnection, err = pgconn.Connect(ctx, replicationDSN)
+	// The worker owns the slot throughout materialization. Block the first
+	// write after materialization so its acknowledgement cannot race the fault.
+	intentLock, err = database.BeginTx(ctx, nil)
 	if err != nil {
-		return WALReplayRestartObservation{}, errors.New("open WAL replay restart replication connection failed")
+		return WALReplayRestartObservation{}, errors.New("begin WAL intent lock failed")
 	}
-	replicationCommand := "START_REPLICATION SLOT " + quoteIdentifier(harness.names.ReplicationSlot) +
-		" LOGICAL " + observation.PriorProgress.SlotConfirmedFlushLSN +
-		" (proto_version '1', publication_names " + quotePostgresLiteral(harness.names.Publication) + ", messages 'true')"
-	// Slot ownership prevents acknowledgement while the worker commits materialization.
-	replicationConnection.Exec(ctx, replicationCommand)
-	replicationPID := int64(replicationConnection.PID())
-	slotContext, slotCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = waitUntil(slotContext, func(attemptContext context.Context) (bool, error) {
-		var activePID sql.NullInt64
-		if err := database.QueryRowContext(attemptContext, `
-			SELECT active_pid
-			FROM pg_catalog.pg_replication_slots
-			WHERE slot_name = $1`, harness.names.ReplicationSlot).Scan(&activePID); err != nil {
-			return false, err
-		}
-		return activePID.Valid && activePID.Int64 == replicationPID, nil
-	})
-	slotCancel()
-	if err != nil {
-		return WALReplayRestartObservation{}, errors.New("hold WAL slot before acknowledgement failed")
+	if _, err := intentLock.ExecContext(ctx, "LOCK TABLE synchro.sync_slot_operations IN SHARE MODE"); err != nil {
+		return WALReplayRestartObservation{}, errors.New("lock WAL advance intents failed")
 	}
 
 	if err := lockTransaction.Commit(); err != nil {
@@ -5678,6 +5668,16 @@ func (executor *OperatorExecutor) RunWALTransactionReplayRestart(
 	if err != nil {
 		return WALReplayRestartObservation{}, errors.New("wait for unacknowledged WAL materialization failed")
 	}
+	var terminated bool
+	if err := database.QueryRowContext(ctx, `
+		SELECT pg_catalog.pg_terminate_backend(worker.pid)
+		FROM pg_catalog.pg_stat_activity worker
+		JOIN pg_catalog.pg_replication_slots slot ON slot.active_pid = worker.pid
+		WHERE worker.pid = $1 AND worker.datname = current_database()
+		  AND worker.backend_type = 'synchro WAL consumer'
+		  AND slot.slot_name = $2`, workerPID, harness.names.ReplicationSlot).Scan(&terminated); err != nil || !terminated {
+		return WALReplayRestartObservation{}, errors.New("terminate WAL slot owner before acknowledgement failed")
+	}
 	workerExitContext, workerExitCancel := context.WithTimeout(ctx, 20*time.Second)
 	err = waitUntil(workerExitContext, func(attemptContext context.Context) (bool, error) {
 		var workerPresent bool
@@ -5699,10 +5699,10 @@ func (executor *OperatorExecutor) RunWALTransactionReplayRestart(
 	}
 	observation.WorkerExitedBeforeAcknowledgement = true
 
-	if err := replicationConnection.Close(ctx); err != nil {
-		return WALReplayRestartObservation{}, errors.New("release WAL replay restart slot failed")
+	if err := intentLock.Rollback(); err != nil {
+		return WALReplayRestartObservation{}, errors.New("release WAL replay intent lock failed")
 	}
-	replicationConnection = nil
+	intentLock = nil
 
 	workerContext, workerCancel := context.WithTimeout(ctx, 20*time.Second)
 	err = waitUntil(workerContext, func(attemptContext context.Context) (bool, error) {

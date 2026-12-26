@@ -27,7 +27,7 @@ func TestRealIssue50ActiveWALIntakeBounds(t *testing.T) {
 		name string
 		rows int
 	}{
-		{name: "32MiB", rows: 1024},
+		{name: "64MiB", rows: 2048},
 		{name: "128MiB", rows: 4096},
 	} {
 		t.Run(workload.name, func(t *testing.T) {
@@ -175,7 +175,7 @@ func TestRealIssue50ActiveWALIntakeBounds(t *testing.T) {
 				!poison.WorkerBlocked || !poison.ReadinessBlocked || !poison.PoisonCheckFailed {
 				t.Fatalf("Issue 50 oversized transaction did not persist a blocking decode poison: %#v", poison)
 			}
-			if poison.FailureDetail != "WAL source transaction exceeds the decode limit of 16777216 bytes or 10000 payload records" {
+			if poison.FailureDetail != "WAL source transaction exceeds the decode limit of 67108864 bytes or 100000 payload records" {
 				t.Fatalf("Issue 50 oversized transaction detail = %q", poison.FailureDetail)
 			}
 			if transactions != 0 || events != 0 || capturedRows != 0 || changes != 0 {
@@ -194,6 +194,44 @@ func TestRealIssue50ActiveWALIntakeBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A 32 MiB source crosses the memory threshold but fits the spill limit.
+// Verify every image and the single transaction boundary before accepting it.
+func TestRealWALSpillMaterializesCompleteTransaction(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	harness, _ := provisionRealProofHarness(t, ctx)
+	admin := openIssue49Admin(t, ctx, harness)
+	const rows = 1024
+	if err := harness.Source().ExecContext(ctx, issue50InsertRowsStatement, rows); err != nil {
+		t.Fatalf("commit spill source: %v", err)
+	}
+	waitForRealWALIdleCondition(t, time.Minute, "spilled transaction was not acknowledged intact", func() (bool, any) {
+		var count, commits int
+		err := admin.QueryRowContext(ctx, `
+			SELECT count(*), count(DISTINCT captured.source_commit_lsn)
+			FROM cf_items source
+			JOIN synchro.sync_captured_rows captured ON captured.record_id = source.id::text
+			JOIN synchro.sync_wal_transactions tx
+			  ON tx.stream_generation = captured.source_stream_generation
+			 AND tx.commit_lsn = captured.source_commit_lsn
+			JOIN synchro.sync_wal_progress progress ON progress.stream_generation = tx.stream_generation
+			JOIN synchro.sync_runtime_state runtime ON runtime.stream_generation = progress.stream_generation
+			JOIN pg_catalog.pg_replication_slots slot ON slot.slot_name = runtime.active_slot_name
+			JOIN synchro.sync_registry_fields field
+			  ON field.registry_generation = captured.registry_generation
+			 AND field.relation_id = captured.relation_id
+			 AND field.physical_column = 'value'
+			WHERE captured.row_data->>field.field_id::text = source.value
+			  AND tx.event_count = $1 AND tx.end_lsn <= progress.acknowledged_end_lsn
+			  AND slot.confirmed_flush_lsn = progress.acknowledged_end_lsn`, rows).Scan(&count, &commits)
+		if err != nil {
+			t.Fatalf("observe spill source: %v", err)
+		}
+		return count == rows && commits == 1, []int{count, commits}
+	})
+	requireRealWALIdleNoActivePoison(t, ctx, admin)
 }
 
 // TestRealIssue50ValidTransactionsCrossSoftBatchTarget proves that the soft

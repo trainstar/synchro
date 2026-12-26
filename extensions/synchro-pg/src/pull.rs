@@ -1325,6 +1325,30 @@ const fn operation_rank(operation: ChangeOperation) -> u8 {
     }
 }
 
+// The pull already validated the active registry under its read lock.
+// Only historical projections need another generation's catalog checks.
+fn projection_table<'a>(
+    client: &SpiClient<'_>,
+    active: &'a TableRegistration,
+    generation: i64,
+    historical: &'a mut std::collections::HashMap<i64, Vec<TableRegistration>>,
+) -> Result<&'a TableRegistration, String> {
+    if active.registry_generation == generation {
+        return Ok(active);
+    }
+    let tables = match historical.entry(generation) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+            crate::registry::load_registry_generation_from_client(client, generation)
+                .map_err(|_| "pull projection registry is unavailable".to_string())?,
+        ),
+    };
+    tables
+        .iter()
+        .find(|candidate| candidate.table_name == active.table_name)
+        .ok_or_else(|| "pull projection table is unavailable".to_string())
+}
+
 fn build_contract_changes(
     client: &SpiClient<'_>,
     registry: &[TableRegistration],
@@ -1368,25 +1392,12 @@ fn build_contract_changes(
                     entry.projection_registry_generation.ok_or_else(|| {
                         "pull upsert projection registry generation is missing".to_string()
                     })?;
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    registries_by_generation.entry(projection_generation)
-                {
-                    entry.insert(
-                        crate::registry::load_registry_generation_from_client(
-                            client,
-                            projection_generation,
-                        )
-                        .map_err(|_| {
-                            "pull upsert projection registry is unavailable".to_string()
-                        })?,
-                    );
-                }
-                let projection_table = registries_by_generation
-                    .get(&projection_generation)
-                    .expect("projection registry generation was loaded")
-                    .iter()
-                    .find(|candidate| candidate.table_name == entry.table_name)
-                    .ok_or_else(|| "pull upsert projection table is unavailable".to_string())?;
+                let projection_table = projection_table(
+                    client,
+                    table,
+                    projection_generation,
+                    &mut registries_by_generation,
+                )?;
                 let schema_hash = match schema_hashes_by_generation.get(&projection_generation) {
                     Some(schema_hash) => *schema_hash,
                     None => {
@@ -1435,25 +1446,12 @@ fn build_contract_changes(
                         entry.projection_registry_generation.ok_or_else(|| {
                             "pull delete projection registry generation is missing".to_string()
                         })?;
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        registries_by_generation.entry(projection_generation)
-                    {
-                        entry.insert(
-                            crate::registry::load_registry_generation_from_client(
-                                client,
-                                projection_generation,
-                            )
-                            .map_err(|_| {
-                                "pull delete projection registry is unavailable".to_string()
-                            })?,
-                        );
-                    }
-                    let projection_table = registries_by_generation
-                        .get(&projection_generation)
-                        .expect("projection registry generation was loaded")
-                        .iter()
-                        .find(|candidate| candidate.table_name == entry.table_name)
-                        .ok_or_else(|| "pull delete projection table is unavailable".to_string())?;
+                    let projection_table = projection_table(
+                        client,
+                        table,
+                        projection_generation,
+                        &mut registries_by_generation,
+                    )?;
                     let schema_hash = match schema_hashes_by_generation.get(&projection_generation)
                     {
                         Some(schema_hash) => *schema_hash,

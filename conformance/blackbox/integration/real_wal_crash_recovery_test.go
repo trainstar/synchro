@@ -17,9 +17,8 @@ const realWALWorkerActivityQuery = `
 	  AND backend_type = 'synchro WAL consumer'`
 
 // TestRealWALRestoresSlotPositionAfterImmediateShutdown proves that the worker restores a rewound slot after a crash.
-// PostgreSQL writes a logical slot to disk only when its restart point or catalog xmin changes, or at a checkpoint.
-// An open transaction pins both values and a long checkpoint interval stops timed checkpoints.
-// The crash then loads the slot from disk behind the durable acknowledgement of a registered write and an idle advance.
+// Verify crash persistence first, then restore an earlier slot copy to
+// exercise recovery from a slot saved before the registered write.
 func TestRealWALRestoresSlotPositionAfterImmediateShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
@@ -31,33 +30,16 @@ func TestRealWALRestoresSlotPositionAfterImmediateShutdown(t *testing.T) {
 	rebuildRealScope(t, ctx, harness, token, client, "cf:global", "00000000-0000-4000-8186-000000000022")
 	table := requireRealTable(t, client, "cf_items")
 
-	for _, statement := range []string{
-		"ALTER SYSTEM SET checkpoint_timeout = '1d'",
-		"SELECT pg_catalog.pg_reload_conf()",
-		"CREATE TABLE synchro_crash_unpublished (id bigserial PRIMARY KEY, payload text NOT NULL)",
-	} {
-		if _, err := admin.ExecContext(ctx, statement); err != nil {
-			t.Fatalf("prepare slot rewind (%s): %v", statement, err)
-		}
+	release := holdRealWALIdleWorkerGate(t, ctx, harness)
+	slot := harness.Names().ReplicationSlot
+	const backup = "synchro_crash_prior"
+	if _, err := admin.ExecContext(ctx, "SELECT pg_catalog.pg_copy_logical_replication_slot($1, $2)", slot, backup); err != nil {
+		t.Fatalf("copy prior slot: %v", err)
 	}
-	pin, err := admin.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin slot pin transaction: %v", err)
+	release()
+	if _, err := admin.ExecContext(ctx, "CREATE TABLE synchro_crash_unpublished (id bigserial PRIMARY KEY, payload text NOT NULL)"); err != nil {
+		t.Fatalf("create unpublished source: %v", err)
 	}
-	// The crash ends this transaction, so the deferred rollback then reports a lost connection.
-	defer func() { _ = pin.Rollback() }()
-	if _, err := pin.ExecContext(ctx, "INSERT INTO synchro_crash_unpublished (payload) VALUES ('slot-pin')"); err != nil {
-		t.Fatalf("write slot pin transaction: %v", err)
-	}
-	// A standby snapshot after the pin write lets the next slot advance write the pinned slot state to disk.
-	if _, err := admin.ExecContext(ctx, "SELECT pg_catalog.pg_log_standby_snapshot()"); err != nil {
-		t.Fatalf("log standby snapshot: %v", err)
-	}
-	pinFlush := loadRealWALFlushLSN(t, ctx, admin)
-	waitForRealWALIdleCondition(t, 30*time.Second, "slot did not pass the pinned standby snapshot", func() (bool, any) {
-		sample := loadRealWALIdleSample(t, ctx, admin)
-		return sample.aligned() && realWALLSNAtOrAfter(sample.slot.String, pinFlush), sample
-	})
 
 	firstID := "00000000-0000-4000-8186-000000000001"
 	insertRealWALCrashRow(t, ctx, harness, firstID, "before-crash")
@@ -95,7 +77,7 @@ func TestRealWALRestoresSlotPositionAfterImmediateShutdown(t *testing.T) {
 	if err := admin.QueryRowContext(ctx, realWALWorkerActivityQuery).Scan(&workers, &workerPID); err != nil || workers != 0 {
 		t.Fatalf("WAL worker ran before the slot observation: count=%d pid=%d err=%v", workers, workerPID, err)
 	}
-	var generationStart, durable, rewound string
+	var generationStart, durable, saved string
 	if err := admin.QueryRowContext(ctx, `
 		SELECT progress.generation_start_lsn::text,
 		       progress.acknowledged_end_lsn::text,
@@ -105,17 +87,30 @@ func TestRealWALRestoresSlotPositionAfterImmediateShutdown(t *testing.T) {
 		  ON progress.singleton
 		 AND progress.stream_generation = runtime.stream_generation
 		JOIN pg_catalog.pg_replication_slots slot ON slot.slot_name = runtime.active_slot_name
-		WHERE runtime.singleton`).Scan(&generationStart, &durable, &rewound); err != nil {
+		WHERE runtime.singleton`).Scan(&generationStart, &durable, &saved); err != nil {
 		t.Fatalf("load slot boundary after the crash: %v", err)
 	}
 	if !realWALLSNAtOrAfter(durable, idle.acknowledged.String) {
 		t.Fatalf("durable acknowledgement %s is before the idle acknowledgement %s", durable, idle.acknowledged.String)
 	}
+	if !realWALLSNEqual(saved, durable) {
+		t.Fatalf("slot %s did not persist the durable acknowledgement %s", saved, durable)
+	}
+	if _, err := admin.ExecContext(ctx, "SELECT pg_catalog.pg_drop_replication_slot($1)", slot); err != nil {
+		t.Fatalf("release saved slot: %v", err)
+	}
+	var rewound string
+	if err := admin.QueryRowContext(ctx, "SELECT lsn::text FROM pg_catalog.pg_copy_logical_replication_slot($1, $2)", backup, slot).Scan(&rewound); err != nil {
+		t.Fatalf("restore prior slot: %v", err)
+	}
+	if _, err := admin.ExecContext(ctx, "SELECT pg_catalog.pg_drop_replication_slot($1)", backup); err != nil {
+		t.Fatalf("release prior slot: %v", err)
+	}
 	if !realWALLSNAtOrAfter(rewound, generationStart) || !realWALLSNAfter(firstCommit, rewound) || !realWALLSNAfter(durable, rewound) {
-		t.Fatalf("crash did not rewind the slot before the registered write: generation_start=%s slot=%s write_commit=%s acknowledged=%s",
+		t.Fatalf("copy did not rewind the slot before the registered write: generation_start=%s slot=%s write_commit=%s acknowledged=%s",
 			generationStart, rewound, firstCommit, durable)
 	}
-	t.Logf("slot rewind after the crash: slot=%s write_commit=%s acknowledged=%s", rewound, firstCommit, durable)
+	t.Logf("restored earlier slot after crash: slot=%s write_commit=%s acknowledged=%s", rewound, firstCommit, durable)
 
 	if _, err := admin.ExecContext(ctx, "ALTER SYSTEM RESET synchro.auto_start"); err != nil {
 		t.Fatalf("enable WAL worker automatic start: %v", err)
@@ -166,6 +161,76 @@ func TestRealWALRestoresSlotPositionAfterImmediateShutdown(t *testing.T) {
 		t.Fatalf("pull after the crash delivered first=%d second=%d second_value=%v, want 0, 1, after-crash",
 			deliveries[firstID], deliveries[secondID], secondValue)
 	}
+}
+
+// Hold the progress row after materialization to crash between slot save and
+// completion of the advance intent. Neither lock alters the worker's writes.
+func TestRealWALReconcilesSavedSlotAfterCrash(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	harness, _ := provisionRealProofHarness(t, ctx)
+	admin := openIssue49Admin(t, ctx, harness)
+	release := holdRealWALIdleWorkerGate(t, ctx, harness)
+	intents, err := admin.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer intents.Rollback()
+	if _, err := intents.ExecContext(ctx, "LOCK TABLE synchro.sync_slot_operations IN SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	const id = "00000000-0000-4000-8186-000000000031"
+	insertRealWALCrashRow(t, ctx, harness, id, "saved-before-completion")
+	release()
+	waitForRealWALIdleCondition(t, 30*time.Second, "source did not materialize before acknowledgement", func() (bool, any) {
+		stages := observeIssue49WALStages(t, ctx, admin, []string{id})
+		return stages.Events == 1, stages
+	})
+
+	progress, err := admin.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer progress.Rollback()
+	var target string
+	if err := progress.QueryRowContext(ctx, `
+		SELECT processed_end_lsn::text FROM synchro.sync_wal_progress
+		WHERE singleton AND processed_end_lsn > COALESCE(acknowledged_end_lsn, generation_start_lsn)
+		FOR UPDATE`).Scan(&target); err != nil {
+		t.Fatalf("lock the unacknowledged materialization: %v", err)
+	}
+	if err := intents.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var operation string
+	waitForRealWALIdleCondition(t, 30*time.Second, "slot did not advance under its intent", func() (bool, any) {
+		err := progress.QueryRowContext(ctx, `
+			SELECT op.operation_id::text
+			FROM synchro.sync_slot_operations op
+			JOIN pg_catalog.pg_replication_slots slot ON slot.slot_name = op.slot_name
+			JOIN synchro.sync_wal_progress p ON p.stream_generation = op.stream_generation
+			WHERE op.state = 'pending' AND op.operation_kind = 'advance_active'
+			  AND op.expected_previous_lsn = COALESCE(p.acknowledged_end_lsn, p.generation_start_lsn)
+			  AND op.target_lsn = $1::pg_lsn AND slot.confirmed_flush_lsn = op.target_lsn
+			  AND pg_backend_pid() = ANY(pg_blocking_pids(slot.active_pid))`, target).Scan(&operation)
+		if err != nil && err != sql.ErrNoRows {
+			t.Fatal(err)
+		}
+		return err == nil, target
+	})
+	if err := harness.CrashRestartPostgres(ctx); err != nil {
+		t.Fatalf("crash after slot save: %v", err)
+	}
+	admin = openIssue49Admin(t, ctx, harness)
+	waitForRealWALReadiness(t, ctx, harness, admin)
+	var state string
+	if err := admin.QueryRowContext(ctx, "SELECT state FROM synchro.sync_slot_operations WHERE operation_id = $1::uuid", operation).Scan(&state); err != nil || state != "reconciled" {
+		t.Fatalf("saved slot intent %s state=%q err=%v", operation, state, err)
+	}
+	const next = "00000000-0000-4000-8186-000000000032"
+	insertRealWALCrashRow(t, ctx, harness, next, "after-reconciliation")
+	waitForRealWALRecords(t, ctx, harness, "cf_items", id, next)
+	requireRealWALIdleNoActivePoison(t, ctx, admin)
 }
 
 func insertRealWALCrashRow(t *testing.T, ctx context.Context, harness *blackbox.Harness, recordID, value string) {

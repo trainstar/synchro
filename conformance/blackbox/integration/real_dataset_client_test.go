@@ -116,7 +116,7 @@ func (runtime *datasetRuntime) post(token, path string, payload any) (int, []byt
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := runtime.http.Do(request)
+	response, err := sendSyncRequest(runtime.http, request)
 	if err != nil {
 		return 0, nil, fmt.Errorf("send %s request: %w", path, err)
 	}
