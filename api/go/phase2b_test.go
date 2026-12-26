@@ -194,6 +194,51 @@ func TestAdmissionControllerBoundsAndConcurrency(t *testing.T) {
 		t.Fatalf("burst exhaustion got ok=%v status=%d code=%q retry=%d", ok, status, code, retrySec)
 	}
 
+	// Reserved rebuild capacity: saturating all ordinary non-rebuild sync slots
+	// (MaxActiveSync - MaxActiveRebuilds = 2) must NOT starve a rebuild request.
+	relNorm1, _, _, _, ok := ac.Acquire(context.Background(), "u3", "c3", false)
+	if !ok {
+		t.Fatal("expected first non-rebuild sync slot")
+	}
+	relNorm2, _, _, _, ok := ac.Acquire(context.Background(), "u4", "c4", false)
+	if !ok {
+		t.Fatal("expected second non-rebuild sync slot")
+	}
+	_, _, status, code, ok = ac.Acquire(context.Background(), "u5", "c5", false)
+	if ok || status != http.StatusServiceUnavailable || code != "temporary_unavailable" {
+		t.Fatalf("ordinary request beyond reserved cap got ok=%v status=%d code=%q", ok, status, code)
+	}
+	relReservedRebuild, _, _, _, ok := ac.Acquire(context.Background(), "u6", "c6", true)
+	if !ok {
+		t.Fatal("expected rebuild to acquire its reserved slot even when ordinary slots are saturated")
+	}
+	relReservedRebuild()
+	relNorm2()
+	relNorm1()
+
+	// Equal/inverted capacity configs clamp MaxActiveRebuilds < MaxActiveSync (for MaxActiveSync >= 2)
+	// so ordinary requests still cannot starve the reserved rebuild slot.
+	eqAC := NewAdmissionController(AdmissionConfig{
+		MaxActiveSync:             2,
+		MaxActiveRebuilds:         2,
+		MaxConcurrentPerPrincipal: 2,
+		ClientRatePerSecond:       10,
+		ClientBurst:               10,
+	})
+	relEqNorm, _, _, _, ok := eqAC.Acquire(context.Background(), "u1", "c1", false)
+	if !ok {
+		t.Fatal("expected ordinary slot on clamped equal-capacity controller")
+	}
+	if _, _, status, _, ok := eqAC.Acquire(context.Background(), "u2", "c2", false); ok || status != http.StatusServiceUnavailable {
+		t.Fatalf("second ordinary request on clamped controller got ok=%v status=%d, want 503", ok, status)
+	}
+	relEqRebuild, _, _, _, ok := eqAC.Acquire(context.Background(), "u3", "c3", true)
+	if !ok {
+		t.Fatal("expected reserved rebuild slot on clamped equal-capacity controller")
+	}
+	relEqRebuild()
+	relEqNorm()
+
 	// Concurrent race hammer.
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {

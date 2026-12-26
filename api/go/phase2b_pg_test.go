@@ -211,7 +211,10 @@ drainLoop:
 	defer isolationTimer.Stop()
 	for {
 		select {
-		case line := <-linesB:
+		case line, ok := <-linesB:
+			if !ok {
+				t.Fatal("SSE stream B closed during isolation assertion")
+			}
 			if line == "event: invalidate\n" {
 				t.Fatal("userB received keyed invalidation belonging to userA")
 			}

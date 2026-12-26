@@ -220,10 +220,10 @@ public final class SynchroClient: @unchecked Sendable {
                 }
                 toCancel?.cancel()
             }
-            continuation.yield(self.getSyncStatus())
             let handle = self.onStatusChange { status in
                 continuation.yield(status)
             }
+            continuation.yield(self.getSyncStatus())
             let cancelImmediately = state.withLock { current -> Bool in
                 if current.terminated {
                     return true

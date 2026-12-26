@@ -18,6 +18,7 @@ enum LedgerCompactor {
     static let defaultMaxMutationsPerRun: Int = 250
 
     private struct CandidateRow {
+        let localOrder: Int64
         let mutationID: String
         let atomicGroupID: String?
         let dependencyID: String?
@@ -83,172 +84,225 @@ enum LedgerCompactor {
         let cutoffISO = SynchroDateCoding.string(from: cutoffDate)
         let candidateWindow = max(maxMutations * 4, maxMutations)
 
-        // Select newest eligible mutations first (local_order DESC) so dependency-chain
-        // leaves compact first without starving predecessors under bounded runs.
-        let windowRows: [CandidateRow] = try Row.fetchAll(
-            db,
-            sql: """
-                SELECT p.mutation_id, p.atomic_group_id, p.dependency_mutation_id, p.normalized_mutation_id
-                FROM _synchro_pending_changes AS p
-                WHERE p.lifecycle_state IN ('accepted', 'superseded_before_send', 'cancelled_before_send')
-                  AND p.updated_at <= ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM _synchro_rejected_mutations AS r
-                      WHERE r.mutation_id = p.mutation_id
-                  )
-                  AND (
-                      p.sealed_batch_id IS NULL
-                      OR NOT EXISTS (
-                          SELECT 1 FROM _synchro_push_batches AS b
-                          WHERE b.batch_id = p.sealed_batch_id
-                            AND b.state <> 'completed'
-                      )
-                  )
-                  AND p.mutation_id NOT IN (\(protectedReplacementSubquerySQL))
-                ORDER BY p.local_order DESC
-                LIMIT ?
-                """,
-            arguments: [cutoffISO, candidateWindow]
-        ).map { row in
-            CandidateRow(
-                mutationID: row["mutation_id"],
-                atomicGroupID: row["atomic_group_id"],
-                dependencyID: row["dependency_mutation_id"],
-                normalizedID: row["normalized_mutation_id"]
-            )
-        }
-
-        // Validate atomic groups encountered in the window so partial group compaction
-        // is impossible and oversized groups are skipped.
-        var eligibleGroupMembers: [String: [CandidateRow]] = [:]
-        var checkedGroups = Set<String>()
-        var selectedRows: [CandidateRow] = []
+        // Scan in keyset-paginated chunks (local_order DESC) so dependency-chain leaves
+        // compact first while an arbitrarily long retained prefix can never starve
+        // older independently eligible mutations.
+        var cursorLocalOrder = Int64.max
         var selectedIDs = Set<String>()
 
-        for row in windowRows {
-            if selectedIDs.count >= maxMutations { break }
-            if selectedIDs.contains(row.mutationID) { continue }
-            if let groupID = row.atomicGroupID {
-                if !checkedGroups.insert(groupID).inserted {
-                    continue
-                }
-                let totalMembers = try Int.fetchOne(
-                    db,
-                    sql: "SELECT COUNT(*) FROM _synchro_pending_changes WHERE atomic_group_id = ?",
-                    arguments: [groupID]
-                ) ?? 0
-                guard totalMembers > 0,
-                      totalMembers <= maxMutations,
-                      selectedIDs.count + totalMembers <= maxMutations else {
-                    continue
-                }
-                let groupEligible: [CandidateRow] = try Row.fetchAll(
-                    db,
-                    sql: """
-                        SELECT p.mutation_id, p.atomic_group_id, p.dependency_mutation_id, p.normalized_mutation_id
-                        FROM _synchro_pending_changes AS p
-                        WHERE p.atomic_group_id = ?
-                          AND p.lifecycle_state IN ('accepted', 'superseded_before_send', 'cancelled_before_send')
-                          AND p.updated_at <= ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM _synchro_rejected_mutations AS r
-                              WHERE r.mutation_id = p.mutation_id
-                          )
-                          AND (
-                              p.sealed_batch_id IS NULL
-                              OR NOT EXISTS (
-                                  SELECT 1 FROM _synchro_push_batches AS b
-                                  WHERE b.batch_id = p.sealed_batch_id
-                                    AND b.state <> 'completed'
-                              )
-                          )
-                          AND p.mutation_id NOT IN (\(protectedReplacementSubquerySQL))
-                        """,
-                    arguments: [groupID, cutoffISO]
-                ).map { gRow in
-                    CandidateRow(
-                        mutationID: gRow["mutation_id"],
-                        atomicGroupID: gRow["atomic_group_id"],
-                        dependencyID: gRow["dependency_mutation_id"],
-                        normalizedID: gRow["normalized_mutation_id"]
-                    )
-                }
-                guard groupEligible.count == totalMembers else {
-                    continue
-                }
-                eligibleGroupMembers[groupID] = groupEligible
-                for member in groupEligible {
-                    selectedRows.append(member)
-                    selectedIDs.insert(member.mutationID)
-                }
-            } else {
-                selectedRows.append(row)
-                selectedIDs.insert(row.mutationID)
-            }
-        }
-
-        // Fixed-point prune over the bounded selected set (size <= maxMutations):
-        // drop any selected mutation referenced by a surviving (non-selected) mutation,
-        // and drop whole atomic groups if any member is pruned.
-        if !selectedIDs.isEmpty {
-            let placeholders = Array(repeating: "?", count: selectedIDs.count).joined(separator: ", ")
-            let selectedList = Array(selectedIDs)
-            let externalRefs = try Row.fetchAll(
+        while selectedIDs.isEmpty {
+            let windowRows: [CandidateRow] = try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT mutation_id, dependency_mutation_id, normalized_mutation_id
-                    FROM _synchro_pending_changes
-                    WHERE dependency_mutation_id IN (\(placeholders))
-                       OR normalized_mutation_id IN (\(placeholders))
+                    SELECT p.local_order, p.mutation_id, p.atomic_group_id, p.dependency_mutation_id, p.normalized_mutation_id
+                    FROM _synchro_pending_changes AS p
+                    WHERE p.local_order < ?
+                      AND p.lifecycle_state IN ('accepted', 'superseded_before_send', 'cancelled_before_send')
+                      AND p.updated_at <= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM _synchro_rejected_mutations AS r
+                          WHERE r.mutation_id = p.mutation_id
+                      )
+                      AND (
+                          p.sealed_batch_id IS NULL
+                          OR NOT EXISTS (
+                              SELECT 1 FROM _synchro_push_batches AS b
+                              WHERE b.batch_id = p.sealed_batch_id
+                                AND b.state <> 'completed'
+                          )
+                      )
+                      AND p.mutation_id NOT IN (\(protectedReplacementSubquerySQL))
+                    ORDER BY p.local_order DESC
+                    LIMIT ?
                     """,
-                arguments: StatementArguments(selectedList + selectedList)
-            )
+                arguments: [cursorLocalOrder, cutoffISO, candidateWindow]
+            ).map { row in
+                CandidateRow(
+                    localOrder: row["local_order"],
+                    mutationID: row["mutation_id"],
+                    atomicGroupID: row["atomic_group_id"],
+                    dependencyID: row["dependency_mutation_id"],
+                    normalizedID: row["normalized_mutation_id"]
+                )
+            }
+            guard !windowRows.isEmpty else { break }
+            let nextCursor = windowRows.last!.localOrder
 
+            // Validate atomic groups encountered in the window so partial group compaction
+            // is impossible and oversized groups are skipped. Keep the whole window before
+            // dependency pruning so retained rows never crowd out eligible siblings in the
+            // same window, then trim the surviving set to maxMutations.
+            var eligibleGroupMembers: [String: [CandidateRow]] = [:]
+            var checkedGroups = Set<String>()
+            var chunkRows: [CandidateRow] = []
+            var chunkIDs = Set<String>()
+
+            for row in windowRows {
+                if chunkIDs.contains(row.mutationID) { continue }
+                if let groupID = row.atomicGroupID {
+                    if !checkedGroups.insert(groupID).inserted {
+                        continue
+                    }
+                    let totalMembers = try Int.fetchOne(
+                        db,
+                        sql: "SELECT COUNT(*) FROM _synchro_pending_changes WHERE atomic_group_id = ?",
+                        arguments: [groupID]
+                    ) ?? 0
+                    guard totalMembers > 0, totalMembers <= maxMutations else {
+                        continue
+                    }
+                    let groupEligible: [CandidateRow] = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT p.local_order, p.mutation_id, p.atomic_group_id, p.dependency_mutation_id, p.normalized_mutation_id
+                            FROM _synchro_pending_changes AS p
+                            WHERE p.atomic_group_id = ?
+                              AND p.lifecycle_state IN ('accepted', 'superseded_before_send', 'cancelled_before_send')
+                              AND p.updated_at <= ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM _synchro_rejected_mutations AS r
+                                  WHERE r.mutation_id = p.mutation_id
+                              )
+                              AND (
+                                  p.sealed_batch_id IS NULL
+                                  OR NOT EXISTS (
+                                      SELECT 1 FROM _synchro_push_batches AS b
+                                      WHERE b.batch_id = p.sealed_batch_id
+                                        AND b.state <> 'completed'
+                                  )
+                              )
+                              AND p.mutation_id NOT IN (\(protectedReplacementSubquerySQL))
+                            """,
+                        arguments: [groupID, cutoffISO]
+                    ).map { gRow in
+                        CandidateRow(
+                            localOrder: gRow["local_order"],
+                            mutationID: gRow["mutation_id"],
+                            atomicGroupID: gRow["atomic_group_id"],
+                            dependencyID: gRow["dependency_mutation_id"],
+                            normalizedID: gRow["normalized_mutation_id"]
+                        )
+                    }
+                    guard groupEligible.count == totalMembers else {
+                        continue
+                    }
+                    eligibleGroupMembers[groupID] = groupEligible
+                    for member in groupEligible {
+                        chunkRows.append(member)
+                        chunkIDs.insert(member.mutationID)
+                    }
+                } else {
+                    chunkRows.append(row)
+                    chunkIDs.insert(row.mutationID)
+                }
+            }
+
+            // Fixed-point prune over the candidate window: drop any mutation referenced by
+            // a surviving (non-selected) mutation, and drop whole atomic groups if any
+            // member is pruned. Chunk SQL IN-lists to stay well below SQLite's 999 bind limit.
             var dependentsByTarget: [String: Set<String>] = [:]
-            for ref in externalRefs {
-                let refID: String = ref["mutation_id"]
-                if let dep: String = ref["dependency_mutation_id"], selectedIDs.contains(dep) {
-                    dependentsByTarget[dep, default: []].insert(refID)
+            if !chunkIDs.isEmpty {
+                let selectedList = Array(chunkIDs)
+                let lookupBatchSize = 200
+                var batchStart = 0
+                while batchStart < selectedList.count {
+                    let batchEnd = min(batchStart + lookupBatchSize, selectedList.count)
+                    let batch = Array(selectedList[batchStart..<batchEnd])
+                    batchStart = batchEnd
+                    let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                    let externalRefs = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT mutation_id, dependency_mutation_id, normalized_mutation_id
+                            FROM _synchro_pending_changes
+                            WHERE dependency_mutation_id IN (\(placeholders))
+                               OR normalized_mutation_id IN (\(placeholders))
+                            """,
+                        arguments: StatementArguments(batch + batch)
+                    )
+                    for ref in externalRefs {
+                        let refID: String = ref["mutation_id"]
+                        if let dep: String = ref["dependency_mutation_id"], chunkIDs.contains(dep) {
+                            dependentsByTarget[dep, default: []].insert(refID)
+                        }
+                        if let norm: String = ref["normalized_mutation_id"], chunkIDs.contains(norm) {
+                            dependentsByTarget[norm, default: []].insert(refID)
+                        }
+                    }
                 }
-                if let norm: String = ref["normalized_mutation_id"], selectedIDs.contains(norm) {
-                    dependentsByTarget[norm, default: []].insert(refID)
+
+                let groupByMutationID = Dictionary(
+                    uniqueKeysWithValues: chunkRows.compactMap { row in
+                        row.atomicGroupID.map { (row.mutationID, $0) }
+                    }
+                )
+                func pruneToClosedSet(_ ids: inout Set<String>) {
+                    var changed = true
+                    while changed {
+                        changed = false
+                        var toRemove = Set<String>()
+                        for id in ids {
+                            if let dependents = dependentsByTarget[id],
+                               dependents.contains(where: { !ids.contains($0) }) {
+                                toRemove.insert(id)
+                            }
+                        }
+                        if !toRemove.isEmpty {
+                            var groupsToRemove = Set<String>()
+                            for id in toRemove {
+                                if let groupID = groupByMutationID[id] {
+                                    groupsToRemove.insert(groupID)
+                                }
+                            }
+                            for groupID in groupsToRemove {
+                                for member in eligibleGroupMembers[groupID] ?? [] {
+                                    toRemove.insert(member.mutationID)
+                                }
+                            }
+                            for id in toRemove {
+                                if ids.remove(id) != nil {
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+
+                pruneToClosedSet(&chunkIDs)
+
+                // Trim surviving rows to maxMutations in newest-first order (keeping whole
+                // atomic groups together) and re-prune so no trimmed row orphans a predecessor.
+                if chunkIDs.count > maxMutations {
+                    var trimmed = Set<String>()
+                    var trimmedGroups = Set<String>()
+                    for row in chunkRows where chunkIDs.contains(row.mutationID) {
+                        if trimmed.count >= maxMutations { break }
+                        if trimmed.contains(row.mutationID) { continue }
+                        if let groupID = row.atomicGroupID {
+                            guard trimmedGroups.insert(groupID).inserted else { continue }
+                            let members = eligibleGroupMembers[groupID] ?? []
+                            if !members.isEmpty, trimmed.count + members.count <= maxMutations {
+                                for member in members {
+                                    trimmed.insert(member.mutationID)
+                                }
+                            }
+                        } else {
+                            trimmed.insert(row.mutationID)
+                        }
+                    }
+                    pruneToClosedSet(&trimmed)
+                    chunkIDs = trimmed
                 }
             }
 
-            let groupByMutationID = Dictionary(
-                uniqueKeysWithValues: selectedRows.compactMap { row in
-                    row.atomicGroupID.map { (row.mutationID, $0) }
-                }
-            )
-            var changed = true
-            while changed {
-                changed = false
-                var toRemove = Set<String>()
-                for id in selectedIDs {
-                    if let dependents = dependentsByTarget[id],
-                       dependents.contains(where: { !selectedIDs.contains($0) }) {
-                        toRemove.insert(id)
-                    }
-                }
-                if !toRemove.isEmpty {
-                    var groupsToRemove = Set<String>()
-                    for id in toRemove {
-                        if let groupID = groupByMutationID[id] {
-                            groupsToRemove.insert(groupID)
-                        }
-                    }
-                    for groupID in groupsToRemove {
-                        for member in eligibleGroupMembers[groupID] ?? [] {
-                            toRemove.insert(member.mutationID)
-                        }
-                    }
-                    for id in toRemove {
-                        if selectedIDs.remove(id) != nil {
-                            changed = true
-                        }
-                    }
-                }
+            if !chunkIDs.isEmpty {
+                selectedIDs = chunkIDs
+                break
             }
+            if windowRows.count < candidateWindow || nextCursor >= cursorLocalOrder {
+                break
+            }
+            cursorLocalOrder = nextCursor
         }
 
         var compactedMutations = 0
@@ -284,34 +338,41 @@ enum LedgerCompactor {
 
         let currentVersion = try SynchroMeta.getInt64(db, key: .schemaVersion)
         let currentHash = try SynchroMeta.get(db, key: .schemaHash) ?? ""
-        try db.execute(
+        let obsoleteArchives = try Row.fetchAll(
+            db,
             sql: """
-                DELETE FROM _synchro_schema_archive
-                WHERE rowid IN (
-                    SELECT a.rowid
-                    FROM _synchro_schema_archive AS a
-                    WHERE NOT (a.schema_version = ? AND a.schema_hash = ?)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM _synchro_pending_changes AS p
-                          WHERE p.authored_schema_version = a.schema_version
-                            AND p.authored_schema_hash = a.schema_hash
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM _synchro_rebuild_attempts AS r
-                          WHERE r.schema_version = a.schema_version
-                            AND r.schema_hash = a.schema_hash
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM _synchro_seed_receipts AS s
-                          WHERE s.schema_version = a.schema_version
-                            AND s.schema_hash = a.schema_hash
-                      )
-                    LIMIT ?
-                )
+                SELECT a.schema_version, a.schema_hash
+                FROM _synchro_schema_archive AS a
+                WHERE NOT (a.schema_version = ? AND a.schema_hash = ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_pending_changes AS p
+                      WHERE p.authored_schema_version = a.schema_version
+                        AND p.authored_schema_hash = a.schema_hash
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_rebuild_attempts AS r
+                      WHERE r.schema_version = a.schema_version
+                        AND r.schema_hash = a.schema_hash
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_seed_receipts AS s
+                      WHERE s.schema_version = a.schema_version
+                        AND s.schema_hash = a.schema_hash
+                  )
+                LIMIT ?
                 """,
             arguments: [currentVersion, currentHash, maxMutations]
         )
-        let compactedArchives = db.changesCount
+        var compactedArchives = 0
+        for row in obsoleteArchives {
+            let version: Int64 = row["schema_version"]
+            let hash: String = row["schema_hash"]
+            try db.execute(
+                sql: "DELETE FROM _synchro_schema_archive WHERE schema_version = ? AND schema_hash = ?",
+                arguments: [version, hash]
+            )
+            compactedArchives += db.changesCount
+        }
 
         return LedgerCompactionResult(
             compactedMutations: compactedMutations,

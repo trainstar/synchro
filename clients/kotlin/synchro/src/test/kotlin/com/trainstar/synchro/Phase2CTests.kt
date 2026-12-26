@@ -350,4 +350,53 @@ class Phase2CTests {
             db.close()
         }
     }
+
+    @Test
+    fun ledgerCompactorDoesNotStarveOlderEligibleHistoryBehindRetainedPrefix() {
+        val db = SynchroDatabase.open(context, testDbPath("p2c_starve"))
+        try {
+            installMinimalSchema(db)
+            val oldTs = "2025-01-01T00:00:00.000000Z"
+            val recentTs = "2026-12-20T00:00:00.000000Z"
+            val nowMs = java.time.Instant.parse("2026-12-25T00:00:00Z").toEpochMilli()
+
+            db.writeTransaction { raw ->
+                val schemaHash = SynchroMeta.get(raw, MetaKey.SCHEMA_HASH)!!
+                fun insertMut(id: String, state: String, ts: String, dep: String? = null) {
+                    raw.execSQL(
+                        """
+                        INSERT INTO _synchro_pending_changes
+                            (mutation_id, table_id, table_name, record_id, pk_field_id, pk_logical_type,
+                             operation, authored_schema_version, authored_schema_hash, client_version,
+                             lifecycle_state, source_kind, depends_on_mutation_id, created_at, updated_at)
+                        VALUES (?, 't1', 'orders', ?, 'f_id', 'string', 'update', 1, ?, ?, ?, 'capture', ?, ?, ?)
+                        """.trimIndent(),
+                        arrayOf<Any?>(id, id, schemaHash, ts, state, dep, ts, ts),
+                    )
+                }
+                // Oldest mutation is independently eligible for compaction.
+                insertMut("m-old-eligible", "accepted", oldTs)
+                // Five newer accepted mutations exceed candidateWindow (maxMutations*4 = 4),
+                // and every one is retained by an active unsealed dependent.
+                for (i in 1..5) {
+                    insertMut("m-retained-$i", "accepted", oldTs)
+                    insertMut("m-active-$i", "captured", recentTs, dep = "m-retained-$i")
+                }
+            }
+
+            val result = db.writeTransaction {
+                LedgerCompactor.compactEligibleHistory(it, maxMutations = 1, nowMs = nowMs)
+            }
+            assertEquals(1, result.compactedMutations)
+            val stillPresent = db.readTransaction { raw ->
+                raw.rawQuery(
+                    "SELECT COUNT(*) FROM _synchro_pending_changes WHERE mutation_id = 'm-old-eligible'",
+                    null,
+                ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            }
+            assertEquals(0, stillPresent)
+        } finally {
+            db.close()
+        }
+    }
 }

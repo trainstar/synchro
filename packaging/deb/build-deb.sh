@@ -14,9 +14,14 @@ if [ ! -x "${PG_CONFIG}" ]; then
     exit 1
 fi
 
-VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${ROOT_DIR}/extensions/Cargo.toml")"
-if [ -z "${VERSION}" ]; then
-    echo "could not determine extension version from extensions/Cargo.toml" >&2
+if [ ! -f "${ROOT_DIR}/VERSION" ]; then
+    echo "missing root VERSION file at ${ROOT_DIR}/VERSION" >&2
+    exit 1
+fi
+VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")"
+CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${ROOT_DIR}/extensions/Cargo.toml")"
+if [ -z "${VERSION}" ] || [ "${VERSION}" != "${CARGO_VERSION}" ]; then
+    echo "version mismatch: VERSION=${VERSION:-<empty>} extensions/Cargo.toml=${CARGO_VERSION:-<empty>}" >&2
     exit 1
 fi
 
@@ -37,6 +42,24 @@ PKG_ROOT="${WORK_DIR}/${PKG_NAME}_${DEB_VERSION}_${ARCH}"
         --features "pg${PG_MAJOR}" \
         --out-dir "${STAGE_DIR}"
 )
+
+SO_PATH="$(find "${STAGE_DIR}" -name 'synchro_pg.so' -print -quit)"
+if [ -z "${SO_PATH}" ] || [ ! -f "${SO_PATH}" ]; then
+    echo "compiled synchro_pg.so not found in ${STAGE_DIR}" >&2
+    exit 1
+fi
+if command -v readelf >/dev/null 2>&1; then
+    ELF_MACHINE="$(readelf -h "${SO_PATH}" | awk -F: '/Machine:/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2 }')"
+    case "${ARCH}" in
+        amd64) EXPECTED_MACHINE="Advanced Micro Devices X86-64" ;;
+        arm64) EXPECTED_MACHINE="AArch64" ;;
+        *) EXPECTED_MACHINE="" ;;
+    esac
+    if [ -n "${EXPECTED_MACHINE}" ] && [ "${ELF_MACHINE}" != "${EXPECTED_MACHINE}" ]; then
+        echo "architecture mismatch: package ARCH=${ARCH} expects '${EXPECTED_MACHINE}', built '${ELF_MACHINE}'" >&2
+        exit 1
+    fi
+fi
 
 mkdir -p "${PKG_ROOT}/DEBIAN"
 cp -a "${STAGE_DIR}/." "${PKG_ROOT}/"

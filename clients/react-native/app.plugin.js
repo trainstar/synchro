@@ -21,16 +21,24 @@ function buildPodfileBlock(options = {}) {
 
 function updatePodfileContents(contents, options = {}) {
   const block = buildPodfileBlock(options);
-  const blockPattern = new RegExp(
-    `${BLOCK_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${BLOCK_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
-    'm'
-  );
-  if (blockPattern.test(contents)) {
-    return contents.replace(blockPattern, block);
+  const startIndex = contents.indexOf(BLOCK_START);
+  if (startIndex !== -1) {
+    const endIndex = contents.indexOf(BLOCK_END, startIndex + BLOCK_START.length);
+    if (endIndex !== -1) {
+      return (
+        contents.slice(0, startIndex) +
+        block +
+        contents.slice(endIndex + BLOCK_END.length)
+      );
+    }
   }
-  const anchor = /use_expo_modules!|use_native_modules!/;
-  if (anchor.test(contents)) {
-    return contents.replace(anchor, (match) => `${match}\n\n${block}`);
+  const lines = contents.split('\n');
+  const anchorIndex = lines.findIndex(
+    (line) => line.includes('use_expo_modules!') || line.includes('use_native_modules!')
+  );
+  if (anchorIndex !== -1) {
+    lines.splice(anchorIndex + 1, 0, '', block);
+    return lines.join('\n');
   }
   return `${contents.trimEnd()}\n\n${block}\n`;
 }

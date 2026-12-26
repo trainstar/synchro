@@ -175,10 +175,10 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
      * followed by subsequent status transitions until cancelled.
      */
     fun statusFlow(): Flow<SyncStatus> = callbackFlow {
-        trySend(getSyncStatus())
         val handle = onStatusChange { status ->
             trySend(status)
         }
+        trySend(getSyncStatus())
         awaitClose { handle.cancel() }
     }.conflate()
 

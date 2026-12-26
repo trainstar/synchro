@@ -207,4 +207,54 @@ final class Phase2CTests: XCTestCase {
             XCTAssertEqual(error as? SseFrameParserError, .lineExceedsBound)
         }
     }
+
+    func testLedgerCompactorDoesNotStarveOlderEligibleHistoryBehindRetainedPrefix() throws {
+        let db = try SynchroDatabase(path: makeTempDBPath("p2c_starve"))
+        defer { try? db.close() }
+        let schemaManager = SchemaManager(database: db)
+        let table = try protocolOrdersSchemaManifest().localTables()[0]
+        try schemaManager.reconcileLocalSchema(
+            schemaVersion: 1,
+            schemaHash: protocolTestSchemaHash,
+            tables: [table]
+        )
+
+        let oldTs = "2025-01-01T00:00:00.000000Z"
+        let recentTs = "2026-12-20T00:00:00.000000Z"
+        let now = ISO8601DateFormatter().date(from: "2026-12-25T00:00:00Z")!
+
+        try db.writeTransaction { conn in
+            func insertMut(_ id: String, state: String, ts: String, dep: String? = nil) throws {
+                try conn.execute(
+                    sql: """
+                        INSERT INTO _synchro_pending_changes
+                            (mutation_id, capture_uuid, table_id, table_name, record_id, pk_field_id,
+                             pk_logical_type, operation, authored_schema_version, authored_schema_hash,
+                             client_version, lifecycle_state, source_kind, dependency_mutation_id,
+                             created_at, updated_at)
+                        VALUES (?, ?, 'table-orders', 'orders', ?, 'field-id', 'string', 'update',
+                                1, ?, ?, ?, 'application', ?, ?, ?)
+                        """,
+                    arguments: [id, id, id, protocolTestSchemaHash, ts, state, dep, ts, ts]
+                )
+            }
+            try insertMut("m-old-eligible", state: "accepted", ts: oldTs)
+            for i in 1...5 {
+                try insertMut("m-retained-\(i)", state: "accepted", ts: oldTs)
+                try insertMut("m-active-\(i)", state: "unsealed", ts: recentTs, dep: "m-retained-\(i)")
+            }
+        }
+
+        let result = try db.writeTransaction { conn in
+            try LedgerCompactor.compactEligibleHistory(conn, maxMutations: 1, now: now)
+        }
+        XCTAssertEqual(result.compactedMutations, 1)
+        let remaining = try db.readTransaction { conn in
+            try Int.fetchOne(
+                conn,
+                sql: "SELECT COUNT(*) FROM _synchro_pending_changes WHERE mutation_id = 'm-old-eligible'"
+            ) ?? 0
+        }
+        XCTAssertEqual(remaining, 0)
+    }
 }
