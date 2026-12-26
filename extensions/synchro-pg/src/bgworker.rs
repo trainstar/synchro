@@ -22,6 +22,7 @@ use crate::registry::{
 };
 use crate::spi_helpers::{
     checked_arrays, column_arrays, encoded_batches, jsonb_batches, required_record_id,
+    sized_batches,
 };
 use crate::wal_decoder::{
     ColumnInfo, DecodeError, RelationKey, TupleImage, TupleValue, WalDecoder, WalEvent,
@@ -136,7 +137,7 @@ struct ImpactedRow {
 #[derive(Clone)]
 struct CapturedRow {
     identity: Option<Vec<u8>>,
-    row_data: serde_json::Value,
+    row_data: Rc<serde_json::Value>,
     row_version: String,
     digest: synchro_core::checksum::Sha256Digest,
     deleted: bool,
@@ -203,8 +204,8 @@ struct DependencyEvent {
     dependency_relation_id: String,
     dependency_registration_kind: RegistrationKind,
     event_ordinal: u64,
-    old_row: Option<serde_json::Value>,
-    new_row: Option<serde_json::Value>,
+    old_row: Option<Rc<serde_json::Value>>,
+    new_row: Option<Rc<serde_json::Value>>,
 }
 
 #[derive(Default)]
@@ -1467,9 +1468,8 @@ fn load_poll_runtime(client: &mut SpiClient<'_>) -> Result<PollRuntime, String> 
                       AND slot.restart_lsn IS NOT NULL
                       AND slot.confirmed_flush_lsn IS NOT NULL
                 ) AS valid
-         FROM synchro.sync_runtime_state runtime
-         JOIN synchro.sync_wal_progress progress ON progress.singleton
-         WHERE runtime.singleton"),
+         FROM (SELECT * FROM synchro.sync_runtime_state WHERE singleton LIMIT 1) AS runtime
+         CROSS JOIN (SELECT * FROM synchro.sync_wal_progress WHERE singleton LIMIT 1) AS progress"),
          None, &[publication.as_str().into()])
         .map_err(|_| "loading active capture identity failed".to_string())?
         .first();
@@ -4447,35 +4447,57 @@ fn emit_wakeup_detached(payloads: &[String], worker_role_oid: pg_sys::Oid) -> Re
 }
 
 #[cfg(any(test, feature = "pg_test"))]
+pub(super) fn poll_runtime_for_test() -> Result<(), String> {
+    Spi::connect_mut(|client| load_poll_runtime(client).map(|_| ()))
+}
+
+#[cfg(any(test, feature = "pg_test"))]
 pub(super) fn materialize_batch_for_test(
     sources: &[WalTransaction],
 ) -> Result<Vec<String>, String> {
     Spi::connect_mut(|client| batch::materialize(client, sources))
         .map(|result| result.wakeup_payloads)
-        .map_err(|failure| failure.class.to_string())
+        .map_err(|failure| failure.class().to_string())
 }
 
 #[cfg(any(test, feature = "pg_test"))]
-pub(super) fn retry_batch_for_test(sources: &[WalTransaction]) -> (Vec<usize>, Option<u64>) {
-    // A pg_test already owns the top-level transaction. Isolate each attempt
-    // in a real subtransaction so aborted ledger and fence writes are visible to the test.
+fn test_attempt<E: From<PoisonFailure>>(
+    commit_lsn: u64,
+    body: impl FnOnce() -> Result<MaterializedTransaction, E>,
+) -> Result<MaterializedTransaction, E> {
+    // A pg_test owns the outer transaction. Roll back the attempt before
+    // handling a live registry error, just as the worker does.
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        crate::push::run_in_subtransaction(|| {
+            let result = body();
+            let keep = result.is_ok();
+            (result, keep)
+        })
+    }))
+    .catch_when(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, |_| {
+        Err(failure("materialization_failed", commit_lsn).into())
+    })
+    .execute()
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(super) fn retry_batch_for_test(sources: &[WalTransaction]) -> (usize, Vec<usize>, Option<u64>) {
+    let mut attempts = 0;
     let mut committed = Vec::new();
     let result = batch::process(
         sources,
         &vec![1; sources.len()],
         |group| {
-            crate::push::run_in_subtransaction(|| {
-                let result = Spi::connect_mut(|client| batch::materialize(client, group));
-                let keep = result.is_ok();
-                (result, keep)
+            attempts += 1;
+            test_attempt(group[0].commit_lsn, || {
+                Spi::connect_mut(|client| batch::materialize(client, group))
             })
         },
         |tx| {
-            crate::push::run_in_subtransaction(|| {
-                let result = Spi::connect_mut(|client| materialize_transaction(client, tx));
-                let keep = result.is_ok();
-                (result.map_err(PollFailure::Poison), keep)
+            test_attempt(tx.commit_lsn, || {
+                Spi::connect_mut(|client| materialize_transaction(client, tx))
             })
+            .map_err(PollFailure::Poison)
         },
         |next, _| {
             committed.push(next);
@@ -4483,8 +4505,8 @@ pub(super) fn retry_batch_for_test(sources: &[WalTransaction]) -> (Vec<usize>, O
         },
     );
     match result {
-        Err(PollFailure::Poison(failure)) => (committed, Some(failure.commit_lsn)),
-        Ok(_) => (committed, None),
+        Err(PollFailure::Poison(failure)) => (attempts, committed, Some(failure.commit_lsn)),
+        Ok(_) => (attempts, committed, None),
         _ => panic!("unexpected transient or activation barrier"),
     }
 }
@@ -5145,12 +5167,10 @@ fn correlate_events<'a>(
         &mut fence_validation_rows,
         event_ordinals,
     )?;
-    validate_fence_rows(client, transaction, fence_target, &fence_validation_rows).map_err(
-        |_| {
-            log!("synchro WAL durable fence correlation failed");
-            failure("fence_correlation_failed", transaction.commit_lsn)
-        },
-    )?;
+    validate_fence_rows(transaction, fence_target, &fence_validation_rows).map_err(|_| {
+        log!("synchro WAL durable fence correlation failed");
+        failure("fence_correlation_failed", transaction.commit_lsn)
+    })?;
 
     Ok(applicable)
 }
@@ -5436,7 +5456,6 @@ fn pair_fences_by_row_identity(
 }
 
 fn validate_fence_rows(
-    client: &SpiClient<'_>,
     transaction: &WalTransaction,
     target: FenceTarget<'_>,
     rows: &[FenceValidation],
@@ -5505,49 +5524,54 @@ fn validate_fence_rows(
     );
     let commit_lsn = format_lsn(transaction.commit_lsn);
     for batch in rows.chunks(JSONB_BATCH_SIZE) {
-        let arrays = column_arrays!(
-            batch,
-            |v| fences = v.fence.fence_id.as_str(),
-            dml = v.dml_ordinal,
-            relations = v.fence.relation_id.as_str(),
-            kinds = v.fence.registration_kind.as_str(),
-            tables = v.fence.table_id.as_deref(),
-            schemas = v.fence.physical_schema.as_str(),
-            names = v.fence.physical_relation.as_str(),
-            oids = i64::from(v.fence.physical_relation_oid),
-            operations = v.fence.operation.as_str(),
-            old_records = v.fence.old_record_id.as_deref(),
-            new_records = v.fence.new_record_id.as_deref(),
-            old_keys = v.fence.old_capture_key.clone().map(pgrx::JsonB),
-            new_keys = v.fence.new_capture_key.clone().map(pgrx::JsonB),
-            versions = v.fence.row_version.as_str(),
-            events = v.event_ordinal,
-            xids = v.source_xid,
-        )?;
-        let mut values = Vec::from(arrays);
-        if let FenceTarget::Candidate {
-            source_stream_generation,
-            source_registry_generation,
-            target_registry_generation,
-        } = target
-        {
-            values.extend([
-                source_stream_generation.into(),
-                commit_lsn.as_str().into(),
-                source_registry_generation.into(),
-                target_registry_generation.into(),
-            ]);
-        }
-        let count = client
-            .select(&query, None, &values)
-            .map_err(|_| "loading fence failed".to_string())?
-            .first()
-            .get_by_name::<i64, &str>("count")
-            .map_err(|_| "loading fence failed".to_string())?
-            .unwrap_or(0);
-        if count != i64::try_from(batch.len()).map_err(|_| "fence batch is invalid".to_string())? {
-            return Err("fence correlation failed".to_string());
-        }
+        Spi::connect(|client| {
+            let arrays = column_arrays!(
+                batch,
+                |v| fences = v.fence.fence_id.as_str(),
+                dml = v.dml_ordinal,
+                relations = v.fence.relation_id.as_str(),
+                kinds = v.fence.registration_kind.as_str(),
+                tables = v.fence.table_id.as_deref(),
+                schemas = v.fence.physical_schema.as_str(),
+                names = v.fence.physical_relation.as_str(),
+                oids = i64::from(v.fence.physical_relation_oid),
+                operations = v.fence.operation.as_str(),
+                old_records = v.fence.old_record_id.as_deref(),
+                new_records = v.fence.new_record_id.as_deref(),
+                old_keys = v.fence.old_capture_key.clone().map(pgrx::JsonB),
+                new_keys = v.fence.new_capture_key.clone().map(pgrx::JsonB),
+                versions = v.fence.row_version.as_str(),
+                events = v.event_ordinal,
+                xids = v.source_xid,
+            )?;
+            let mut values = Vec::from(arrays);
+            if let FenceTarget::Candidate {
+                source_stream_generation,
+                source_registry_generation,
+                target_registry_generation,
+            } = target
+            {
+                values.extend([
+                    source_stream_generation.into(),
+                    commit_lsn.as_str().into(),
+                    source_registry_generation.into(),
+                    target_registry_generation.into(),
+                ]);
+            }
+            let count = client
+                .select(&query, None, &values)
+                .map_err(|_| "loading fence failed".to_string())?
+                .first()
+                .get_by_name::<i64, &str>("count")
+                .map_err(|_| "loading fence failed".to_string())?
+                .unwrap_or(0);
+            if count
+                != i64::try_from(batch.len()).map_err(|_| "fence batch is invalid".to_string())?
+            {
+                return Err("fence correlation failed".to_string());
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -5590,7 +5614,7 @@ fn captured_row_from_spi(row: &SpiHeapTupleData<'_>) -> Result<CapturedRow, Stri
     }
     Ok(CapturedRow {
         identity: None,
-        row_data,
+        row_data: Rc::new(row_data),
         row_version,
         digest,
         deleted,
@@ -6034,7 +6058,7 @@ fn convert_synced_after_batches(
     events: &[ApplicableEvent<'_>],
     pending: &[PendingSyncedAfter],
     tables: &HashMap<&str, PreparedTable<'_>>,
-) -> Result<Vec<CapturedRow>, String> {
+) -> Result<Vec<Rc<SyncedImage>>, String> {
     let mut by_registration = HashMap::<usize, Vec<usize>>::new();
     for (index, item) in pending.iter().enumerate() {
         by_registration
@@ -6044,7 +6068,7 @@ fn convert_synced_after_batches(
     }
     let mut result = (0..pending.len())
         .map(|_| None)
-        .collect::<Vec<Option<CapturedRow>>>();
+        .collect::<Vec<Option<Rc<SyncedImage>>>>();
     for (registration_index, indexes) in by_registration {
         let registration = &registry[registration_index];
         let prepared = tables
@@ -6117,14 +6141,14 @@ fn convert_synced_after_batches(
                         "canonical captured row batch contains a duplicate index".to_string()
                     );
                 }
-                result[index] = Some(CapturedRow {
+                result[index] = Some(SyncedImage::new(CapturedRow {
                     identity: Some(canonical.identity),
-                    row_data,
+                    row_data: Rc::new(row_data),
                     row_version: event.row_version.clone(),
                     digest: canonical.digest,
                     deleted,
                     registry_generation: registration.registry_generation,
-                });
+                })?);
             }
         }
     }
@@ -6228,13 +6252,18 @@ fn convert_capture_after_batches(
         .ok_or_else(|| "canonical capture dependency batch is incomplete".to_string())
 }
 
-fn resolved_synced_row(row: &SyncedRowRef, pending: &[CapturedRow]) -> Result<CapturedRow, String> {
-    match row {
-        SyncedRowRef::Existing(row) => Ok(row.clone()),
-        SyncedRowRef::Pending(index) => pending
-            .get(*index)
-            .cloned()
-            .ok_or_else(|| "pending captured row is unavailable".to_string()),
+// The same image can be an after image, a later before image and the
+// current row. Encode it once and keep only owned data between statements.
+struct SyncedImage {
+    row: CapturedRow,
+    payload: String,
+}
+
+impl SyncedImage {
+    fn new(row: CapturedRow) -> Result<Rc<Self>, String> {
+        let payload = serde_json::to_string(row.row_data.as_ref())
+            .map_err(|error| format!("encoding captured row: {error}"))?;
+        Ok(Rc::new(Self { row, payload }))
     }
 }
 
@@ -6258,16 +6287,19 @@ struct SyncedProjection {
     record_id: String,
     image_kind: &'static str,
     registry_generation: i64,
-    row: CapturedRow,
+    image: Rc<SyncedImage>,
 }
 
 impl SyncedProjection {
     fn batches(rows: &[Rc<Self>]) -> Result<Vec<&[Rc<Self>]>, String> {
-        encoded_batches(rows, JSONB_BATCH_SIZE, |p| {
-            (
-                &p.row.row_data,
-                p.relation_id.len() + p.record_id.len() + p.row.row_version.len() + 192,
-            )
+        sized_batches(rows, JSONB_BATCH_SIZE, |p| {
+            let overhead =
+                p.relation_id.len() + p.record_id.len() + p.image.row.row_version.len() + 192;
+            p.image
+                .payload
+                .len()
+                .checked_add(overhead)
+                .ok_or_else(|| "encoded batch size overflowed".to_string())
         })
     }
 
@@ -6277,10 +6309,10 @@ impl SyncedProjection {
             batch,
             |p| relations = p.relation_id.as_str(),
             records = p.record_id.as_str(),
-            payloads = pgrx::JsonB(p.row.row_data.clone()),
-            versions = p.row.row_version.as_str(),
-            checksums = p.row.digest.as_bytes().as_slice(),
-            deleted = p.row.deleted,
+            payloads = p.image.payload.as_str(),
+            versions = p.image.row.row_version.as_str(),
+            checksums = p.image.row.digest.as_bytes().as_slice(),
+            deleted = p.image.row.deleted,
             ordinals = p.event_ordinal,
             generations = p.registry_generation,
         )?;
@@ -6318,8 +6350,8 @@ fn write_synced_projection_batches(
                  )
                  SELECT $11, input.commit_lsn, input.event_ordinal, input.relation_id,
                         input.image_kind, input.registry_generation, input.record_id,
-                        input.row_data, input.row_version, input.checksum, input.deleted
-                 FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::uuid[],
+                        input.row_data::jsonb, input.row_version, input.checksum, input.deleted
+                 FROM unnest($1::uuid[], $2::text[], $3::text[], $4::uuid[],
                              $5::bytea[], $6::boolean[], $7::bigint[], $8::bigint[],
                              $9::pg_lsn[], $10::text[]) AS input(
                      relation_id, record_id, row_data, row_version, checksum, deleted,
@@ -6425,10 +6457,10 @@ const UPSERT_CURRENT_ROW: &str = "INSERT INTO synchro.sync_captured_rows (
         source_stream_generation, source_commit_lsn, source_event_ordinal,
         registry_generation, updated_at
     )
-    SELECT input.relation_id, input.record_id, input.row_data,
+    SELECT input.relation_id, input.record_id, input.row_data::jsonb,
            input.row_version, input.checksum, input.deleted,
            $9, $10::pg_lsn, input.event_ordinal, input.registry_generation, now()
-    FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::uuid[],
+    FROM unnest($1::uuid[], $2::text[], $3::text[], $4::uuid[],
                 $5::bytea[], $6::boolean[], $7::bigint[], $8::bigint[]) AS input(
         relation_id, record_id, row_data, row_version, checksum, deleted,
         event_ordinal, registry_generation
@@ -6500,9 +6532,9 @@ fn write_synced_current_batches<'conn>(
                      reset_id, relation_id, record_id, row_data, row_version,
                      checksum, deleted, registry_generation, staged_at
                  )
-                 SELECT $9::uuid, input.relation_id, input.record_id, input.row_data,
+                 SELECT $9::uuid, input.relation_id, input.record_id, input.row_data::jsonb,
                         input.row_version, input.checksum, input.deleted, $10, now()
-                 FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::uuid[],
+                 FROM unnest($1::uuid[], $2::text[], $3::text[], $4::uuid[],
                              $5::bytea[], $6::boolean[], $7::bigint[], $8::bigint[]) AS input(
                      relation_id, record_id, row_data, row_version, checksum, deleted,
                      event_ordinal, registry_generation
@@ -6740,49 +6772,49 @@ fn write_candidate_row_version_batches(
 }
 
 fn persist_event_rows(
-    client: &mut SpiClient<'_>,
     target: ProjectionTarget<'_>,
     transaction: &WalTransaction,
     events: &[ApplicableEvent<'_>],
 ) -> Result<(), PoisonFailure> {
     for batch in events.chunks(JSONB_BATCH_SIZE) {
-        let invalid = || failure("validation_failed", transaction.commit_lsn);
-        let arrays = column_arrays!(
-            batch,
-            |e| fences = e.fence_id.as_str(),
-            ordinals = i64::try_from(e.event.event_ordinal).map_err(|_| invalid())?,
-            commits = format_lsn(e.commit_lsn),
-            relations = e.registration.relation_id.as_str(),
-            kinds = e.registration.registration_kind.as_str(),
-            schemas = e.event.relation.namespace.as_str(),
-            names = e.event.relation.name.as_str(),
-            oids = i64::from(e.event.relation.oid),
-            operations = e.operation_name,
-        )
-        .map_err(|_| invalid())?;
-        let mut params = Vec::from(arrays);
-        let (table, binding, commit) = match target {
-            ProjectionTarget::Active { stream_generation } => {
-                params.push(stream_generation.into());
-                ("sync_wal_events", "stream_generation", "input.commit_lsn")
-            }
-            ProjectionTarget::Candidate { bootstrap_id, .. } => {
-                params.push(bootstrap_id.into());
-                params.push(format_lsn(transaction.commit_lsn).into());
-                (
-                    "sync_projection_bootstrap_events",
-                    "bootstrap_id",
-                    "$11::pg_lsn",
-                )
-            }
-        };
-        let binding_value = if matches!(target, ProjectionTarget::Active { .. }) {
-            "$10"
-        } else {
-            "$10::uuid"
-        };
-        let sql = format!(
-            "INSERT INTO synchro.{table} (
+        Spi::connect_mut(|client| {
+            let invalid = || failure("validation_failed", transaction.commit_lsn);
+            let arrays = column_arrays!(
+                batch,
+                |e| fences = e.fence_id.as_str(),
+                ordinals = i64::try_from(e.event.event_ordinal).map_err(|_| invalid())?,
+                commits = format_lsn(e.commit_lsn),
+                relations = e.registration.relation_id.as_str(),
+                kinds = e.registration.registration_kind.as_str(),
+                schemas = e.event.relation.namespace.as_str(),
+                names = e.event.relation.name.as_str(),
+                oids = i64::from(e.event.relation.oid),
+                operations = e.operation_name,
+            )
+            .map_err(|_| invalid())?;
+            let mut params = Vec::from(arrays);
+            let (table, binding, commit) = match target {
+                ProjectionTarget::Active { stream_generation } => {
+                    params.push(stream_generation.into());
+                    ("sync_wal_events", "stream_generation", "input.commit_lsn")
+                }
+                ProjectionTarget::Candidate { bootstrap_id, .. } => {
+                    params.push(bootstrap_id.into());
+                    params.push(format_lsn(transaction.commit_lsn).into());
+                    (
+                        "sync_projection_bootstrap_events",
+                        "bootstrap_id",
+                        "$11::pg_lsn",
+                    )
+                }
+            };
+            let binding_value = if matches!(target, ProjectionTarget::Active { .. }) {
+                "$10"
+            } else {
+                "$10::uuid"
+            };
+            let sql = format!(
+                "INSERT INTO synchro.{table} (
                  {binding}, commit_lsn, event_ordinal, relation_id,
                  registration_kind, physical_schema, physical_relation,
                  physical_relation_oid, operation, fence_id
@@ -6798,19 +6830,19 @@ fn persist_event_rows(
              )
              ORDER BY {commit}, input.event_ordinal
              RETURNING event_ordinal"
-        );
-        let inserted = client
-            .update(&sql, None, &params)
-            .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
-        if inserted.len() != batch.len() {
-            return Err(failure("materialization_failed", transaction.commit_lsn));
-        }
-        if let ProjectionTarget::Active { stream_generation } = target {
-            params.truncate(3);
-            params.push(stream_generation.into());
-            let covered = client
-                .update(
-                    "UPDATE synchro.sync_write_fences fence
+            );
+            let inserted = client
+                .update(&sql, None, &params)
+                .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
+            if inserted.len() != batch.len() {
+                return Err(failure("materialization_failed", transaction.commit_lsn));
+            }
+            if let ProjectionTarget::Active { stream_generation } = target {
+                params.truncate(3);
+                params.push(stream_generation.into());
+                let covered = client
+                    .update(
+                        "UPDATE synchro.sync_write_fences fence
                  SET coverage = 'materialized', stream_generation = $4,
                      commit_lsn = input.commit_lsn, event_ordinal = input.event_ordinal,
                      materialized_at = now()
@@ -6819,14 +6851,16 @@ fn persist_event_rows(
                  WHERE fence.fence_id = input.fence_id
                    AND fence.coverage = 'pending'
                  RETURNING fence.fence_id",
-                    None,
-                    &params,
-                )
-                .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?;
-            if covered.len() != batch.len() {
-                return Err(failure("fence_correlation_failed", transaction.commit_lsn));
+                        None,
+                        &params,
+                    )
+                    .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?;
+                if covered.len() != batch.len() {
+                    return Err(failure("fence_correlation_failed", transaction.commit_lsn));
+                }
             }
-        }
+            Ok(())
+        })?;
     }
 
     Ok(())
@@ -6839,7 +6873,7 @@ fn persist_events_and_projections(
     registry: &[TableRegistration],
     events: &[ApplicableEvent<'_>],
 ) -> Result<PersistedEvents, PoisonFailure> {
-    persist_event_rows(client, target, transaction, events)?;
+    persist_event_rows(target, transaction, events)?;
     let tables = prepare_synced_tables(client, events)
         .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
     let mut persisted = PersistedEvents {
@@ -6849,17 +6883,20 @@ fn persist_events_and_projections(
     };
     // Pages share the source transaction. Membership reads only the final projection.
     for batch in events.chunks(JSONB_BATCH_SIZE) {
-        let mut page = fold_projection_page(client, target, transaction, registry, batch, &tables)?;
-        if let Some(writes) = page.current.remove(&transaction.commit_lsn) {
-            write_synced_current_batches(
-                client,
-                target,
-                transaction,
-                &writes,
-                &mut CurrentPlans::default(),
-            )?;
-        }
-        let batch = page.persisted;
+        let batch = Spi::connect_mut(|client| -> Result<_, PoisonFailure> {
+            let mut page =
+                fold_projection_page(client, target, transaction, registry, batch, &tables)?;
+            if let Some(writes) = page.current.remove(&transaction.commit_lsn) {
+                write_synced_current_batches(
+                    client,
+                    target,
+                    transaction,
+                    &writes,
+                    &mut CurrentPlans::default(),
+                )?;
+            }
+            Ok(page.persisted)
+        })?;
         persisted.direct_impacts.extend(batch.direct_impacts);
         persisted.dependency_events.extend(batch.dependency_events);
         persisted.initial_presence.extend(batch.initial_presence);
@@ -6974,7 +7011,6 @@ fn fold_projection_page(
                 }
                 _ => {}
             }
-            let prior_ref = prior.as_ref().map(|state| state.row.clone());
             let after = match event.event.operation {
                 ChangeOperation::Insert | ChangeOperation::Update => {
                     let image = event
@@ -7011,7 +7047,7 @@ fn fold_projection_page(
             };
             folded_synced.push(FoldedSyncedEvent {
                 event_index,
-                prior: prior_ref,
+                prior: prior.map(|state| state.row),
                 after,
             });
             continue;
@@ -7105,18 +7141,20 @@ fn fold_projection_page(
             .get(event.registration.relation_id.as_str())
             .copied()
             .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?;
-        let prior = folded
-            .prior
-            .as_ref()
-            .map(|row| resolved_synced_row(row, &converted_synced))
-            .transpose()
-            .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
+        let prior = match folded.prior {
+            Some(SyncedRowRef::Existing(row)) => Some(
+                SyncedImage::new(row)
+                    .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?,
+            ),
+            Some(SyncedRowRef::Pending(index)) => converted_synced.get(index).cloned(),
+            None => None,
+        };
         let after = folded
             .after
             .and_then(|index| converted_synced.get(index).cloned());
         let event_ordinal = i64::try_from(event.event.event_ordinal)
             .map_err(|_| failure("validation_failed", transaction.commit_lsn))?;
-        let projection = |image_kind: &'static str, row: CapturedRow| {
+        let projection = |image_kind: &'static str, image: Rc<SyncedImage>| {
             Rc::new(SyncedProjection {
                 commit_lsn: event.commit_lsn,
                 event_ordinal,
@@ -7124,7 +7162,7 @@ fn fold_projection_page(
                 record_id: event.record_id.clone(),
                 image_kind,
                 registry_generation: event.registration.registry_generation,
-                row,
+                image,
             })
         };
         let current_key = (
@@ -7136,21 +7174,21 @@ fn fold_projection_page(
             ChangeOperation::Update | ChangeOperation::Delete => {
                 let prior = prior
                     .ok_or_else(|| failure("projection_write_failed", transaction.commit_lsn))?;
-                let data = prior.row_data.clone();
+                let data = Rc::clone(&prior.row.row_data);
                 synced_projections.push(projection("before", prior));
                 Some(data)
             }
         };
         let (identity, digest, delete_projection_image, new_row) = match event.event.operation {
             ChangeOperation::Insert | ChangeOperation::Update => {
-                let mut after = after
+                let after = after
                     .ok_or_else(|| failure("projection_write_failed", transaction.commit_lsn))?;
-                let identity = after
-                    .identity
-                    .take()
-                    .ok_or_else(|| failure("projection_write_failed", transaction.commit_lsn))?;
-                let digest = after.digest;
-                let new_row = (!after.deleted).then(|| after.row_data.clone());
+                let identity =
+                    after.row.identity.clone().ok_or_else(|| {
+                        failure("projection_write_failed", transaction.commit_lsn)
+                    })?;
+                let digest = after.row.digest;
+                let new_row = (!after.row.deleted).then(|| Rc::clone(&after.row.row_data));
                 let p = projection("after", after);
                 synced_projections.push(Rc::clone(&p));
                 synced_current.insert(current_key, Some(p));
@@ -7244,7 +7282,7 @@ fn fold_projection_page(
                     capture_current.insert((registration_index, key), Rc::clone(&p));
                 }
                 capture_projections.push(p);
-                Some(prior.row_data)
+                Some(Rc::new(prior.row_data))
             }
         };
         let new_row = if event.event.operation != ChangeOperation::Delete {
@@ -7255,7 +7293,7 @@ fn fold_projection_page(
                 .map_err(|_| failure("validation_failed", transaction.commit_lsn))?;
             capture_current.insert((registration_index, key), Rc::clone(&p));
             capture_projections.push(p);
-            Some(after.row_data)
+            Some(Rc::new(after.row_data))
         } else {
             None
         };
@@ -7390,8 +7428,8 @@ fn collect_membership_impacts(
                 client,
                 dependency,
                 target_registration,
-                event.old_row.as_ref(),
-                event.new_row.as_ref(),
+                event.old_row.as_deref(),
+                event.new_row.as_deref(),
             )
             .map_err(|_| failure("scope_evaluation_failed", transaction.commit_lsn))?;
             for record_id_batch in record_ids.chunks(JSONB_BATCH_SIZE) {
@@ -7761,7 +7799,6 @@ struct EdgeDelete<'a> {
 }
 
 fn persist_impact_batch(
-    client: &mut SpiClient<'_>,
     stream_generation: &str,
     commit_lsn: u64,
     changelog_effects: &[ChangeWrite<'_>],
@@ -7780,45 +7817,46 @@ fn persist_impact_batch(
         i64::try_from(edge_deletes.len()).map_err(|_| failure("validation_failed", commit_lsn))?;
     let expected_edge_upsert_count =
         i64::try_from(edge_upserts.len()).map_err(|_| failure("validation_failed", commit_lsn))?;
-    let invalid = |_| failure("validation_failed", commit_lsn);
-    let effects = column_arrays!(
-        changelog_effects,
-        |e| commits = format_lsn(e.impact.commit_lsn),
-        writes = e.write_ordinal,
-        scopes = e.bucket_id.as_str(),
-        tables = e.registration.table_name.as_str(),
-        records = e.impact.record_id.as_str(),
-        operations = e.operation,
-        events = e.event_ordinal,
-        ordinals = e.effect_ordinal,
-        relations = e.registration.relation_id.as_str(),
-        versions = e.impact.row_version.as_str(),
-        images = e.projection_image,
-    )
-    .map_err(invalid)?;
-    let deletes = column_arrays!(
-        edge_deletes,
-        |e| tables = e.table,
-        records = e.record,
-        scopes = e.bucket_id.as_str(),
-    )
-    .map_err(invalid)?;
-    let upserts = column_arrays!(
-        edge_upserts,
-        |e| relations = e.registration.relation_id.as_str(),
-        tables = e.registration.table_name.as_str(),
-        records = e.impact.record_id.as_str(),
-        scopes = e.bucket_id.as_str(),
-        checksums = e.digest.as_bytes().as_slice(),
-        versions = e.impact.row_version.as_str(),
-        identities = e.impact.identity.as_slice(),
-    )
-    .map_err(invalid)?;
-    let mut params = Vec::from(effects);
-    params.extend(deletes);
-    params.extend(upserts);
-    params.push(stream_generation.into());
-    let counts = client
+    Spi::connect_mut(|client| {
+        let invalid = |_| failure("validation_failed", commit_lsn);
+        let effects = column_arrays!(
+            changelog_effects,
+            |e| commits = format_lsn(e.impact.commit_lsn),
+            writes = e.write_ordinal,
+            scopes = e.bucket_id.as_str(),
+            tables = e.registration.table_name.as_str(),
+            records = e.impact.record_id.as_str(),
+            operations = e.operation,
+            events = e.event_ordinal,
+            ordinals = e.effect_ordinal,
+            relations = e.registration.relation_id.as_str(),
+            versions = e.impact.row_version.as_str(),
+            images = e.projection_image,
+        )
+        .map_err(invalid)?;
+        let deletes = column_arrays!(
+            edge_deletes,
+            |e| tables = e.table,
+            records = e.record,
+            scopes = e.bucket_id.as_str(),
+        )
+        .map_err(invalid)?;
+        let upserts = column_arrays!(
+            edge_upserts,
+            |e| relations = e.registration.relation_id.as_str(),
+            tables = e.registration.table_name.as_str(),
+            records = e.impact.record_id.as_str(),
+            scopes = e.bucket_id.as_str(),
+            checksums = e.digest.as_bytes().as_slice(),
+            versions = e.impact.row_version.as_str(),
+            identities = e.impact.identity.as_slice(),
+        )
+        .map_err(invalid)?;
+        let mut params = Vec::from(effects);
+        params.extend(deletes);
+        params.extend(upserts);
+        params.push(stream_generation.into());
+        let counts = client
         .update(
             "WITH effect_input AS (
                  SELECT * FROM unnest($1::pg_lsn[], $2::bigint[], $3::text[],
@@ -7902,44 +7940,45 @@ fn persist_impact_batch(
             &params,
         )
         .map_err(|_| failure("materialization_failed", commit_lsn))?;
-    if counts.len() != 1 {
-        return Err(failure("materialization_failed", commit_lsn));
-    }
-    let counts = counts.first();
-    let effect_expected = counts
-        .get_by_name::<i64, &str>("effect_expected")
-        .map_err(|_| failure("materialization_failed", commit_lsn))?
-        .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
-    let effect_inserted = counts
-        .get_by_name::<i64, &str>("effect_inserted")
-        .map_err(|_| failure("materialization_failed", commit_lsn))?
-        .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
-    let edge_delete_expected = counts
-        .get_by_name::<i64, &str>("edge_delete_expected")
-        .map_err(|_| failure("materialization_failed", commit_lsn))?
-        .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
-    let edge_deleted = counts
-        .get_by_name::<i64, &str>("edge_deleted")
-        .map_err(|_| failure("materialization_failed", commit_lsn))?
-        .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
-    let edge_upsert_expected = counts
-        .get_by_name::<i64, &str>("edge_upsert_expected")
-        .map_err(|_| failure("materialization_failed", commit_lsn))?
-        .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
-    let edge_upserted = counts
-        .get_by_name::<i64, &str>("edge_upserted")
-        .map_err(|_| failure("materialization_failed", commit_lsn))?
-        .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
-    if effect_inserted != effect_expected
-        || edge_deleted != edge_delete_expected
-        || edge_upserted != edge_upsert_expected
-        || effect_inserted != expected_effect_count
-        || edge_deleted != expected_edge_delete_count
-        || edge_upserted != expected_edge_upsert_count
-    {
-        return Err(failure("materialization_failed", commit_lsn));
-    }
-    Ok(())
+        if counts.len() != 1 {
+            return Err(failure("materialization_failed", commit_lsn));
+        }
+        let counts = counts.first();
+        let effect_expected = counts
+            .get_by_name::<i64, &str>("effect_expected")
+            .map_err(|_| failure("materialization_failed", commit_lsn))?
+            .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
+        let effect_inserted = counts
+            .get_by_name::<i64, &str>("effect_inserted")
+            .map_err(|_| failure("materialization_failed", commit_lsn))?
+            .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
+        let edge_delete_expected = counts
+            .get_by_name::<i64, &str>("edge_delete_expected")
+            .map_err(|_| failure("materialization_failed", commit_lsn))?
+            .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
+        let edge_deleted = counts
+            .get_by_name::<i64, &str>("edge_deleted")
+            .map_err(|_| failure("materialization_failed", commit_lsn))?
+            .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
+        let edge_upsert_expected = counts
+            .get_by_name::<i64, &str>("edge_upsert_expected")
+            .map_err(|_| failure("materialization_failed", commit_lsn))?
+            .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
+        let edge_upserted = counts
+            .get_by_name::<i64, &str>("edge_upserted")
+            .map_err(|_| failure("materialization_failed", commit_lsn))?
+            .ok_or_else(|| failure("materialization_failed", commit_lsn))?;
+        if effect_inserted != effect_expected
+            || edge_deleted != edge_delete_expected
+            || edge_upserted != edge_upsert_expected
+            || effect_inserted != expected_effect_count
+            || edge_deleted != expected_edge_delete_count
+            || edge_upserted != expected_edge_upsert_count
+        {
+            return Err(failure("materialization_failed", commit_lsn));
+        }
+        Ok(())
+    })
 }
 
 /// `effect_bases` holds the buckets of a row before its transaction when a
@@ -8228,7 +8267,6 @@ fn persist_active_impacts(
                 || local_edge_upserts.len() > JSONB_BATCH_SIZE - edge_upserts.len()
             {
                 persist_impact_batch(
-                    client,
                     stream_generation,
                     transaction.commit_lsn,
                     &changelog_effects,
@@ -8248,7 +8286,6 @@ fn persist_active_impacts(
             return Err(failure("scope_evaluation_failed", transaction.commit_lsn));
         }
         persist_impact_batch(
-            client,
             stream_generation,
             transaction.commit_lsn,
             &changelog_effects,
@@ -9216,12 +9253,12 @@ mod tests {
 
         let persisted = CapturedRow {
             identity: None,
-            row_data: serde_json::json!({
+            row_data: Rc::new(serde_json::json!({
                 "f-id": "00000000-0000-4000-8000-000000000001",
                 "f-title": "initial",
                 "f-blob": "3q2-7w",
                 "f-tags": "[\"alpha\",\"beta\"]"
-            }),
+            })),
             row_version: "1".to_string(),
             digest: synchro_core::checksum::Sha256Digest::from_lower_hex(&"0".repeat(64)).unwrap(),
             deleted: false,

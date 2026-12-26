@@ -1022,6 +1022,130 @@
         sources
     }
 
+    // Change an unrelated relation after writing the ledger. Sequence advances
+    // survive rollback, so the trigger can invalidate just the first attempt.
+    fn invalidate_wal_windows(attempts: usize) {
+        Spi::run(&format!(
+            "CREATE TEMP TABLE catalog_probe (id int);
+             CREATE TEMP SEQUENCE catalog_attempt;
+             CREATE FUNCTION pg_temp.invalidate_window() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('pg_temp.catalog_attempt') <= {attempts} THEN
+                     ALTER TABLE pg_temp.catalog_probe ADD COLUMN extra int;
+                 END IF;
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER invalidate_window AFTER INSERT ON synchro.sync_wal_transactions
+             FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.invalidate_window()"
+        )).unwrap();
+    }
+
+    #[pg_test]
+    fn wal_batch_retries_one_invalidated_window_atomically() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        invalidate_wal_windows(1);
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (2, vec![3], None));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/301' AND acknowledged_end_lsn IS NULL
+                 AND (SELECT count(*) FROM synchro.sync_wal_transactions WHERE replay_count = 0) = 3
+                 AND (SELECT count(*) FROM synchro.sync_changelog) = 3
+                 AND (SELECT count(*) FROM synchro.sync_write_fences WHERE coverage = 'materialized') = 3
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_batch_repeated_invalidation_falls_back_in_order() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        invalidate_wal_windows(2);
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (2, vec![1, 2, 3], None));
+    }
+
+    #[pg_test]
+    fn wal_batch_live_drift_stops_at_first_source_without_window_retry() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        Spi::run("ALTER TABLE test_orders DISABLE TRIGGER USER").unwrap();
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (1, vec![], Some(0x100)));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_wal_transactions").unwrap(), Some(0));
+    }
+
+    #[pg_test]
+    fn wal_late_projection_failure_rolls_back_all_chunks() {
+        let mut sources = independent_wal_sources(&[501]);
+        sources[0].events[500].after.as_mut().unwrap().remove("amount");
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (0, vec![], Some(0x100)));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/1' AND materialized_end_lsn IS NULL
+                 AND NOT EXISTS (SELECT FROM synchro.sync_wal_transactions)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_wal_events)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_captured_rows)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_captured_projections)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_changelog)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_bucket_edges)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_write_fences WHERE coverage <> 'pending')
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_chunks_share_current_rows_and_preserve_each_image() {
+        let mut sources = independent_wal_sources(&[503]);
+        let tx = &mut sources[0];
+        let large_title = "quoted \"text\"".repeat(1024);
+        tx.events[0].after.as_mut().unwrap().insert(
+            "title".into(), TupleValue::Text(large_title.clone().into_bytes()),
+        );
+        // Follow the first page's inserts with two updates of one key and
+        // a physical delete of another. Preserve unchanged TOAST across both updates.
+        for (index, original, operation) in [(500, 0, "update"), (501, 0, "update"), (502, 1, "delete")] {
+            let before = tx.events[original].after.clone().unwrap();
+            let event = &mut tx.events[index];
+            event.before = Some(before.clone());
+            let id = format!("31000000-0000-4000-8000-{:012x}", original + 1);
+            let mut fence: Value = serde_json::from_slice(&tx.messages[index].content).unwrap();
+            fence["operation"] = json!(operation);
+            fence["old_record_id"] = json!(id);
+            if operation == "delete" {
+                event.operation = ChangeOperation::Delete;
+                event.after = None;
+                fence["new_record_id"] = Value::Null;
+            } else {
+                event.operation = ChangeOperation::Update;
+                let mut after = before;
+                after.insert("title".into(), TupleValue::Unchanged);
+                after.insert("user_id".into(), TupleValue::Text(format!("u{index}").into_bytes()));
+                event.after = Some(after);
+                fence["new_record_id"] = json!(id);
+            }
+            Spi::run_with_args(
+                "UPDATE synchro.sync_write_fences SET operation = $2, old_record_id = $3,
+                     new_record_id = CASE WHEN $2 = 'delete' THEN NULL ELSE $3 END
+                 WHERE fence_id = $1::uuid",
+                &[fence["fence_id"].as_str().unwrap().into(), operation.into(), id.as_str().into()],
+            ).unwrap();
+            tx.messages[index].content = serde_json::to_vec(&fence).unwrap();
+        }
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (0, vec![1], None));
+        assert_eq!(Spi::get_one_with_args::<bool>(
+            "SELECT (SELECT count(*) FROM synchro.sync_captured_rows) = 499
+                AND (SELECT count(*) FROM synchro.sync_captured_projections) = 505
+                AND (SELECT count(*) FROM synchro.sync_write_fences WHERE coverage = 'materialized') = 503
+                AND NOT EXISTS (SELECT FROM synchro.sync_captured_rows WHERE record_id = '31000000-0000-4000-8000-000000000002')
+                AND (SELECT count(*) FROM (VALUES (0,500), (500,501), (1,502)) AS pair(prev,following)
+                     JOIN synchro.sync_captured_projections a ON a.event_ordinal = pair.prev AND a.image_kind = 'after'
+                     JOIN synchro.sync_captured_projections b ON b.event_ordinal = pair.following AND b.image_kind = 'before'
+                     WHERE (a.record_id,a.row_version,a.row_data,a.checksum) = (b.record_id,b.row_version,b.row_data,b.checksum)) = 3
+                AND EXISTS (
+                    SELECT FROM synchro.sync_captured_rows c
+                    JOIN synchro.sync_bucket_edges e USING (relation_id,record_id,row_version,checksum)
+                    JOIN synchro.sync_registry_fields f USING (registry_generation,relation_id)
+                    WHERE c.source_event_ordinal = 501 AND e.bucket_id = 'user:u501'
+                      AND f.physical_column = 'title' AND c.row_data ->> f.field_id::text = $1
+                )",
+            &[large_title.as_str().into()],
+        ).unwrap(), Some(true));
+    }
+
     #[pg_test]
     fn wal_batch_preserves_event_and_effect_ordinals_per_source() {
         let sources = independent_wal_sources(&[2, 1, 3]);
@@ -1045,7 +1169,8 @@
     fn wal_batch_rejects_fence_bound_to_another_source_xid() {
         let mut sources = independent_wal_sources(&[1, 1, 1]);
         sources[1].xid = sources[0].xid;
-        let (committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        let (attempts, committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert_eq!(attempts, 1);
         assert_eq!(committed, [1]);
         assert_eq!(poison, Some(0x200));
         assert_eq!(Spi::get_one::<bool>(
@@ -1103,7 +1228,8 @@
         let mut sources = independent_wal_sources(&[1; 5]);
         // Fail during projection conversion, after ledger, event and fence writes.
         sources[2].events[0].after.as_mut().unwrap().remove("amount");
-        let (committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        let (attempts, committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert_eq!(attempts, 1);
         assert_eq!(committed, [1, 2]);
         assert_eq!(poison, Some(0x300));
         assert_eq!(Spi::get_one::<bool>(

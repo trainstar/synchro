@@ -1258,6 +1258,20 @@ fn resolve_membership_as_worker(
 }
 
 #[pg_test]
+fn membership_generic_plan_is_scoped_to_evaluation() {
+    let fixture = registered_membership_fixture("SELECT current_setting('plan_cache_mode')");
+    Spi::run("SET LOCAL plan_cache_mode = force_custom_plan").unwrap();
+    let resolution = resolve_membership_as_worker(&fixture).unwrap();
+    assert_eq!(resolution["1"], ["force_generic_plan"]);
+    assert_eq!(
+        Spi::get_one::<String>("SHOW plan_cache_mode").unwrap().as_deref(),
+        Some("force_custom_plan")
+    );
+    Spi::run("RESET ROLE").unwrap();
+    drop_registered_membership_fixture(&fixture);
+}
+
+#[pg_test]
 fn membership_function_runs_as_function_owner() {
     let fixture = registered_membership_fixture("SELECT 'role:' || CURRENT_USER::text");
     let owner = registered_function_owner(&format!("tests.{}(integer)", fixture.function));
@@ -1279,6 +1293,7 @@ fn membership_function_runs_as_function_owner() {
 #[pg_test]
 fn membership_evaluation_error_restores_caller_identity() {
     let fixture = registered_membership_fixture("SELECT (p_key / 0)::text");
+    Spi::run("SET LOCAL plan_cache_mode = force_custom_plan").unwrap();
     let search_path: String = Spi::get_one("SELECT current_setting('search_path')")
         .expect("caller search path query")
         .expect("caller search path");
@@ -1296,6 +1311,10 @@ fn membership_evaluation_error_restores_caller_identity() {
     assert!(resolution.is_err());
     assert_eq!(caller, "synchro_worker");
     assert_eq!(restored_path, search_path);
+    assert_eq!(
+        Spi::get_one::<String>("SHOW plan_cache_mode").unwrap().as_deref(),
+        Some("force_custom_plan")
+    );
 }
 
 #[pg_test]

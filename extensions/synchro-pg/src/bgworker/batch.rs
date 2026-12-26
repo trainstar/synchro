@@ -38,12 +38,32 @@ fn window(transactions: &[WalTransaction], sizes: &[usize]) -> usize {
     count.max(1)
 }
 
+pub(super) enum BatchFailure {
+    CatalogInvalidated,
+    Ordered(PoisonFailure),
+}
+
+impl From<PoisonFailure> for BatchFailure {
+    fn from(error: PoisonFailure) -> Self {
+        Self::Ordered(error)
+    }
+}
+
+impl BatchFailure {
+    pub(super) fn class(&self) -> &'static str {
+        match self {
+            Self::CatalogInvalidated => "catalog_invalidated",
+            Self::Ordered(error) => error.class,
+        }
+    }
+}
+
 // The caller owns the durable slot intent. It receives a boundary only after
 // every source in this peek has committed, including any sequential retries.
 pub(super) fn process(
     transactions: &[WalTransaction],
     sizes: &[usize],
-    mut batch: impl FnMut(&[WalTransaction]) -> Result<MaterializedTransaction, PoisonFailure>,
+    mut batch: impl FnMut(&[WalTransaction]) -> Result<MaterializedTransaction, BatchFailure>,
     mut single: impl FnMut(&WalTransaction) -> Result<MaterializedTransaction, PollFailure>,
     mut committed: impl FnMut(usize, &MaterializedTransaction) -> Result<(), PollFailure>,
 ) -> Result<Option<(u64, u64)>, PollFailure> {
@@ -66,12 +86,18 @@ pub(super) fn process(
             }
             let started = std::time::Instant::now();
             let attempt = if next == start && sources.len() > 1 {
-                batch(sources)
+                // Each call owns a complete transaction. Only a catalog callback
+                // can request a second attempt, with new locks and live metadata.
+                let result = match batch(sources) {
+                    Err(BatchFailure::CatalogInvalidated) => batch(sources),
+                    result => result,
+                };
+                result
                     .inspect_err(|error| {
                         wal_debug!(
                             "synchro WAL ordered retry sources={} class={}",
                             sources.len(),
-                            error.class
+                            error.class()
                         );
                     })
                     .ok()
@@ -95,12 +121,10 @@ pub(super) fn process(
     Ok(boundary)
 }
 
-pub(super) fn attempt(
-    sources: &[WalTransaction],
-) -> Result<MaterializedTransaction, PoisonFailure> {
+pub(super) fn attempt(sources: &[WalTransaction]) -> Result<MaterializedTransaction, BatchFailure> {
     recover_worker_error(
         || run_worker_transaction(|| Spi::connect_mut(|client| materialize(client, sources))),
-        |_| failure("materialization_failed", sources[0].commit_lsn),
+        |_| failure("materialization_failed", sources[0].commit_lsn).into(),
     )
 }
 
@@ -108,14 +132,19 @@ pub(super) fn attempt(
 // the whole attempt on a relcache or relevant syscache invalidation, including
 // events processed by SPI during evaluation. No validated metadata survives.
 static mut WATCHING: bool = false;
-static mut INVALIDATED: bool = false;
+#[derive(Clone, Copy, Debug)]
+enum CatalogChange {
+    Relation(pg_sys::Oid),
+    Syscache(i32),
+}
+static mut INVALIDATED: Option<CatalogChange> = None;
 
-unsafe extern "C-unwind" fn relation_changed(_: pg_sys::Datum, _: pg_sys::Oid) {
-    unsafe { INVALIDATED = true };
+unsafe extern "C-unwind" fn relation_changed(_: pg_sys::Datum, oid: pg_sys::Oid) {
+    unsafe { INVALIDATED = INVALIDATED.or(Some(CatalogChange::Relation(oid))) };
 }
 
-unsafe extern "C-unwind" fn catalog_changed(_: pg_sys::Datum, _: i32, _: u32) {
-    unsafe { INVALIDATED = true };
+unsafe extern "C-unwind" fn catalog_changed(_: pg_sys::Datum, cache: i32, _: u32) {
+    unsafe { INVALIDATED = INVALIDATED.or(Some(CatalogChange::Syscache(cache))) };
 }
 
 fn watch_catalog() {
@@ -145,15 +174,23 @@ fn watch_catalog() {
             WATCHING = true;
         }
         pg_sys::AcceptInvalidationMessages();
-        INVALIDATED = false;
+        INVALIDATED = None;
     }
 }
 
-fn check_catalog(commit: u64) -> Result<(), PoisonFailure> {
+fn check_catalog(commit: u64) -> Result<(), BatchFailure> {
     unsafe {
         pg_sys::AcceptInvalidationMessages();
-        if INVALIDATED {
-            return Err(failure("registered_relation_drift", commit));
+        if let Some(change) = INVALIDATED {
+            match change {
+                CatalogChange::Relation(oid) => {
+                    wal_debug!("synchro WAL catalog invalidated commit={commit} relation={oid:?}")
+                }
+                CatalogChange::Syscache(cache) => {
+                    wal_debug!("synchro WAL catalog invalidated commit={commit} cache={cache}")
+                }
+            }
+            return Err(BatchFailure::CatalogInvalidated);
         }
     }
     Ok(())
@@ -206,10 +243,10 @@ fn lock_registry(
 pub(super) fn materialize(
     client: &mut SpiClient<'_>,
     sources: &[WalTransaction],
-) -> Result<MaterializedTransaction, PoisonFailure> {
+) -> Result<MaterializedTransaction, BatchFailure> {
     let first = &sources[0];
     let last = &sources[sources.len() - 1];
-    let invalid = || failure("validation_failed", first.commit_lsn);
+    let invalid = || BatchFailure::Ordered(failure("validation_failed", first.commit_lsn));
     if sources.len() > MAX_MATERIALIZE_TRANSACTIONS
         || sources
             .iter()
@@ -268,7 +305,7 @@ pub(super) fn materialize(
         }
         events.extend(correlated);
     }
-    validate_fence_rows(client, first, FenceTarget::Active, &validation)
+    validate_fence_rows(first, FenceTarget::Active, &validation)
         .map_err(|_| failure("fence_correlation_failed", first.commit_lsn))?;
     let fence_us = started.elapsed().as_micros() - registry_us;
     // Keep the same typed ledger datums until finalization. The last
@@ -306,7 +343,7 @@ pub(super) fn materialize(
     if inserted.len() != sources.len() {
         return Err(invalid());
     }
-    persist_event_rows(client, target, first, &events)?;
+    persist_event_rows(target, first, &events)?;
     let tables = prepare_synced_tables(client, &events).map_err(|_| invalid())?;
     let mut page = fold_projection_page(client, target, first, registry, &events, &tables)?;
     let projection_us = started.elapsed().as_micros() - registry_us - fence_us;

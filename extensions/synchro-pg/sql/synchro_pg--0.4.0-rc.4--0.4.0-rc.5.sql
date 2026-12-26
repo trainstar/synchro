@@ -212,6 +212,183 @@ AFTER DELETE ON synchro.sync_bucket_edges
 REFERENCING OLD TABLE AS changed_edges
 FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
 
+CREATE OR REPLACE FUNCTION synchro.sync_fence_identity_valid_v1(
+    registration_kind TEXT, table_id UUID, operation TEXT,
+    old_record_id TEXT, new_record_id TEXT, old_capture_key JSONB, new_capture_key JSONB
+) RETURNS BOOLEAN
+LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT
+SET search_path = ''
+AS $fence$
+BEGIN
+    RETURN (
+        (registration_kind = 'synced'
+         AND table_id IS NOT NULL
+         AND old_capture_key IS NULL
+         AND new_capture_key IS NULL
+         AND (operation = 'insert') = (old_record_id IS NULL)
+         AND (operation = 'delete') = (new_record_id IS NULL))
+        OR
+        (registration_kind = 'capture_dependency'
+         AND table_id IS NULL
+         AND old_record_id IS NULL
+         AND new_record_id IS NULL
+         AND (operation = 'insert') = (old_capture_key IS NULL)
+         AND (operation = 'delete') = (new_capture_key IS NULL)
+         AND (old_capture_key IS NULL OR pg_catalog.jsonb_typeof(old_capture_key) = 'object')
+         AND (new_capture_key IS NULL OR pg_catalog.jsonb_typeof(new_capture_key) = 'object'))
+    );
+END
+$fence$;
+
+CREATE OR REPLACE FUNCTION synchro.sync_fence_coverage_valid_v1(
+    coverage TEXT, stream_generation TEXT, commit_lsn PG_LSN, event_ordinal BIGINT,
+    reset_id UUID, reset_slot_name NAME, reset_consistent_point PG_LSN, materialized_at TIMESTAMPTZ
+) RETURNS BOOLEAN
+LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT
+SET search_path = ''
+AS $fence$
+BEGIN
+    RETURN (
+        (coverage = 'pending'
+         AND stream_generation IS NULL
+         AND commit_lsn IS NULL
+         AND event_ordinal IS NULL
+         AND materialized_at IS NULL
+         AND reset_id IS NULL
+         AND reset_slot_name IS NULL
+         AND reset_consistent_point IS NULL)
+        OR (coverage = 'materialized'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NOT NULL
+            AND event_ordinal >= 0
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NULL
+            AND reset_slot_name IS NULL
+            AND reset_consistent_point IS NULL)
+        OR (coverage = 'reset_baseline'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NULL
+            AND event_ordinal IS NULL
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NOT NULL
+            AND reset_slot_name IS NOT NULL
+            AND reset_consistent_point IS NOT NULL)
+        OR (coverage = 'projection_bootstrap'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NOT NULL
+            AND event_ordinal >= 0
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NOT NULL
+            AND reset_slot_name IS NOT NULL
+            AND reset_consistent_point IS NOT NULL)
+        OR (coverage = 'projection_bootstrap_baseline'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NULL
+            AND event_ordinal IS NULL
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NOT NULL
+            AND reset_slot_name IS NOT NULL
+            AND reset_consistent_point IS NOT NULL)
+    );
+END
+$fence$;
+
+ALTER FUNCTION synchro.sync_fence_identity_valid_v1(TEXT, UUID, TEXT, TEXT, TEXT, JSONB, JSONB) OWNER TO synchro_owner;
+REVOKE ALL ON FUNCTION synchro.sync_fence_identity_valid_v1(TEXT, UUID, TEXT, TEXT, TEXT, JSONB, JSONB) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.sync_fence_identity_valid_v1(TEXT, UUID, TEXT, TEXT, TEXT, JSONB, JSONB) TO synchro_worker;
+ALTER FUNCTION synchro.sync_fence_coverage_valid_v1(TEXT, TEXT, PG_LSN, BIGINT, UUID, NAME, PG_LSN, TIMESTAMPTZ) OWNER TO synchro_owner;
+REVOKE ALL ON FUNCTION synchro.sync_fence_coverage_valid_v1(TEXT, TEXT, PG_LSN, BIGINT, UUID, NAME, PG_LSN, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.sync_fence_coverage_valid_v1(TEXT, TEXT, PG_LSN, BIGINT, UUID, NAME, PG_LSN, TIMESTAMPTZ) TO synchro_worker;
+
+ALTER TABLE synchro.sync_write_fences
+    DROP CONSTRAINT IF EXISTS sync_write_fences_identity_valid,
+    DROP CONSTRAINT IF EXISTS sync_write_fences_coverage_valid,
+    ADD CONSTRAINT sync_write_fences_identity_valid CHECK (
+        synchro.sync_fence_identity_valid_v1(
+            registration_kind, table_id, operation, old_record_id,
+            new_record_id, old_capture_key, new_capture_key
+        )
+    ),
+    ADD CONSTRAINT sync_write_fences_coverage_valid CHECK (
+        synchro.sync_fence_coverage_valid_v1(
+            coverage, stream_generation, commit_lsn, event_ordinal,
+            reset_id, reset_slot_name, reset_consistent_point, materialized_at
+        )
+    );
+
+ALTER TABLE synchro.sync_write_fences
+    DROP CONSTRAINT IF EXISTS sync_write_fences_check,
+    DROP CONSTRAINT IF EXISTS sync_write_fences_check1;
+
+CREATE OR REPLACE VIEW synchro.sync_current_projections
+WITH (security_barrier = true) AS
+WITH reset_context AS (
+    SELECT CASE
+               WHEN reset_setting ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                   THEN reset_setting::uuid
+               ELSE NULL
+           END AS reset_id,
+           CASE
+               WHEN registry_setting ~ '^[1-9][0-9]*$'
+                   THEN registry_setting::bigint
+               ELSE NULL
+           END AS registry_generation
+    FROM (
+        SELECT current_setting('synchro.stream_reset_staging_id', true) AS reset_setting,
+               current_setting('synchro.stream_reset_staging_registry_generation', true)
+                   AS registry_setting
+    ) value
+)
+SELECT registry.registry_generation,
+       registry.relation_id,
+       registry.registration_kind,
+       registry.table_id,
+       registry.table_name,
+       registry.physical_schema,
+       registry.physical_relation,
+       captured.record_id,
+       captured.capture_key,
+       captured.row_data,
+       captured.deleted,
+       registry.physical_relation_oid
+FROM (SELECT * FROM synchro.sync_wal_progress WHERE singleton LIMIT 1) AS progress
+CROSS JOIN reset_context context
+JOIN synchro.sync_registry registry
+  ON registry.registry_generation = COALESCE(context.registry_generation, progress.registry_generation)
+CROSS JOIN LATERAL (
+    SELECT captured.record_id,
+           NULL::jsonb AS capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_captured_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND context.reset_id IS NULL
+    UNION ALL
+    SELECT captured.record_id,
+           NULL::jsonb AS capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_stream_reset_captured_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND captured.reset_id = context.reset_id
+    UNION ALL
+    SELECT NULL::text AS record_id,
+           captured.capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_capture_dependency_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND context.reset_id IS NULL
+    UNION ALL
+    SELECT NULL::text AS record_id,
+           captured.capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_stream_reset_capture_dependency_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND captured.reset_id = context.reset_id
+) captured;
+
 CREATE OR REPLACE FUNCTION synchro.synchro_capture_fence_record()
 RETURNS trigger
 LANGUAGE plpgsql

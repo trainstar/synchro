@@ -3097,9 +3097,8 @@ fn latest_complete_generation(client: &SpiClient<'_>) -> Result<BaseGeneration, 
     let rows = client.select(
         "SELECT rg.generation, rg.stream_generation::text AS stream_generation
           FROM synchro.sync_registry_generations rg
-          JOIN synchro.sync_runtime_state rs
-           ON rs.singleton = true
-          AND rs.stream_generation = rg.stream_generation
+          JOIN (SELECT * FROM synchro.sync_runtime_state WHERE singleton LIMIT 1) AS rs
+           ON rs.stream_generation = rg.stream_generation
          WHERE rg.state IN ('active', 'pending')
            AND rg.validated
          ORDER BY rg.generation DESC
@@ -5910,7 +5909,7 @@ fn validate_generation_identity(
                 rg.validated,
                 rg.state
          FROM synchro.sync_registry_generations rg
-         JOIN synchro.sync_runtime_state rs ON rs.singleton = true
+         CROSS JOIN (SELECT * FROM synchro.sync_runtime_state WHERE singleton LIMIT 1) AS rs
          WHERE rg.generation = $1",
         None,
         &[generation.into()],
@@ -5939,9 +5938,8 @@ pub(crate) fn active_generation_for_load(client: &SpiClient<'_>) -> Result<i64, 
     let rows = client.select(
         "SELECT rg.generation AS registry_generation
          FROM synchro.sync_registry_generations rg
-         JOIN synchro.sync_runtime_state rs
-           ON rs.singleton = true
-          AND rs.stream_generation = rg.stream_generation
+         JOIN (SELECT * FROM synchro.sync_runtime_state WHERE singleton LIMIT 1) AS rs
+           ON rs.stream_generation = rg.stream_generation
          WHERE rg.state = 'active'
            AND rg.validated",
         None,

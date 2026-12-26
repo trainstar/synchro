@@ -59,6 +59,20 @@ pub(crate) fn encoded_batches<'a, T, P: serde::Serialize>(
         }
     }
 
+    sized_batches(items, maximum_rows, |item| {
+        let (value, overhead) = payload(item);
+        let mut encoded = EncodedSize(overhead);
+        serde_json::to_writer(&mut encoded, &value)
+            .map_err(|error| format!("measuring JSON batch payload: {error}"))?;
+        Ok(encoded.0)
+    })
+}
+
+pub(crate) fn sized_batches<'a, T>(
+    items: &'a [T],
+    maximum_rows: usize,
+    size: impl Fn(&'a T) -> Result<usize, String>,
+) -> Result<Vec<&'a [T]>, String> {
     if maximum_rows == 0 {
         return Err("JSON batch row bound must be positive".to_string());
     }
@@ -66,21 +80,18 @@ pub(crate) fn encoded_batches<'a, T, P: serde::Serialize>(
     let mut start = 0;
     let mut bytes = 0usize;
     for (index, item) in items.iter().enumerate() {
-        let (value, overhead) = payload(item);
-        let mut encoded = EncodedSize(overhead);
-        serde_json::to_writer(&mut encoded, &value)
-            .map_err(|error| format!("measuring JSON batch payload: {error}"))?;
+        let encoded = size(item)?;
         // A single large row keeps its existing limit. Only grouping uses this byte target.
         if index > start
             && (index - start == maximum_rows
                 || bytes >= JSONB_BATCH_BYTES
-                || encoded.0 > JSONB_BATCH_BYTES - bytes)
+                || encoded > JSONB_BATCH_BYTES - bytes)
         {
             batches.push(&items[start..index]);
             start = index;
             bytes = 0;
         }
-        bytes += encoded.0;
+        bytes += encoded;
     }
     if start < items.len() {
         batches.push(&items[start..]);

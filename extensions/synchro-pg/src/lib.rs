@@ -1067,38 +1067,15 @@ CREATE TABLE IF NOT EXISTS sync_projection_bootstrap_transactions (
     CHECK (end_lsn >= commit_lsn)
 );
 
-CREATE TABLE IF NOT EXISTS sync_write_fences (
-    fence_id UUID PRIMARY KEY,
-    transaction_xid XID8 NOT NULL,
-    dml_ordinal BIGINT NOT NULL CHECK (dml_ordinal > 0),
-    relation_id UUID NOT NULL,
-    registration_kind TEXT NOT NULL CHECK (registration_kind IN ('synced', 'capture_dependency')),
-    table_id UUID REFERENCES sync_logical_ids(logical_id),
-    physical_schema NAME NOT NULL,
-    physical_relation NAME NOT NULL,
-    physical_relation_oid OID NOT NULL,
-    operation TEXT NOT NULL CHECK (operation IN ('insert', 'update', 'delete')),
-    old_record_id TEXT,
-    new_record_id TEXT,
-    old_capture_key JSONB,
-    new_capture_key JSONB,
-    row_version UUID NOT NULL,
-    mutation_id TEXT,
-    user_id TEXT,
-    client_id TEXT,
-    coverage TEXT NOT NULL DEFAULT 'pending' CHECK (coverage IN (
-        'pending', 'materialized', 'reset_baseline',
-        'projection_bootstrap_baseline', 'projection_bootstrap'
-    )),
-    stream_generation TEXT,
-    commit_lsn PG_LSN,
-    event_ordinal BIGINT,
-    reset_id UUID REFERENCES sync_stream_resets(reset_id),
-    reset_slot_name NAME,
-    reset_consistent_point PG_LSN,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    materialized_at TIMESTAMPTZ,
-    CHECK (
+CREATE OR REPLACE FUNCTION synchro.sync_fence_identity_valid_v1(
+    registration_kind TEXT, table_id UUID, operation TEXT,
+    old_record_id TEXT, new_record_id TEXT, old_capture_key JSONB, new_capture_key JSONB
+) RETURNS BOOLEAN
+LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT
+SET search_path = ''
+AS $fence$
+BEGIN
+    RETURN (
         (registration_kind = 'synced'
          AND table_id IS NOT NULL
          AND old_capture_key IS NULL
@@ -1112,10 +1089,21 @@ CREATE TABLE IF NOT EXISTS sync_write_fences (
          AND new_record_id IS NULL
          AND (operation = 'insert') = (old_capture_key IS NULL)
          AND (operation = 'delete') = (new_capture_key IS NULL)
-         AND (old_capture_key IS NULL OR jsonb_typeof(old_capture_key) = 'object')
-         AND (new_capture_key IS NULL OR jsonb_typeof(new_capture_key) = 'object'))
-    ),
-    CHECK (
+         AND (old_capture_key IS NULL OR pg_catalog.jsonb_typeof(old_capture_key) = 'object')
+         AND (new_capture_key IS NULL OR pg_catalog.jsonb_typeof(new_capture_key) = 'object'))
+    );
+END
+$fence$;
+
+CREATE OR REPLACE FUNCTION synchro.sync_fence_coverage_valid_v1(
+    coverage TEXT, stream_generation TEXT, commit_lsn PG_LSN, event_ordinal BIGINT,
+    reset_id UUID, reset_slot_name NAME, reset_consistent_point PG_LSN, materialized_at TIMESTAMPTZ
+) RETURNS BOOLEAN
+LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT
+SET search_path = ''
+AS $fence$
+BEGIN
+    RETURN (
         (coverage = 'pending'
          AND stream_generation IS NULL
          AND commit_lsn IS NULL
@@ -1156,6 +1144,52 @@ CREATE TABLE IF NOT EXISTS sync_write_fences (
             AND reset_id IS NOT NULL
             AND reset_slot_name IS NOT NULL
             AND reset_consistent_point IS NOT NULL)
+    );
+END
+$fence$;
+
+CREATE TABLE IF NOT EXISTS sync_write_fences (
+    fence_id UUID PRIMARY KEY,
+    transaction_xid XID8 NOT NULL,
+    dml_ordinal BIGINT NOT NULL CHECK (dml_ordinal > 0),
+    relation_id UUID NOT NULL,
+    registration_kind TEXT NOT NULL CHECK (registration_kind IN ('synced', 'capture_dependency')),
+    table_id UUID REFERENCES sync_logical_ids(logical_id),
+    physical_schema NAME NOT NULL,
+    physical_relation NAME NOT NULL,
+    physical_relation_oid OID NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('insert', 'update', 'delete')),
+    old_record_id TEXT,
+    new_record_id TEXT,
+    old_capture_key JSONB,
+    new_capture_key JSONB,
+    row_version UUID NOT NULL,
+    mutation_id TEXT,
+    user_id TEXT,
+    client_id TEXT,
+    coverage TEXT NOT NULL DEFAULT 'pending' CHECK (coverage IN (
+        'pending', 'materialized', 'reset_baseline',
+        'projection_bootstrap_baseline', 'projection_bootstrap'
+    )),
+    stream_generation TEXT,
+    commit_lsn PG_LSN,
+    event_ordinal BIGINT,
+    reset_id UUID REFERENCES sync_stream_resets(reset_id),
+    reset_slot_name NAME,
+    reset_consistent_point PG_LSN,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    materialized_at TIMESTAMPTZ,
+    CONSTRAINT sync_write_fences_identity_valid CHECK (
+        synchro.sync_fence_identity_valid_v1(
+            registration_kind, table_id, operation, old_record_id,
+            new_record_id, old_capture_key, new_capture_key
+        )
+    ),
+    CONSTRAINT sync_write_fences_coverage_valid CHECK (
+        synchro.sync_fence_coverage_valid_v1(
+            coverage, stream_generation, commit_lsn, event_ordinal,
+            reset_id, reset_slot_name, reset_consistent_point, materialized_at
+        )
     )
 );
 CREATE INDEX IF NOT EXISTS idx_sync_write_fences_pending
@@ -1456,7 +1490,7 @@ JOIN sync_registry_generations rg ON rg.stream_generation = rs.stream_generation
 WHERE rs.singleton = true
 ON CONFLICT (singleton) DO NOTHING;
 
-CREATE VIEW sync_current_projections
+CREATE OR REPLACE VIEW synchro.sync_current_projections
 WITH (security_barrier = true) AS
 WITH reset_context AS (
     SELECT CASE
@@ -1474,42 +1508,6 @@ WITH reset_context AS (
                current_setting('synchro.stream_reset_staging_registry_generation', true)
                    AS registry_setting
     ) value
-), projections AS (
-    SELECT captured.relation_id,
-           captured.record_id,
-           NULL::jsonb AS capture_key,
-           captured.row_data,
-           captured.deleted
-    FROM sync_captured_rows captured
-    CROSS JOIN reset_context context
-    WHERE context.reset_id IS NULL
-    UNION ALL
-    SELECT captured.relation_id,
-           captured.record_id,
-           NULL::jsonb AS capture_key,
-           captured.row_data,
-           captured.deleted
-    FROM sync_stream_reset_captured_rows captured
-    CROSS JOIN reset_context context
-    WHERE captured.reset_id = context.reset_id
-    UNION ALL
-    SELECT captured.relation_id,
-           NULL::text AS record_id,
-           captured.capture_key,
-           captured.row_data,
-           captured.deleted
-    FROM sync_capture_dependency_rows captured
-    CROSS JOIN reset_context context
-    WHERE context.reset_id IS NULL
-    UNION ALL
-    SELECT captured.relation_id,
-           NULL::text AS record_id,
-           captured.capture_key,
-           captured.row_data,
-           captured.deleted
-    FROM sync_stream_reset_capture_dependency_rows captured
-    CROSS JOIN reset_context context
-    WHERE captured.reset_id = context.reset_id
 )
 SELECT registry.registry_generation,
        registry.relation_id,
@@ -1523,13 +1521,43 @@ SELECT registry.registry_generation,
        captured.row_data,
        captured.deleted,
        registry.physical_relation_oid
-FROM sync_wal_progress progress
+FROM (SELECT * FROM synchro.sync_wal_progress WHERE singleton LIMIT 1) AS progress
 CROSS JOIN reset_context context
-JOIN sync_registry registry
+JOIN synchro.sync_registry registry
   ON registry.registry_generation = COALESCE(context.registry_generation, progress.registry_generation)
-JOIN projections captured
-  ON captured.relation_id = registry.relation_id
-WHERE progress.singleton;
+CROSS JOIN LATERAL (
+    SELECT captured.record_id,
+           NULL::jsonb AS capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_captured_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND context.reset_id IS NULL
+    UNION ALL
+    SELECT captured.record_id,
+           NULL::jsonb AS capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_stream_reset_captured_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND captured.reset_id = context.reset_id
+    UNION ALL
+    SELECT NULL::text AS record_id,
+           captured.capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_capture_dependency_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND context.reset_id IS NULL
+    UNION ALL
+    SELECT NULL::text AS record_id,
+           captured.capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_stream_reset_capture_dependency_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND captured.reset_id = context.reset_id
+) captured;
 
 -- Each reader runs this check as itself, so a projection view returns rows
 -- only to a role that can read the source relation.
@@ -2188,6 +2216,9 @@ BEGIN
             '%I.%I(%s)', object_record.nspname, object_record.proname, object_record.arguments
         );
         EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO synchro_owner', object_identity);
+        IF object_record.proname IN ('sync_fence_identity_valid_v1', 'sync_fence_coverage_valid_v1') THEN
+            CONTINUE;
+        END IF;
         IF object_record.proname <> 'synchro_assert_projection_reader' THEN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s SECURITY DEFINER', object_identity);
         END IF;
@@ -2226,6 +2257,9 @@ BEGIN
           AND procedure.prokind = 'f'
     LOOP
         grantee := CASE
+            WHEN function_record.proname IN (
+                'sync_fence_identity_valid_v1', 'sync_fence_coverage_valid_v1'
+            ) THEN 'synchro_worker'
             WHEN function_record.proname IN (
                 'synchro_contract_info', 'synchro_connect', 'synchro_pull', 'synchro_push',
                 'synchro_rebuild', 'synchro_schema_manifest', 'synchro_tables', 'synchro_readiness',
