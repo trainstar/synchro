@@ -155,25 +155,47 @@ drainLoop:
 		}
 	}
 
-	// Query userA's exact opaque routing key from PostgreSQL.
-	var routingRaw []byte
-	if err := db.QueryRowContext(
-		context.Background(),
-		"SELECT synchro.synchro_wakeup_routing_keys($1, $2)",
-		userA,
-		clientA,
-	).Scan(&routingRaw); err != nil {
-		t.Fatalf("query synchro_wakeup_routing_keys: %v", err)
+	// Query userA's and userB's opaque routing keys from PostgreSQL and pick a
+	// routing key belonging exclusively to userA (excluding any shared scopes
+	// such as global scopes assigned to every user).
+	queryRoutingKeys := func(userID, clientID string) []string {
+		t.Helper()
+		var routingRaw []byte
+		if err := db.QueryRowContext(
+			context.Background(),
+			"SELECT synchro.synchro_wakeup_routing_keys($1, $2)",
+			userID,
+			clientID,
+		).Scan(&routingRaw); err != nil {
+			t.Fatalf("query synchro_wakeup_routing_keys(%s): %v", userID, err)
+		}
+		var parsed struct {
+			RoutingKeys []string `json:"routing_keys"`
+		}
+		if err := json.Unmarshal(routingRaw, &parsed); err != nil || len(parsed.RoutingKeys) == 0 {
+			t.Fatalf("unexpected routing keys payload for %s: %s (err=%v)", userID, string(routingRaw), err)
+		}
+		return parsed.RoutingKeys
 	}
-	var parsed struct {
-		RoutingKeys []string `json:"routing_keys"`
+	keysA := queryRoutingKeys(userA, clientA)
+	keysB := queryRoutingKeys(userB, clientB)
+	keysBSet := make(map[string]struct{}, len(keysB))
+	for _, k := range keysB {
+		keysBSet[k] = struct{}{}
 	}
-	if err := json.Unmarshal(routingRaw, &parsed); err != nil || len(parsed.RoutingKeys) == 0 {
-		t.Fatalf("unexpected routing keys payload: %s (err=%v)", string(routingRaw), err)
+	var exclusiveKeyA string
+	for _, k := range keysA {
+		if _, shared := keysBSet[k]; !shared {
+			exclusiveKeyA = k
+			break
+		}
+	}
+	if exclusiveKeyA == "" {
+		t.Fatalf("no userA-exclusive routing key found (keysA=%v, keysB=%v)", keysA, keysB)
 	}
 
-	// Emit a keyed PG NOTIFY targeting ONLY userA's routing key.
-	payload := fmt.Sprintf(`{"v":1,"keys":[%q]}`, parsed.RoutingKeys[0])
+	// Emit a keyed PG NOTIFY targeting ONLY userA's exclusive routing key.
+	payload := fmt.Sprintf(`{"v":1,"keys":[%q]}`, exclusiveKeyA)
 	if _, err := db.ExecContext(
 		context.Background(),
 		`SELECT pg_catalog.pg_notify('synchro_wakeup_v1', $1)`,
