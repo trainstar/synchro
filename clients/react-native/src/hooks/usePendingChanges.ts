@@ -5,28 +5,39 @@ export function usePendingChanges(
   client: SynchroClient,
   pollInterval = 2000
 ): number {
-  const [count, setCount] = useState(0);
+  const [snapshot, setSnapshot] = useState<{
+    client: SynchroClient;
+    count: number;
+  }>({ client, count: 0 });
 
   useEffect(() => {
     let active = true;
+    let requestSeq = 0;
+    let latestAppliedSeq = 0;
+    setSnapshot((prev) => (prev.client === client ? prev : { client, count: 0 }));
 
     const poll = async () => {
+      const seq = ++requestSeq;
       try {
         const c = await client.pendingChangeCount();
-        if (active) setCount(c);
+        if (active && seq > latestAppliedSeq) {
+          latestAppliedSeq = seq;
+          setSnapshot({ client, count: c });
+        }
       } catch {
         // ignore poll errors
       }
     };
 
-    poll();
-    const interval = setInterval(poll, pollInterval);
+    void poll();
+    const interval = pollInterval > 0 ? setInterval(() => { void poll(); }, pollInterval) : null;
 
     return () => {
       active = false;
-      clearInterval(interval);
+      if (interval !== null) clearInterval(interval);
     };
   }, [client, pollInterval]);
 
-  return count;
+  if (snapshot.client !== client) return 0;
+  return snapshot.count;
 }

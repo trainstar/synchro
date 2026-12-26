@@ -1,6 +1,25 @@
 import Foundation
 @preconcurrency import GRDB
 
+// MARK: - Pending Change Summary
+
+/// Indexed lifecycle counts for pending and retained local mutations.
+public struct PendingChangeSummary: Sendable, Equatable {
+    public let unresolved: Int
+    public let sendable: Int
+    public let sealed: Int
+    public let blocked: Int
+    public let terminal: Int
+
+    public init(unresolved: Int, sendable: Int, sealed: Int, blocked: Int, terminal: Int) {
+        self.unresolved = unresolved
+        self.sendable = sendable
+        self.sealed = sealed
+        self.blocked = blocked
+        self.terminal = terminal
+    }
+}
+
 // MARK: - Push
 
 public struct PushRecord: Codable, Sendable {

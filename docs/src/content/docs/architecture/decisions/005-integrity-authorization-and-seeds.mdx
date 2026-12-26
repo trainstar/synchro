@@ -262,7 +262,7 @@ Terminal rules are exact:
 5. A rebuild page with `has_more = true` omits both `final_scope_cursor` and `checksum`.
 6. A rebuild page with `has_more = false` includes both fields. Its `checksum` is for exactly the requested scope and the immutable rebuild snapshot represented by `final_scope_cursor`.
 
-Clients verify row digests before apply. After atomically applying a terminal page, clients recompute each applicable local scope digest. A mismatch invalidates only that scope's resumable state and requires its rebuild. A client does not install the terminal cursor or authoritative digest for a scope until verification succeeds. A missing, malformed, incomplete, or extra terminal map is a whole-page contract failure and advances no cursor.
+Clients verify row digests before apply. After atomically applying a terminal page, clients verify each applicable local scope digest. Clients MAY reuse a previously fully verified canonical scope digest only on a healthy unchanged terminal pull when durable local verification metadata establishes that no integrity-relevant row, provenance, protection, assignment, schema, or generation state has changed since verification and no periodic full audit is due; seed validation and rebuild finality always perform full recomputation. A mismatch invalidates only that scope's resumable state and requires its rebuild. A client does not install the terminal cursor or authoritative digest for a scope until verification succeeds. A missing, malformed, incomplete, or extra terminal map is a whole-page contract failure and advances no cursor.
 
 ## Legal client state transitions
 

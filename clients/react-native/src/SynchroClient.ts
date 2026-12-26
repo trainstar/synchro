@@ -766,6 +766,8 @@ export class SynchroClient {
   private readonly nativeOwner = {};
   private readonly config: SynchroConfig;
   private authSubscription: EventSubscription | null = null;
+  private readonly subscriptions = new Set<() => void>();
+  private ownerGeneration = 0;
 
   constructor(config: SynchroConfig) {
     this.config = config;
@@ -782,20 +784,49 @@ export class SynchroClient {
     return NativeSynchro;
   }
 
+  private isEventDeliveryActive(generation: number): boolean {
+    if (this.ownerGeneration !== generation) {
+      return false;
+    }
+    return activeNativeOwner === null || activeNativeOwner === this.nativeOwner;
+  }
+
+  private trackSubscription(subscription: EventSubscription): () => void {
+    let removed = false;
+    const dispose = () => {
+      if (removed) return;
+      removed = true;
+      this.subscriptions.delete(dispose);
+      subscription.remove();
+    };
+    this.subscriptions.add(dispose);
+    return dispose;
+  }
+
+  private disposeAllSubscriptions(): void {
+    this.authSubscription?.remove();
+    this.authSubscription = null;
+    for (const dispose of [...this.subscriptions]) {
+      dispose();
+    }
+    this.subscriptions.clear();
+  }
+
   private installAuthSubscription(): void {
     this.authSubscription?.remove();
     const owner = this.nativeOwner;
+    const generation = this.ownerGeneration;
     this.authSubscription = NativeSynchro.onAuthRequest(
       (event: { requestID: string }) => {
         this.config
           .authProvider()
           .then((token) => {
-            if (activeNativeOwner === owner) {
+            if (activeNativeOwner === owner && this.ownerGeneration === generation) {
               NativeSynchro.resolveAuthRequest(event.requestID, token);
             }
           })
           .catch((err) => {
-            if (activeNativeOwner === owner) {
+            if (activeNativeOwner === owner && this.ownerGeneration === generation) {
               NativeSynchro.rejectAuthRequest(
                 event.requestID,
                 err instanceof Error ? err.message : String(err)
@@ -807,8 +838,8 @@ export class SynchroClient {
   }
 
   private releaseNativeOwnership(): void {
-    this.authSubscription?.remove();
-    this.authSubscription = null;
+    this.ownerGeneration += 1;
+    this.disposeAllSubscriptions();
     if (activeNativeOwner === this.nativeOwner) {
       activeNativeOwner = null;
     }
@@ -1036,24 +1067,29 @@ export class SynchroClient {
 
   async onChange(tables: string[], callback: () => void): Promise<AsyncUnsubscribe> {
     const observerID = nextObserverID();
+    const generation = this.ownerGeneration;
 
     const subscription = this.native.onChange(
       (event: { observerID: string }) => {
-        if (event.observerID === observerID) {
+        if (event.observerID === observerID && this.isEventDeliveryActive(generation)) {
           callback();
         }
       }
     );
+    const removeLocal = this.trackSubscription(subscription);
 
     try {
       await this.native.addChangeObserver(observerID, tables);
     } catch (error) {
-      subscription.remove();
+      removeLocal();
       throw mapNativeError(error);
     }
 
     return async () => {
-      subscription.remove();
+      removeLocal();
+      if (!this.isEventDeliveryActive(generation)) {
+        return;
+      }
       try {
         await NativeSynchro.removeObserver(observerID);
       } catch (error) {
@@ -1069,14 +1105,16 @@ export class SynchroClient {
     callback: (rows: Row[]) => void
   ): Promise<AsyncUnsubscribe> {
     const observerID = nextObserverID();
+    const generation = this.ownerGeneration;
 
     const subscription = this.native.onQueryResult(
       (event) => {
-        if (event.observerID === observerID) {
+        if (event.observerID === observerID && this.isEventDeliveryActive(generation)) {
           callback([...(event.rows as readonly Row[])]);
         }
       }
     );
+    const removeLocal = this.trackSubscription(subscription);
 
     try {
       await this.native.addQueryObserver(
@@ -1086,12 +1124,15 @@ export class SynchroClient {
         tables
       );
     } catch (error) {
-      subscription.remove();
+      removeLocal();
       throw mapNativeError(error);
     }
 
     return async () => {
-      subscription.remove();
+      removeLocal();
+      if (!this.isEventDeliveryActive(generation)) {
+        return;
+      }
       try {
         await NativeSynchro.removeObserver(observerID);
       } catch (error) {
@@ -1297,22 +1338,27 @@ export class SynchroClient {
   // Status and events
 
   onStatusChange(callback: (status: SyncStatus) => void): Unsubscribe {
+    const generation = this.ownerGeneration;
     const subscription = this.native.onStatusChange((event) => {
+      if (!this.isEventDeliveryActive(generation)) return;
       const status = parseStatus(event);
       if (status !== null) callback(status);
     });
-    return () => subscription.remove();
+    return this.trackSubscription(subscription);
   }
 
   onSyncEvent(callback: (event: SyncEvent) => void): Unsubscribe {
+    const generation = this.ownerGeneration;
     const subscription = this.native.onSyncEvent((event) => {
+      if (!this.isEventDeliveryActive(generation)) return;
       const parsed = parseSyncEvent(event);
       if (parsed !== null) callback(parsed);
     });
-    return () => subscription.remove();
+    return this.trackSubscription(subscription);
   }
 
   onConflict(callback: (event: ConflictEvent) => void): Unsubscribe {
+    const generation = this.ownerGeneration;
     const subscription = this.native.onConflict(
       (event: {
         table: string;
@@ -1320,6 +1366,7 @@ export class SynchroClient {
         clientDataJson: string | null;
         serverDataJson: string | null;
       }) => {
+        if (!this.isEventDeliveryActive(generation)) return;
         callback({
           table: event.table,
           recordID: event.recordID,
@@ -1332,7 +1379,7 @@ export class SynchroClient {
         });
       }
     );
-    return () => subscription.remove();
+    return this.trackSubscription(subscription);
   }
 
 }

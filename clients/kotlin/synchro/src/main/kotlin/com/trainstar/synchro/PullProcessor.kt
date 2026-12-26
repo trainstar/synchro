@@ -50,7 +50,23 @@ internal fun isApplicationRowProtected(
     arrayOf(tableName, recordId),
 ).use { it.moveToFirst() }
 
-internal class PullProcessor(private val database: SynchroDatabase) {
+internal class PullProcessor(
+    private val database: SynchroDatabase,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) {
+    internal val fullScopeChecksumComputations = java.util.concurrent.atomic.AtomicLong(0L)
+    private val verificationStateLock = Any()
+    private val verifiedDataVersionByScope = mutableMapOf<String, Long>()
+    private var lastObservedClockMs: Long = Long.MIN_VALUE
+
+    private data class PullVerificationCommitOutcome(
+        val dataVersion: Long,
+        val nowMs: Long,
+        val clockRolledBack: Boolean,
+        val newlyVerifiedScopes: List<String>,
+        val invalidatedVerifiedScopes: List<String>,
+    )
+
     @OptIn(ExperimentalSerializationApi::class)
     private val rebuildJSON = Json {
         ignoreUnknownKeys = true
@@ -154,7 +170,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         }
         validateDistinctPullEffects(validatedChanges)
 
-        database.writeSyncLockedTransaction { db ->
+        val commitOutcome = database.writeSyncLockedTransaction { db ->
             val invalidatedScopes = expectedScopeGenerations?.entries
                 ?.filter { (scopeId, expectedGen) ->
                     val current = SynchroMeta.getScope(db, scopeId)
@@ -219,9 +235,30 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                 )
             }
 
+            val hadIntegrityChanges = validatedChanges.isNotEmpty() ||
+                scopeUpdates.add.isNotEmpty() ||
+                scopeUpdates.remove.isNotEmpty()
+            if (hadIntegrityChanges) {
+                SynchroMeta.bumpIntegrityEpoch(db)
+            }
+            val currentIntegrityEpoch = SynchroMeta.getIntegrityEpoch(db)
+            val currentClientGeneration = SynchroMeta.getInt64(db, MetaKey.CLIENT_GENERATION)
+            val nowMs = clockMs()
+            val dataVersion = SynchroDatabase.currentDataVersion(db)
+            val (verifiedByScopeSnapshot, clockRolledBack) = synchronized(verificationStateLock) {
+                verifiedDataVersionByScope.toMap() to
+                    (lastObservedClockMs != Long.MIN_VALUE && nowMs < lastObservedClockMs)
+            }
+            val newlyVerifiedScopes = mutableListOf<String>()
+            val invalidatedVerifiedScopes = mutableListOf<String>()
+
             val scopeIds = (scopeCursors.keys + checksumMap.keys + rebuildScopes).toSet()
             for (scopeId in scopeIds) {
-                val existingScope = SynchroMeta.getScope(db, scopeId) ?: continue
+                val existingScope = SynchroMeta.getScope(db, scopeId)
+                if (existingScope == null) {
+                    invalidatedVerifiedScopes += scopeId
+                    continue
+                }
                 if (scopeId in rebuildScopes || scopeId in invalidatedScopes) {
                     SynchroMeta.upsertScope(
                         db,
@@ -231,6 +268,8 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                         generation = existingScope.generation,
                         localChecksum = "",
                     )
+                    SynchroMeta.deleteScopeVerification(db, scopeId)
+                    invalidatedVerifiedScopes += scopeId
                     continue
                 }
                 val nextCursor = scopeCursors[scopeId] ?: existingScope.cursor
@@ -238,12 +277,58 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                 serverChecksum?.validate()
                 if (serverChecksum == null && existingScope.localChecksum.isEmpty()) {
                     SynchroMeta.upsertScope(db, scopeId, nextCursor, null, existingScope.generation, "")
+                    SynchroMeta.deleteScopeVerification(db, scopeId)
+                    invalidatedVerifiedScopes += scopeId
                     continue
                 }
+                if (serverChecksum != null) {
+                    val serverChecksumJSON = checksumJSON(serverChecksum)
+                    val lastScopeDataVersion = verifiedByScopeSnapshot[scopeId] ?: -1L
+                    val scopeDataVersionUnchanged = dataVersion >= 0L &&
+                        lastScopeDataVersion >= 0L &&
+                        dataVersion == lastScopeDataVersion
+                    val verification = if (!hadIntegrityChanges &&
+                        currentIntegrityEpoch > 0L &&
+                        !clockRolledBack &&
+                        existingScope.cursor != null &&
+                        existingScope.checksum == serverChecksumJSON &&
+                        existingScope.localChecksum == serverChecksumJSON &&
+                        scopeDataVersionUnchanged &&
+                        SynchroMeta.getRebuildAttempt(db, scopeId) == null
+                    ) {
+                        SynchroMeta.getScopeVerification(db, scopeId)
+                    } else {
+                        null
+                    }
+                    val canReuseVerifiedDigest = verification != null &&
+                        verification.verifiedEpoch == currentIntegrityEpoch &&
+                        verification.verifiedSchemaHash == schemaHash &&
+                        verification.verifiedClientGeneration == currentClientGeneration &&
+                        verification.verifiedScopeGeneration == existingScope.generation &&
+                        verification.verifiedChecksum == serverChecksumJSON &&
+                        nowMs >= verification.lastFullAuditAtMs &&
+                        (nowMs - verification.lastFullAuditAtMs) < FULL_AUDIT_INTERVAL_MS
+
+                    if (canReuseVerifiedDigest) {
+                        SynchroMeta.upsertScope(
+                            db,
+                            scopeId = scopeId,
+                            cursor = nextCursor,
+                            checksum = serverChecksumJSON,
+                            generation = existingScope.generation,
+                            localChecksum = serverChecksumJSON,
+                        )
+                        newlyVerifiedScopes += scopeId
+                        continue
+                    }
+                }
                 val localChecksum = try {
+                    fullScopeChecksumComputations.incrementAndGet()
                     computeScopeChecksum(db, scopeId, schemaHash, tablesByName)
                 } catch (_: ScopeChecksumMismatchException) {
                     SynchroMeta.upsertScope(db, scopeId, null, null, existingScope.generation, "")
+                    SynchroMeta.deleteScopeVerification(db, scopeId)
+                    invalidatedVerifiedScopes += scopeId
                     continue
                 }
                 if (serverChecksum != null) {
@@ -258,6 +343,24 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                             generation = existingScope.generation,
                             localChecksum = localChecksumJSON
                         )
+                        val epochToStore = if (currentIntegrityEpoch > 0L) {
+                            currentIntegrityEpoch
+                        } else {
+                            SynchroMeta.bumpIntegrityEpoch(db)
+                        }
+                        SynchroMeta.upsertScopeVerification(
+                            db,
+                            LocalScopeVerification(
+                                scopeID = scopeId,
+                                verifiedEpoch = epochToStore,
+                                verifiedSchemaHash = schemaHash,
+                                verifiedClientGeneration = currentClientGeneration,
+                                verifiedScopeGeneration = existingScope.generation,
+                                verifiedChecksum = serverChecksumJSON,
+                                lastFullAuditAtMs = nowMs,
+                            ),
+                        )
+                        newlyVerifiedScopes += scopeId
                     } else {
                         SynchroMeta.upsertScope(
                             db,
@@ -267,6 +370,8 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                             generation = existingScope.generation,
                             localChecksum = localChecksumJSON
                         )
+                        SynchroMeta.deleteScopeVerification(db, scopeId)
+                        invalidatedVerifiedScopes += scopeId
                     }
                     continue
                 }
@@ -282,6 +387,27 @@ internal class PullProcessor(private val database: SynchroDatabase) {
             scopeSetVersion?.let { SynchroMeta.setInt64(db, MetaKey.SCOPE_SET_VERSION, it) }
             resolvedRequestJSON?.let { requestJSON ->
                 DurableBackoffStore.clearMatching(db, RetryOperation.PULLING, requestJSON)
+            }
+            PullVerificationCommitOutcome(
+                dataVersion = dataVersion,
+                nowMs = nowMs,
+                clockRolledBack = clockRolledBack,
+                newlyVerifiedScopes = newlyVerifiedScopes,
+                invalidatedVerifiedScopes = invalidatedVerifiedScopes,
+            )
+        }
+        synchronized(verificationStateLock) {
+            if (commitOutcome.clockRolledBack) {
+                verifiedDataVersionByScope.clear()
+                lastObservedClockMs = commitOutcome.nowMs
+            } else if (commitOutcome.nowMs > lastObservedClockMs) {
+                lastObservedClockMs = commitOutcome.nowMs
+            }
+            commitOutcome.invalidatedVerifiedScopes.forEach { verifiedDataVersionByScope.remove(it) }
+            if (commitOutcome.dataVersion >= 0L) {
+                commitOutcome.newlyVerifiedScopes.forEach {
+                    verifiedDataVersionByScope[it] = commitOutcome.dataVersion
+                }
             }
         }
     }
@@ -391,7 +517,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         val validatedResponseJSON = rebuildResponseJSON(response, responseJSON)
         android.util.Log.i("SynchroMemory", "apply before transaction records=${response.records.size} more=${response.hasMore} heap=${android.os.Debug.getNativeHeapAllocatedSize()}")
 
-        return database.writeSyncLockedTransaction { db ->
+        val rebuildOutcome = database.writeSyncLockedTransaction { db ->
             if (request.scope != attempt.scopeID ||
                 request.rebuildID != attempt.rebuildID ||
                 request.clientGeneration != attempt.clientGeneration ||
@@ -422,7 +548,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                     RetryOperation.REBUILDING,
                     validatedRequestJSON,
                 )
-                return@writeSyncLockedTransaction currentAttempt
+                return@writeSyncLockedTransaction Pair(currentAttempt, null)
             }
 
             val currentAttempt = SynchroMeta.getRebuildAttempt(db, attempt.scopeID)
@@ -510,7 +636,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
 
             if (!response.hasMore) {
                 android.util.Log.i("SynchroMemory", "apply before finalize heap=${android.os.Debug.getNativeHeapAllocatedSize()}")
-                finalizeScopeRebuild(
+                val finalizedDataVersion = finalizeScopeRebuild(
                     db,
                     attempt,
                     response.finalScopeCursor
@@ -520,14 +646,22 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                     tablesByName,
                 )
                 android.util.Log.i("SynchroMemory", "apply after finalize heap=${android.os.Debug.getNativeHeapAllocatedSize()}")
-                return@writeSyncLockedTransaction attempt
+                return@writeSyncLockedTransaction Pair(attempt, finalizedDataVersion)
             }
             val nextCursor = response.cursor
                 ?: throw SynchroError.InvalidResponse("intermediate rebuild page cursor is missing")
-            attempt.copy(cursor = nextCursor).also {
+            val nextAttempt = attempt.copy(cursor = nextCursor).also {
                 SynchroMeta.upsertRebuildAttempt(db, it)
             }
+            Pair(nextAttempt, null)
         }
+        val finalizedDataVersion = rebuildOutcome.second
+        if (finalizedDataVersion != null && finalizedDataVersion >= 0L) {
+            synchronized(verificationStateLock) {
+                verifiedDataVersionByScope[attempt.scopeID] = finalizedDataVersion
+            }
+        }
+        return rebuildOutcome.first
     }
 
     internal fun resolveAppliedRebuildBackoff(
@@ -563,7 +697,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         finalCursor: String,
         checksum: ChecksumObject,
         tablesByName: Map<String, LocalSchemaTable>,
-    ) {
+    ): Long {
         if (SynchroMeta.getRebuildAttempt(db, attempt.scopeID) != attempt ||
             SynchroMeta.getScopeGeneration(db, attempt.scopeID) != attempt.generation
         ) {
@@ -578,6 +712,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         }
 
         android.util.Log.i("SynchroMemory", "finalize before checksum stale=${staleRows.size} heap=${android.os.Debug.getNativeHeapAllocatedSize()}")
+        fullScopeChecksumComputations.incrementAndGet()
         val localChecksum = computeScopeChecksum(db, attempt.scopeID, attempt.schemaHash, tablesByName)
         android.util.Log.i("SynchroMemory", "finalize after checksum heap=${android.os.Debug.getNativeHeapAllocatedSize()}")
         checksum.validate()
@@ -585,15 +720,31 @@ internal class PullProcessor(private val database: SynchroDatabase) {
             throw ScopeChecksumMismatchException(attempt.scopeID)
         }
 
+        val currentIntegrityEpoch = SynchroMeta.bumpIntegrityEpoch(db)
+        val serverChecksumJSON = checksumJSON(checksum)
         SynchroMeta.upsertScope(
             db,
             attempt.scopeID,
             finalCursor,
-            checksumJSON(checksum),
+            serverChecksumJSON,
             attempt.generation,
             checksumJSON(localChecksum)
         )
+        SynchroMeta.upsertScopeVerification(
+            db,
+            LocalScopeVerification(
+                scopeID = attempt.scopeID,
+                verifiedEpoch = currentIntegrityEpoch,
+                verifiedSchemaHash = attempt.schemaHash,
+                verifiedClientGeneration = attempt.clientGeneration,
+                verifiedScopeGeneration = attempt.generation,
+                verifiedChecksum = serverChecksumJSON,
+                lastFullAuditAtMs = clockMs(),
+            ),
+        )
+        SynchroMeta.deleteScopeRetryState(db, attempt.scopeID)
         SynchroMeta.deleteRebuildAttempt(db, attempt.scopeID)
+        return SynchroDatabase.currentDataVersion(db)
     }
 
     fun removeScope(scopeId: String, syncedTables: List<LocalSchemaTable>) {
@@ -901,6 +1052,8 @@ internal class PullProcessor(private val database: SynchroDatabase) {
     }
 
     companion object {
+        internal const val FULL_AUDIT_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
+
         @OptIn(ExperimentalSerializationApi::class)
         private val backoffJSON = Json {
             ignoreUnknownKeys = true

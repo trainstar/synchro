@@ -4,14 +4,20 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
+import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal object SeedDatabaseInstaller {
     private val sqliteHeader = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
@@ -54,9 +60,12 @@ internal object SeedDatabaseInstaller {
         "_synchro_rebuild_attempts",
         "_synchro_rebuild_page_receipts",
         "_synchro_backoff",
+        "_synchro_scope_verification",
+        "_synchro_scope_retry_state",
     )
     private val sidecarSuffixes = listOf("-journal", "-wal", "-shm")
     private val json = Json { ignoreUnknownKeys = false }
+    private val pathLocks = ConcurrentHashMap<String, ReentrantLock>()
 
     private data class SeedReceipt(
         val scopeID: String,
@@ -80,36 +89,57 @@ internal object SeedDatabaseInstaller {
         val checksum: ChecksumObject,
     )
 
-    @Synchronized
+    internal fun <T> withDatabasePathLock(destination: File, block: () -> T): T {
+        val parent = destination.parentFile
+            ?: throw IOException("Database path has no parent directory")
+        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
+            throw IOException("Could not create the database directory")
+        }
+        val canonicalKey = try {
+            File(parent.canonicalFile, destination.name).path
+        } catch (_: IOException) {
+            destination.absolutePath
+        }
+        val processLock = pathLocks.computeIfAbsent(canonicalKey) { ReentrantLock(true) }
+        return processLock.withLock {
+            val lockFile = File(parent, ".${destination.name}.synchro-install.lock")
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    block()
+                }
+            }
+        }
+    }
+
     fun installIfNeeded(context: Context, seedPath: String, databasePath: String) {
         val destination = context.getDatabasePath(databasePath)
         val seed = File(seedPath)
         if (destination.exists() || !seed.exists()) return
 
-        val parent = destination.parentFile
-            ?: throw IOException("Database path has no parent directory")
-        if (!parent.exists() && !parent.mkdirs()) {
-            throw IOException("Could not create the database directory")
-        }
+        withDatabasePathLock(destination) {
+            if (destination.exists() || !seed.exists()) return@withDatabasePathLock
 
-        val temporary = File(parent, ".${destination.name}.seed-${UUID.randomUUID()}")
-        try {
-            seed.copyTo(temporary)
-            validate(context, temporary)
-            removeSidecars(temporary)
-
-            if (destination.exists()) {
-                removeDatabaseFamily(temporary)
-                return
-            }
-            publish(temporary, destination)
-        } catch (failure: Throwable) {
+            val parent = destination.parentFile
+                ?: throw IOException("Database path has no parent directory")
+            val temporary = File(parent, ".${destination.name}.seed-${UUID.randomUUID()}")
             try {
-                removeDatabaseFamily(temporary)
-            } catch (cleanupFailure: Throwable) {
-                failure.addSuppressed(cleanupFailure)
+                seed.copyTo(temporary)
+                validate(context, temporary)
+                removeSidecars(temporary)
+
+                if (destination.exists()) {
+                    removeDatabaseFamily(temporary)
+                    return@withDatabasePathLock
+                }
+                publishNoReplace(temporary, destination)
+            } catch (failure: Throwable) {
+                try {
+                    removeDatabaseFamily(temporary)
+                } catch (cleanupFailure: Throwable) {
+                    failure.addSuppressed(cleanupFailure)
+                }
+                throw failure
             }
-            throw failure
         }
     }
 
@@ -251,7 +281,11 @@ internal object SeedDatabaseInstaller {
         if (generation != null && generation != "0") {
             invalidSeed("Seed database has a client generation")
         }
-        if (metadata.containsKey(MetaKey.CLIENT_ID.key) || metadata.containsKey(MetaKey.CLIENT_SERVER_ID.key)) {
+        if (metadata.containsKey(MetaKey.CLIENT_ID.key) ||
+            metadata.containsKey(MetaKey.CLIENT_SERVER_ID.key) ||
+            metadata.containsKey(MetaKey.ACCOUNT_ID.key) ||
+            metadata.containsKey(MetaKey.SERVER_IDENTITY.key)
+        ) {
             invalidSeed("Seed database has a client binding")
         }
     }
@@ -524,11 +558,52 @@ internal object SeedDatabaseInstaller {
 
     private fun invalidSeed(message: String): Nothing = throw InvalidSeedDatabaseException(message)
 
-    private fun publish(temporary: File, destination: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } else {
-            Os.rename(temporary.absolutePath, destination.absolutePath)
+    private fun publishNoReplace(temporary: File, destination: File) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Files.createLink(destination.toPath(), temporary.toPath())
+            } else {
+                Os.link(temporary.absolutePath, destination.absolutePath)
+            }
+            removeFile(temporary)
+            return
+        } catch (_: FileAlreadyExistsException) {
+            removeFile(temporary)
+            return
+        } catch (error: ErrnoException) {
+            if (error.errno == OsConstants.EEXIST) {
+                removeFile(temporary)
+                return
+            }
+            if (error.errno != OsConstants.EPERM &&
+                error.errno != OsConstants.EACCES &&
+                error.errno != OsConstants.EOPNOTSUPP &&
+                error.errno != OsConstants.ENOSYS &&
+                error.errno != OsConstants.EXDEV
+            ) {
+                throw IOException("Could not publish seed database", error)
+            }
+        } catch (_: UnsupportedOperationException) {
+            // Fall through to locked non-replacing fallback on filesystems without hard links.
+        } catch (error: IOException) {
+            if (destination.exists()) {
+                removeFile(temporary)
+                return
+            }
+            // Fall through to locked non-replacing fallback if hard links are disallowed by the filesystem.
+        }
+
+        // Caller already holds the per-path process lock and OS file lock.
+        if (destination.exists()) {
+            removeFile(temporary)
+            return
+        }
+        if (!temporary.renameTo(destination)) {
+            if (destination.exists()) {
+                removeFile(temporary)
+                return
+            }
+            throw IOException("Could not publish seed database without replacement")
         }
     }
 

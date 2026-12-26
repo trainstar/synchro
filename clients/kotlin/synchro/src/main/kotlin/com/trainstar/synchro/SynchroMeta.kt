@@ -20,8 +20,29 @@ enum class MetaKey(val key: String) {
     SNAPSHOT_COMPLETE("snapshot_complete"),
     SYNC_LOCK("sync_lock"),
     OUTSTANDING_CONNECT_ATTEMPT("outstanding_connect_attempt"),
-    SERVER_CAPABILITIES("server_capabilities")
+    SERVER_CAPABILITIES("server_capabilities"),
+    INTEGRITY_EPOCH("integrity_epoch"),
+    ACCOUNT_ID("account_id"),
+    SERVER_IDENTITY("server_identity")
 }
+
+internal data class LocalScopeVerification(
+    val scopeID: String,
+    val verifiedEpoch: Long,
+    val verifiedSchemaHash: String,
+    val verifiedClientGeneration: Long,
+    val verifiedScopeGeneration: Long,
+    val verifiedChecksum: String,
+    val lastFullAuditAtMs: Long,
+)
+
+internal data class LocalScopeRetryState(
+    val scopeID: String,
+    val failureKind: String,
+    val consecutiveRestarts: Int,
+    val nextRetryAtMs: Long,
+    val lastProgressCursor: String?,
+)
 
 data class LocalScopeState(
     val scopeID: String,
@@ -430,6 +451,7 @@ internal object SynchroMeta {
             generation = nextGeneration,
             localChecksum = ""
         )
+        deleteScopeVerification(db, scopeId)
         return nextGeneration
     }
 
@@ -460,23 +482,170 @@ internal object SynchroMeta {
     @JvmSynthetic
     internal fun deleteScope(db: SQLiteDatabase, scopeId: String) {
         db.execSQL("DELETE FROM _synchro_scopes WHERE scope_id = ?", arrayOf(scopeId))
+        deleteScopeVerification(db, scopeId)
+        deleteScopeRetryState(db, scopeId)
     }
 
     @JvmSynthetic
     internal fun clearAllScopes(db: SQLiteDatabase) {
         db.execSQL("DELETE FROM _synchro_scopes")
+        clearAllScopeVerifications(db)
+        clearAllScopeRetryStates(db)
     }
 
     @JvmSynthetic
     internal fun invalidateAllScopes(db: SQLiteDatabase) {
         db.execSQL("UPDATE _synchro_scopes SET cursor = NULL, checksum = NULL, generation = 0, local_checksum = ''")
         clearAllScopeRows(db)
+        clearAllScopeVerifications(db)
+        clearAllScopeRetryStates(db)
     }
 
     @JvmSynthetic
     internal fun clearAllScopeRows(db: SQLiteDatabase) {
         executeScopeRowUpdate(db, "DELETE FROM _synchro_scope_rows")
         db.execSQL("UPDATE _synchro_scopes SET local_checksum = ''")
+        clearAllScopeVerifications(db)
+    }
+
+    // MARK: - Verified Digest Cache & Scope Retry State
+
+    /**
+     * Returns 0 when the singleton integrity state row is missing so callers
+     * always treat missing metadata as unverified and force full recomputation.
+     */
+    fun getIntegrityEpoch(db: SQLiteDatabase): Long {
+        db.rawQuery(
+            "SELECT integrity_epoch FROM _synchro_integrity_state WHERE singleton = 1",
+            null,
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+        }
+    }
+
+    @JvmSynthetic
+    internal fun bumpIntegrityEpoch(db: SQLiteDatabase): Long {
+        val next = getIntegrityEpoch(db) + 1L
+        executeUpsert(
+            db,
+            table = "_synchro_integrity_state",
+            keyColumns = listOf("singleton"),
+            keyValues = listOf(1L),
+            dataColumns = listOf("integrity_epoch"),
+            dataValues = listOf(next),
+        )
+        return next
+    }
+
+    fun getScopeVerification(db: SQLiteDatabase, scopeId: String): LocalScopeVerification? {
+        db.rawQuery(
+            """
+            SELECT scope_id, verified_epoch, verified_schema_hash, verified_client_generation,
+                   verified_scope_generation, verified_checksum, last_full_audit_at_ms
+            FROM _synchro_scope_verification
+            WHERE scope_id = ?
+            """.trimIndent(),
+            arrayOf(scopeId),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return LocalScopeVerification(
+                scopeID = cursor.getString(0),
+                verifiedEpoch = cursor.getLong(1),
+                verifiedSchemaHash = cursor.getString(2),
+                verifiedClientGeneration = cursor.getLong(3),
+                verifiedScopeGeneration = cursor.getLong(4),
+                verifiedChecksum = cursor.getString(5),
+                lastFullAuditAtMs = cursor.getLong(6),
+            )
+        }
+    }
+
+    @JvmSynthetic
+    internal fun upsertScopeVerification(db: SQLiteDatabase, verification: LocalScopeVerification) {
+        executeUpsert(
+            db,
+            table = "_synchro_scope_verification",
+            keyColumns = listOf("scope_id"),
+            keyValues = listOf(verification.scopeID),
+            dataColumns = listOf(
+                "verified_epoch",
+                "verified_schema_hash",
+                "verified_client_generation",
+                "verified_scope_generation",
+                "verified_checksum",
+                "last_full_audit_at_ms",
+            ),
+            dataValues = listOf(
+                verification.verifiedEpoch,
+                verification.verifiedSchemaHash,
+                verification.verifiedClientGeneration,
+                verification.verifiedScopeGeneration,
+                verification.verifiedChecksum,
+                verification.lastFullAuditAtMs,
+            ),
+        )
+    }
+
+    @JvmSynthetic
+    internal fun deleteScopeVerification(db: SQLiteDatabase, scopeId: String) {
+        db.execSQL("DELETE FROM _synchro_scope_verification WHERE scope_id = ?", arrayOf(scopeId))
+    }
+
+    @JvmSynthetic
+    internal fun clearAllScopeVerifications(db: SQLiteDatabase) {
+        db.execSQL("DELETE FROM _synchro_scope_verification")
+    }
+
+    fun getScopeRetryState(db: SQLiteDatabase, scopeId: String): LocalScopeRetryState? {
+        db.rawQuery(
+            """
+            SELECT scope_id, failure_kind, consecutive_restarts, next_retry_at_ms, last_progress_cursor
+            FROM _synchro_scope_retry_state
+            WHERE scope_id = ?
+            """.trimIndent(),
+            arrayOf(scopeId),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return LocalScopeRetryState(
+                scopeID = cursor.getString(0),
+                failureKind = cursor.getString(1),
+                consecutiveRestarts = cursor.getInt(2),
+                nextRetryAtMs = cursor.getLong(3),
+                lastProgressCursor = if (cursor.isNull(4)) null else cursor.getString(4),
+            )
+        }
+    }
+
+    @JvmSynthetic
+    internal fun upsertScopeRetryState(db: SQLiteDatabase, state: LocalScopeRetryState) {
+        executeUpsert(
+            db,
+            table = "_synchro_scope_retry_state",
+            keyColumns = listOf("scope_id"),
+            keyValues = listOf(state.scopeID),
+            dataColumns = listOf(
+                "failure_kind",
+                "consecutive_restarts",
+                "next_retry_at_ms",
+                "last_progress_cursor",
+            ),
+            dataValues = listOf(
+                state.failureKind,
+                state.consecutiveRestarts,
+                state.nextRetryAtMs,
+                state.lastProgressCursor,
+            ),
+        )
+    }
+
+    @JvmSynthetic
+    internal fun deleteScopeRetryState(db: SQLiteDatabase, scopeId: String) {
+        db.execSQL("DELETE FROM _synchro_scope_retry_state WHERE scope_id = ?", arrayOf(scopeId))
+    }
+
+    @JvmSynthetic
+    internal fun clearAllScopeRetryStates(db: SQLiteDatabase) {
+        db.execSQL("DELETE FROM _synchro_scope_retry_state")
     }
 
     // MARK: - Rejected Mutations
@@ -615,6 +784,7 @@ internal object SynchroMeta {
         // The upsert reports one logical row change, and the recorder
         // accumulates, so the count is recorded once rather than per statement.
         ProvenanceMaintenanceWork.record(db, changed)
+        bumpIntegrityEpoch(db)
     }
 
     @JvmSynthetic
@@ -624,6 +794,7 @@ internal object SynchroMeta {
             "DELETE FROM _synchro_scope_rows WHERE scope_id = ? AND table_name = ? AND record_id = ?",
             arrayOf(scopeId, tableName, recordId),
         )
+        bumpIntegrityEpoch(db)
     }
 
     @JvmSynthetic
@@ -647,6 +818,7 @@ internal object SynchroMeta {
             if (changed != 1) {
                 throw SynchroError.InvalidResponse("scope row disappeared during schema activation")
             }
+            bumpIntegrityEpoch(db)
         } finally {
             statement.close()
         }
@@ -655,6 +827,7 @@ internal object SynchroMeta {
     @JvmSynthetic
     internal fun deleteScopeRows(db: SQLiteDatabase, scopeId: String) {
         executeScopeRowUpdate(db, "DELETE FROM _synchro_scope_rows WHERE scope_id = ?", arrayOf(scopeId))
+        bumpIntegrityEpoch(db)
     }
 
     fun getScopeRows(db: SQLiteDatabase, scopeId: String): List<Pair<String, String>> {
@@ -715,6 +888,7 @@ internal object SynchroMeta {
             "DELETE FROM _synchro_scope_rows WHERE scope_id = ? AND generation <> ?",
             arrayOf<Any?>(scopeId, generation),
         )
+        bumpIntegrityEpoch(db)
     }
 
     private fun executeScopeRowUpdate(

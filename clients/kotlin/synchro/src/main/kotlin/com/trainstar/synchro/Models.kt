@@ -37,6 +37,15 @@ data class SchemaResponse(
 
 // MARK: - SDK Types
 
+/** Indexed lifecycle counts for pending and retained local mutations. */
+data class PendingChangeSummary(
+    val unresolved: Int,
+    val sendable: Int,
+    val sealed: Int,
+    val blocked: Int,
+    val terminal: Int,
+)
+
 /** The exact protocol 3 native-client lifecycle vocabulary. */
 enum class SyncLifecycleState(val wireName: String) {
     UNINITIALIZED("uninitialized"),

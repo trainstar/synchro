@@ -27,6 +27,7 @@ internal class SyncEngine(
     private val pullProcessor: PullProcessor,
     private val pushProcessor: PushProcessor,
     private val managedDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val liveEventsOkHttpClient: okhttp3.OkHttpClient? = null,
 ) {
     private data class ConnectExecution(
         val response: ConnectResponse,
@@ -59,6 +60,20 @@ internal class SyncEngine(
     private var pendingObserver: Cancellable? = null
     private val ownedCycleJobs = linkedSetOf<Job>()
     private var retryWakeups: Channel<RetryWakeup>? = null
+    private enum class LiveWakeupReason {
+        HINT,
+        DISCONNECTED,
+    }
+
+    private var liveEventsClient: LiveEventsClient? = null
+    private var activeLiveClientId: Long = 0L
+    private var liveHintWakeups: Channel<LiveWakeupReason>? = null
+    @Volatile
+    private var liveHintDirty: Boolean = false
+    @Volatile
+    private var liveStreamConnected: Boolean = false
+    @Volatile
+    private var lastCompactionAtMs: Long = 0L
 
     @Volatile
     private var currentStatus: SyncStatus = SyncStatus.Uninitialized
@@ -207,6 +222,7 @@ internal class SyncEngine(
             // Create a fresh scope
             val createdScope = CoroutineScope(SupervisorJob() + managedDispatcher)
             val createdRetryWakeups = Channel<RetryWakeup>(Channel.CONFLATED)
+            val createdLiveHintWakeups = Channel<LiveWakeupReason>(Channel.CONFLATED)
 
             // Clear any stale sync lock from a previous crash.
             // If the process was killed while sync_lock was set, CDC triggers
@@ -225,6 +241,7 @@ internal class SyncEngine(
                 }
                 scope = createdScope
                 retryWakeups = createdRetryWakeups
+                liveHintWakeups = createdLiveHintWakeups
                 syncJob = createdScope.launch {
                     runManagedLoop(startupGate, options, generation, schemaReset, createdRetryWakeups, recoveredMigration)
                 }.also { job ->
@@ -264,6 +281,7 @@ internal class SyncEngine(
         val drained: CompletableDeferred<Unit>?
         val publication: CompletableDeferred<Unit>
         val publishStopped: Boolean
+        val liveClientToStop: LiveEventsClient?
         synchronized(lifecycleLock) {
             if (permanent) shutdownRequested = true
             if (shutdownInProgress) {
@@ -271,14 +289,20 @@ internal class SyncEngine(
                 drained = if (activeOperations == 0) null else operationsDrained
                 publication = stoppedPublished
                 publishStopped = false
+                liveClientToStop = null
             } else if (currentStatus.state == SyncLifecycleState.STOPPED && !started.get()) {
                 jobs = emptyList()
                 drained = null
                 publication = stoppedPublished
                 publishStopped = false
+                liveClientToStop = null
             } else {
                 shutdownInProgress = true
                 explicitStopRequested = true
+                liveClientToStop = liveEventsClient
+                liveEventsClient = null
+                liveStreamConnected = false
+                liveHintDirty = false
                 jobs = (listOfNotNull(syncJob, debounceJob) + ownedCycleJobs).distinct()
                 drained = if (activeOperations == 0) null else operationsDrained
                 publication = CompletableDeferred()
@@ -287,6 +311,7 @@ internal class SyncEngine(
                 publishStopped = true
             }
         }
+        liveClientToStop?.stopAndJoin()
         jobs.forEach(Job::cancel)
         drained?.await()
         jobs.forEach { job ->
@@ -319,6 +344,10 @@ internal class SyncEngine(
         pendingObserver?.cancel()
         pendingObserver = null
         retryWakeups = null
+        liveHintWakeups = null
+        liveEventsClient = null
+        liveStreamConnected = false
+        liveHintDirty = false
         scope?.cancel()
         scope = null
         ownedCycleJobs.clear()
@@ -427,16 +456,85 @@ internal class SyncEngine(
             }
         }
         immediateCycle?.invokeOnCompletion { /* Engine-owned work retains all failure handling. */ }
+        maybeStartLiveEvents()
     }
 
     /** Backgrounding prevents new automatic cycles. Durable work remains intact. */
     fun onApplicationBackground() {
         database.requireOutsideApplicationTransaction("onApplicationBackground")
+        val clientToStop: LiveEventsClient?
         synchronized(lifecycleLock) {
             appInForeground = false
             debounceJob?.cancel()
             debounceJob = null
+            clientToStop = liveEventsClient
+            liveEventsClient = null
+            activeLiveClientId += 1L
+            liveStreamConnected = false
         }
+        clientToStop?.stopAsync()
+    }
+
+    private fun hasLiveEventsCapability(): Boolean {
+        val caps = database.readTransaction { db ->
+            SynchroMeta.effectiveServerCapabilities(db, config.serverCapabilities)
+        }
+        return caps?.contains("live_events_v1") == true
+    }
+
+    private fun maybeStartLiveEvents() {
+        val http = liveEventsOkHttpClient ?: return
+        if (!config.liveSyncEnabled || config.syncInterval <= 0.0) return
+        if (!hasLiveEventsCapability()) return
+        val parentScope: CoroutineScope
+        val newClient: LiveEventsClient
+        synchronized(lifecycleLock) {
+            if (!appInForeground || explicitStopRequested || shutdownRequested || shutdownInProgress ||
+                !started.get() || !connectionReady || liveEventsClient != null
+            ) {
+                return
+            }
+            parentScope = scope ?: return
+            val clientId = ++activeLiveClientId
+            newClient = LiveEventsClient(
+                serverURL = config.serverURL,
+                appVersion = config.appVersion,
+                clientID = config.clientID,
+                clientGenerationProvider = { clientGeneration },
+                authProvider = config.authProvider,
+                baseOkHttpClient = http,
+                onHint = { hint ->
+                    if (hint == LiveEventHint.READY || hint == LiveEventHint.INVALIDATE) {
+                        synchronized(lifecycleLock) {
+                            if (activeLiveClientId != clientId || liveEventsClient == null) return@synchronized
+                            liveHintDirty = true
+                            liveHintWakeups?.trySend(LiveWakeupReason.HINT)
+                        }
+                    }
+                },
+                onGenerationExpired = {
+                    synchronized(lifecycleLock) {
+                        if (activeLiveClientId != clientId || liveEventsClient == null) return@synchronized
+                        liveEventsClient = null
+                        liveStreamConnected = false
+                        liveHintDirty = true
+                        liveHintWakeups?.trySend(LiveWakeupReason.HINT)
+                    }
+                },
+                onConnectionStateChanged = { connected ->
+                    synchronized(lifecycleLock) {
+                        if (activeLiveClientId != clientId || liveEventsClient == null) return@synchronized
+                        val wasConnected = liveStreamConnected
+                        liveStreamConnected = connected
+                        if (wasConnected && !connected) {
+                            liveHintWakeups?.trySend(LiveWakeupReason.DISCONNECTED)
+                        }
+                    }
+                },
+            )
+            liveEventsClient = newClient
+        }
+        newClient.start(parentScope)
     }
 
     // MARK: - Sync Loop
@@ -479,13 +577,51 @@ internal class SyncEngine(
         }
     }
 
+    private fun drainLiveHintChannel() {
+        val channel = liveHintWakeups ?: return
+        while (channel.tryReceive().isSuccess) {
+            // Drain coalesced wakeup tokens already consumed by the dirty flag.
+        }
+    }
+
     private suspend fun awaitLoopWakeup(retryWakeups: ReceiveChannel<RetryWakeup>): ScheduledLoopWork {
-        val wakeup = if (config.syncInterval == 0.0) {
+        if (liveHintDirty && DurableBackoffStore.load(database) == null) {
+            liveHintDirty = false
+            drainLiveHintChannel()
+            return ScheduledLoopWork(null, shouldRun = true)
+        }
+        val effectiveIntervalSeconds = if (liveStreamConnected && config.liveSafetyPollInterval > 0.0) {
+            val jitter = 0.8 + (retryTiming.jitterFraction().coerceIn(0.0, 1.0) * 0.4)
+            config.liveSafetyPollInterval * jitter
+        } else {
+            config.syncInterval
+        }
+        val hintChannel = liveHintWakeups
+        val wakeup = if (effectiveIntervalSeconds == 0.0) {
             retryWakeups.receive()
         } else {
-            withTimeoutOrNull((config.syncInterval * 1000).toLong().coerceAtLeast(1L)) {
-                retryWakeups.receive()
-            } ?: return ScheduledLoopWork(DurableBackoffStore.load(database), shouldRun = true)
+            val timeoutMs = (effectiveIntervalSeconds * 1000.0).toLong().coerceAtLeast(1L)
+            val result = withTimeoutOrNull(timeoutMs) {
+                kotlinx.coroutines.selects.select<Any> {
+                    retryWakeups.onReceive { it }
+                    if (hintChannel != null) {
+                        hintChannel.onReceive { it }
+                    }
+                }
+            }
+            when (result) {
+                null -> return ScheduledLoopWork(DurableBackoffStore.load(database), shouldRun = true)
+                LiveWakeupReason.HINT -> {
+                    liveHintDirty = false
+                    return ScheduledLoopWork(DurableBackoffStore.load(database), shouldRun = true)
+                }
+                LiveWakeupReason.DISCONNECTED -> {
+                    // Stream disconnected: re-enter awaitLoopWakeup to arm the normal syncInterval.
+                    return ScheduledLoopWork(null, shouldRun = false)
+                }
+                is RetryWakeup -> result
+                else -> return ScheduledLoopWork(null, shouldRun = false)
+            }
         }
         if (!isCurrentLifecycleGeneration(wakeup.generation)) {
             return ScheduledLoopWork(null, shouldRun = false)
@@ -581,6 +717,7 @@ internal class SyncEngine(
                 runSyncCycleWithRetry(replayCycleBackoff, recoverStoredBackoff = false)
                 replayCycleBackoff = null
                 startPendingObserver()
+                maybeStartLiveEvents()
 
                 if (!gateResolved) {
                     startupGate.complete(Unit)
@@ -831,8 +968,27 @@ internal class SyncEngine(
                 return
             }
             schemaManager.completeMigrationIfReady()
+            maybeCompactIdleHistory()
             transitionTo(SyncStatus.Ready)
+            if (liveHintDirty && DurableBackoffStore.load(database) == null) {
+                liveHintDirty = false
+                drainLiveHintChannel()
+                continue
+            }
             return
+        }
+    }
+
+    private fun maybeCompactIdleHistory() {
+        val nowMs = retryTiming.currentTimeMillis()
+        if (nowMs - lastCompactionAtMs < COMPACTION_MIN_INTERVAL_MS) return
+        lastCompactionAtMs = nowMs
+        try {
+            database.writeTransaction { db ->
+                LedgerCompactor.compactEligibleHistory(db, nowMs = nowMs)
+            }
+        } catch (_: Throwable) {
+            // Compaction is bounded maintenance and must never fail a completed sync cycle.
         }
     }
 
@@ -1095,13 +1251,13 @@ internal class SyncEngine(
                 )
                 return
             } catch (_: ScopeChecksumMismatchException) {
-                attempt = restartScopeRebuild(scopeId)
+                attempt = handleBoundedRebuildRestart(scopeId, "checksum_mismatch", attempt.cursor) ?: return
                 nextReplayRequestJSON = null
             } catch (e: RebuildRestartRequiredException) {
                 if (e.scopeID != scopeId) {
                     throw SynchroError.InvalidResponse("rebuild restart response targets an unexpected scope")
                 }
-                attempt = restartScopeRebuild(scopeId)
+                attempt = handleBoundedRebuildRestart(scopeId, "rebuild_restart_required", attempt.cursor) ?: return
                 nextReplayRequestJSON = null
             } catch (e: SynchroError.ServerError) {
                 if (e.status == 400 && attempt.cursor == null) {
@@ -1154,6 +1310,50 @@ internal class SyncEngine(
         }
     }
 
+    private suspend fun handleBoundedRebuildRestart(
+        scopeId: String,
+        failureKind: String,
+        currentProgressCursor: String?,
+    ): LocalRebuildAttempt? {
+        val nowMs = retryTiming.currentTimeMillis()
+        val state = database.writeTransaction { db ->
+            val previous = SynchroMeta.getScopeRetryState(db, scopeId)
+            val consecutive = (previous?.consecutiveRestarts ?: 0) + 1
+            val shift = (consecutive - 1).coerceIn(0, 6)
+            val delayMs = (250L * (1L shl shift)).coerceAtMost(16_000L)
+            val nextRetryAtMs = maxOf(nowMs + delayMs, previous?.nextRetryAtMs ?: 0L)
+            val next = LocalScopeRetryState(
+                scopeID = scopeId,
+                failureKind = failureKind,
+                consecutiveRestarts = consecutive,
+                nextRetryAtMs = nextRetryAtMs,
+                lastProgressCursor = currentProgressCursor ?: previous?.lastProgressCursor,
+            )
+            SynchroMeta.upsertScopeRetryState(db, next)
+            next
+        }
+        if (state.consecutiveRestarts > MAX_CONSECUTIVE_REBUILD_RESTARTS) {
+            throw SynchroError.InvalidResponse(
+                "scope $scopeId exceeded bounded rebuild restart limit after $failureKind"
+            )
+        }
+        if (state.consecutiveRestarts >= 2) {
+            val revoked = try {
+                reconcileRevokedScopeDuringRebuild(scopeId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+            if (revoked) return null
+        }
+        val remainingMs = (state.nextRetryAtMs - retryTiming.currentTimeMillis()).coerceAtLeast(0L)
+        if (remainingMs > 0L) {
+            delay(remainingMs)
+        }
+        return restartScopeRebuild(scopeId)
+    }
+
     private fun restartScopeRebuild(scopeId: String): LocalRebuildAttempt =
         pullProcessor.restartScopeRebuild(
             scopeId,
@@ -1162,6 +1362,11 @@ internal class SyncEngine(
             schemaHash,
             config.effectivePullPageSize,
         )
+
+    private companion object {
+        const val MAX_CONSECUTIVE_REBUILD_RESTARTS = 3
+        const val COMPACTION_MIN_INTERVAL_MS = 60L * 60L * 1000L
+    }
 
     // MARK: - Bootstrap
 

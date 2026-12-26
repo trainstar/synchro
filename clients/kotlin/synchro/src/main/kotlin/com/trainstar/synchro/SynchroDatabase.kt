@@ -5,10 +5,13 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.database.sqlite.SQLiteCursor
+import android.os.Build
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import java.util.UUID
@@ -116,6 +119,9 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
 
     val path: String = dbPath
     private val changeNotifier = ChangeNotifier()
+    private val observerExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "synchro-query-observer").apply { isDaemon = true }
+    }
     private val writeOwnership = ReentrantLock(true)
     private val applicationTransactionDepth = ThreadLocal<Int>()
     private val provenanceMaintenanceCursor = AtomicLong()
@@ -135,7 +141,13 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         writableDatabase.enableWriteAheadLogging()
     }
 
-    internal fun close() = helper.close()
+    internal fun close() {
+        observerExecutor.shutdownNow()
+        val resolvedPath = runCatching { writableDatabase.path }.getOrNull()
+        ApplicationWriteGuard.invalidateCache(path)
+        resolvedPath?.let { ApplicationWriteGuard.invalidateCache(it) }
+        helper.close()
+    }
 
     internal fun provenanceMaintenanceWorkCursor(): Long = provenanceMaintenanceCursor.get()
 
@@ -186,6 +198,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         createBackoffTable(db)
         createClientStateTable(db)
         createMigrationJournalTable(db)
+        createScopeVerificationAndRetryTables(db)
     }
 
     private fun upgradeDatabase(db: SQLiteDatabase, oldVersion: Int) {
@@ -241,6 +254,45 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
             migratePendingDiscardedResolution(db)
             migrateCaptureTriggers(db)
         }
+        if (oldVersion < 17) {
+            createScopeVerificationAndRetryTables(db)
+        }
+    }
+
+    private fun createScopeVerificationAndRetryTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS _synchro_integrity_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                integrity_epoch INTEGER NOT NULL DEFAULT 1
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("INSERT OR IGNORE INTO _synchro_integrity_state (singleton, integrity_epoch) VALUES (1, 1)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS _synchro_scope_verification (
+                scope_id TEXT PRIMARY KEY,
+                verified_epoch INTEGER NOT NULL,
+                verified_schema_hash TEXT NOT NULL,
+                verified_client_generation INTEGER NOT NULL,
+                verified_scope_generation INTEGER NOT NULL,
+                verified_checksum TEXT NOT NULL,
+                last_full_audit_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS _synchro_scope_retry_state (
+                scope_id TEXT PRIMARY KEY,
+                failure_kind TEXT NOT NULL,
+                consecutive_restarts INTEGER NOT NULL,
+                next_retry_at_ms INTEGER NOT NULL,
+                last_progress_cursor TEXT
+            )
+            """.trimIndent(),
+        )
     }
 
     private fun createScopeTables(db: SQLiteDatabase) {
@@ -943,9 +995,22 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
     companion object {
         /** Kotlin-only internal construction keeps the raw helper out of the AAR API. */
         @JvmSynthetic
-        internal fun open(context: Context, dbPath: String): SynchroDatabase = SynchroDatabase(context, dbPath)
+        internal fun open(context: Context, dbPath: String): SynchroDatabase {
+            if (dbPath == ":memory:") {
+                return SynchroDatabase(context, dbPath)
+            }
+            val destination = context.getDatabasePath(dbPath)
+            return SeedDatabaseInstaller.withDatabasePathLock(destination) {
+                SynchroDatabase(context, dbPath)
+            }
+        }
 
-        internal const val DATABASE_VERSION: Int = 16
+        internal const val DATABASE_VERSION: Int = 17
+
+        internal fun currentDataVersion(db: SQLiteDatabase): Long =
+            db.rawQuery("PRAGMA data_version", null).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else -1L
+            }
 
         internal fun recordTableChange(db: SQLiteDatabase, tableName: String) {
             TableChangeWork.record(db, tableName)
@@ -1005,6 +1070,9 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                 try {
                     val value = block(transaction)
                     changedTables = transaction.changedTables()
+                    if (changedTables.isNotEmpty()) {
+                        SynchroMeta.bumpIntegrityEpoch(db)
+                    }
                     value
                 } finally {
                     transaction.invalidate()
@@ -1052,6 +1120,9 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                     )
                     val value = block(transaction)
                     changedTables = transaction.changedTables()
+                    if (changedTables.isNotEmpty()) {
+                        SynchroMeta.bumpIntegrityEpoch(db)
+                    }
                     value
                 } finally {
                     transaction.invalidate()
@@ -1189,7 +1260,11 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
 
     internal fun <T> readTransaction(block: (SQLiteDatabase) -> T): T {
         val db = readableDatabase
-        db.beginTransaction()
+        if (Build.VERSION.SDK_INT >= 35) {
+            db.beginTransactionReadOnly()
+        } else {
+            db.beginTransactionNonExclusive()
+        }
         try {
             val result = block(db)
             db.setTransactionSuccessful()
@@ -1337,46 +1412,103 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         var delivering = true
         var pendingRefresh = false
         var cancelled = false
+        var lastDelivered: List<Row>? = null
 
-        fun drainDeliveries() {
-            var released = false
-            try {
-                while (true) {
-                    val rows = query(sql, params)
-                    val stillActive = synchronized(stateLock) {
-                        if (cancelled) {
-                            delivering = false
-                            released = true
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    if (!stillActive) return
-                    callback(rows)
-                    val shouldContinue = synchronized(stateLock) {
-                        if (!cancelled && pendingRefresh) {
-                            pendingRefresh = false
-                            true
-                        } else {
-                            delivering = false
-                            released = true
-                            false
-                        }
-                    }
-                    if (!shouldContinue) return
+        fun deliverInitial() {
+            val rows = query(sql, params)
+            val shouldDeliver = synchronized(stateLock) {
+                if (cancelled) {
+                    delivering = false
+                    false
+                } else {
+                    lastDelivered = snapshotRows(rows)
+                    true
                 }
-            } finally {
-                if (!released) {
-                    synchronized(stateLock) {
+            }
+            if (!shouldDeliver) return
+            callback(rows)
+        }
+
+        lateinit var scheduleAsyncDrain: () -> Unit
+
+        fun drainOneAsyncDelivery() {
+            val isCancelled = synchronized(stateLock) {
+                if (cancelled) {
+                    delivering = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (isCancelled) return
+
+            val rows = try {
+                query(sql, params)
+            } catch (_: Throwable) {
+                val shouldRetry = synchronized(stateLock) {
+                    if (!cancelled && pendingRefresh) {
+                        pendingRefresh = false
+                        true
+                    } else {
                         delivering = false
+                        false
                     }
+                }
+                if (shouldRetry) {
+                    scheduleAsyncDrain()
+                }
+                return
+            }
+
+            val shouldDeliver = synchronized(stateLock) {
+                if (cancelled) {
+                    delivering = false
+                    false
+                } else if (lastDelivered != null && rowsEqual(lastDelivered!!, rows)) {
+                    false
+                } else {
+                    lastDelivered = snapshotRows(rows)
+                    true
+                }
+            }
+            if (shouldDeliver) {
+                try {
+                    callback(rows)
+                } catch (_: Throwable) {
+                    // Isolate observer callback exceptions from writer and other observers.
+                }
+            }
+
+            // Re-submit follow-up refresh onto the executor so a busy observer
+            // never starves other observers sharing the executor thread.
+            val shouldResubmit = synchronized(stateLock) {
+                if (!cancelled && pendingRefresh) {
+                    pendingRefresh = false
+                    true
+                } else {
+                    delivering = false
+                    false
+                }
+            }
+            if (shouldResubmit) {
+                scheduleAsyncDrain()
+            }
+        }
+
+        scheduleAsyncDrain = {
+            if (observerExecutor.isShutdown) {
+                synchronized(stateLock) { delivering = false }
+            } else {
+                try {
+                    observerExecutor.execute { drainOneAsyncDelivery() }
+                } catch (_: Throwable) {
+                    synchronized(stateLock) { delivering = false }
                 }
             }
         }
 
         val subscription = changeNotifier.onChange(tables) {
-            val shouldDrain = synchronized(stateLock) {
+            val shouldSchedule = synchronized(stateLock) {
                 if (cancelled) {
                     false
                 } else if (delivering) {
@@ -1387,15 +1519,27 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                     true
                 }
             }
-            if (shouldDrain) {
-                drainDeliveries()
+            if (shouldSchedule) {
+                scheduleAsyncDrain()
             }
         }
 
         try {
-            drainDeliveries()
+            deliverInitial()
+            val needsFollowup = synchronized(stateLock) {
+                if (!cancelled && pendingRefresh) {
+                    pendingRefresh = false
+                    true
+                } else {
+                    delivering = false
+                    false
+                }
+            }
+            if (needsFollowup) {
+                scheduleAsyncDrain()
+            }
         } catch (error: Throwable) {
-            synchronized(stateLock) { cancelled = true }
+            synchronized(stateLock) { cancelled = true; delivering = false }
             subscription.cancel()
             throw error
         }
@@ -1404,6 +1548,35 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
             synchronized(stateLock) { cancelled = true }
             subscription.cancel()
         }
+    }
+
+    private fun snapshotRows(rows: List<Row>): List<Row> =
+        rows.map { row ->
+            row.mapValues { (_, value) ->
+                if (value is ByteArray) value.copyOf() else value
+            }
+        }
+
+    private fun rowsEqual(left: List<Row>, right: List<Row>): Boolean {
+        if (left.size != right.size) return false
+        for (i in left.indices) {
+            val l = left[i]
+            val r = right[i]
+            if (l.size != r.size) return false
+            for ((k, lv) in l) {
+                if (!r.containsKey(k)) return false
+                if (!sqliteValuesEqual(lv, r[k])) return false
+            }
+        }
+        return true
+    }
+
+    private fun sqliteValuesEqual(left: Any?, right: Any?): Boolean = when {
+        left === right -> true
+        left == null || right == null -> false
+        left is ByteArray && right is ByteArray -> left.contentEquals(right)
+        left is Double && right is Double -> left.toRawBits() == right.toRawBits()
+        else -> left == right
     }
 
     // MARK: - WAL Checkpoint
@@ -1648,12 +1821,41 @@ internal object ApplicationWriteGuard {
         }
     }
 
+    private data class VerifiedTriggerKey(
+        val dbPath: String,
+        val schemaCookie: Long,
+        val schemaHash: String,
+    )
+
+    private val verifiedCache = ConcurrentHashMap<String, VerifiedTriggerKey>()
+
+    internal fun invalidateCache(dbPath: String) {
+        verifiedCache.remove(dbPath)
+    }
+
+    private fun readSchemaCookie(db: SQLiteDatabase): Long =
+        db.rawQuery("PRAGMA schema_version", null).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getLong(0) else -1L
+        }
+
     /**
      * SQLite has no public authorizer on Android. Therefore every trigger in the
      * database is either the exact generated capture trigger or an application
      * write is rejected before SQLite executes it.
+     *
+     * Verified trigger inventories are cached by database path, SQLite schema
+     * cookie, and verified Synchro schema hash so repeated writes do not rescan
+     * sqlite_master when schema state has not changed.
      */
     internal fun requireExactAllowedTriggerSet(db: SQLiteDatabase, syncedTables: List<LocalSchemaTable>) {
+        val dbPath = db.path ?: ""
+        val schemaCookie = readSchemaCookie(db)
+        val schemaHash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH).orEmpty()
+        val cacheKey = VerifiedTriggerKey(dbPath, schemaCookie, schemaHash)
+        if (dbPath.isNotEmpty() && schemaCookie >= 0L && verifiedCache[dbPath] == cacheKey) {
+            return
+        }
+
         val expected = linkedMapOf<String, ExpectedTrigger>()
         syncedTables.forEach { table ->
             SQLiteSchema.expectedCDCTriggerSQL(table).forEach { (name, sql) ->
@@ -1679,6 +1881,7 @@ internal object ApplicationWriteGuard {
             }
         }
         if (actual.keys != expected.keys) {
+            verifiedCache.remove(dbPath)
             throw IllegalStateException("Application writes require the exact Synchro trigger set")
         }
         expected.forEach { (name, required) ->
@@ -1687,8 +1890,12 @@ internal object ApplicationWriteGuard {
                 installed.sql == null ||
                 SQLiteSchema.canonicalDDL(installed.sql) != SQLiteSchema.canonicalDDL(required.sql)
             ) {
+                verifiedCache.remove(dbPath)
                 throw IllegalStateException("Application writes require exact Synchro trigger definitions")
             }
+        }
+        if (dbPath.isNotEmpty() && schemaCookie >= 0L) {
+            verifiedCache[dbPath] = cacheKey
         }
     }
 

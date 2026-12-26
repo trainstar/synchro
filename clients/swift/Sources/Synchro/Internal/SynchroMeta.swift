@@ -14,6 +14,26 @@ enum MetaKey: String {
     case syncLock = "sync_lock"
     case outstandingConnectAttempt = "outstanding_connect_attempt"
     case serverCapabilities = "server_capabilities"
+    case accountID = "account_id"
+    case serverIdentity = "server_identity"
+}
+
+struct LocalScopeVerification: Sendable, Equatable {
+    let scopeID: String
+    let verifiedEpoch: Int64
+    let verifiedSchemaHash: String
+    let verifiedClientGeneration: Int64
+    let verifiedScopeGeneration: Int64
+    let verifiedChecksum: String
+    let lastFullAuditAtMS: Int64
+}
+
+struct LocalScopeRetryState: Sendable, Equatable {
+    let scopeID: String
+    let failureKind: String
+    let consecutiveRestarts: Int
+    let nextRetryAtMS: Int64
+    let lastProgressCursor: String?
 }
 
 struct LocalScopeState: Sendable, Equatable {
@@ -281,6 +301,8 @@ enum SynchroMeta {
             generation: nextGeneration,
             localChecksum: ""
         )
+        try deleteScopeVerification(db, scopeID: scopeID)
+        _ = try bumpIntegrityEpoch(db)
         return nextGeneration
     }
 
@@ -314,20 +336,184 @@ enum SynchroMeta {
 
     static func deleteScope(_ db: GRDB.Database, scopeID: String) throws {
         try db.execute(sql: "DELETE FROM _synchro_scopes WHERE scope_id = ?", arguments: [scopeID])
+        try deleteScopeVerification(db, scopeID: scopeID)
+        try deleteScopeRetryState(db, scopeID: scopeID)
+        _ = try bumpIntegrityEpoch(db)
     }
 
     static func clearAllScopes(_ db: GRDB.Database) throws {
         try db.execute(sql: "DELETE FROM _synchro_scopes")
+        try clearAllScopeVerifications(db)
+        try clearAllScopeRetryStates(db)
+        _ = try bumpIntegrityEpoch(db)
     }
 
     static func invalidateAllScopes(_ db: GRDB.Database) throws {
         try db.execute(sql: "UPDATE _synchro_scopes SET cursor = NULL, checksum = NULL, generation = 0, local_checksum = ''")
         try clearAllScopeRows(db)
+        try clearAllScopeVerifications(db)
     }
 
     static func clearAllScopeRows(_ db: GRDB.Database) throws {
         try db.execute(sql: "DELETE FROM _synchro_scope_rows")
         try db.execute(sql: "UPDATE _synchro_scopes SET local_checksum = ''")
+        try clearAllScopeVerifications(db)
+        try clearAllScopeRetryStates(db)
+        _ = try bumpIntegrityEpoch(db)
+    }
+
+    // MARK: - Verified Digest Cache & Scope Retry State
+
+    /// Returns 0 when the singleton integrity state row is missing so callers
+    /// always treat missing metadata as unverified and force recomputation.
+    static func getIntegrityEpoch(_ db: GRDB.Database) throws -> Int64 {
+        try Int64.fetchOne(
+            db,
+            sql: "SELECT integrity_epoch FROM _synchro_integrity_state WHERE singleton = 1"
+        ) ?? 0
+    }
+
+    @discardableResult
+    static func bumpIntegrityEpoch(_ db: GRDB.Database) throws -> Int64 {
+        let next = try getIntegrityEpoch(db) + 1
+        try db.execute(
+            sql: """
+                INSERT INTO _synchro_integrity_state (singleton, integrity_epoch) VALUES (1, ?)
+                ON CONFLICT (singleton) DO UPDATE SET integrity_epoch = excluded.integrity_epoch
+                """,
+            arguments: [next]
+        )
+        return next
+    }
+
+    static func getScopeVerification(_ db: GRDB.Database, scopeID: String) throws -> LocalScopeVerification? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT scope_id, verified_epoch, verified_schema_hash, verified_client_generation,
+                       verified_scope_generation, verified_checksum, last_full_audit_at_ms
+                FROM _synchro_scope_verification
+                WHERE scope_id = ?
+                """,
+            arguments: [scopeID]
+        ) else {
+            return nil
+        }
+        return LocalScopeVerification(
+            scopeID: row["scope_id"],
+            verifiedEpoch: row["verified_epoch"],
+            verifiedSchemaHash: row["verified_schema_hash"],
+            verifiedClientGeneration: row["verified_client_generation"],
+            verifiedScopeGeneration: row["verified_scope_generation"],
+            verifiedChecksum: row["verified_checksum"],
+            lastFullAuditAtMS: row["last_full_audit_at_ms"]
+        )
+    }
+
+    static func upsertScopeVerification(_ db: GRDB.Database, _ verification: LocalScopeVerification) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO _synchro_scope_verification (
+                    scope_id, verified_epoch, verified_schema_hash, verified_client_generation,
+                    verified_scope_generation, verified_checksum, last_full_audit_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (scope_id) DO UPDATE SET
+                    verified_epoch = excluded.verified_epoch,
+                    verified_schema_hash = excluded.verified_schema_hash,
+                    verified_client_generation = excluded.verified_client_generation,
+                    verified_scope_generation = excluded.verified_scope_generation,
+                    verified_checksum = excluded.verified_checksum,
+                    last_full_audit_at_ms = excluded.last_full_audit_at_ms
+                """,
+            arguments: [
+                verification.scopeID,
+                verification.verifiedEpoch,
+                verification.verifiedSchemaHash,
+                verification.verifiedClientGeneration,
+                verification.verifiedScopeGeneration,
+                verification.verifiedChecksum,
+                verification.lastFullAuditAtMS,
+            ]
+        )
+    }
+
+    static func deleteScopeVerification(_ db: GRDB.Database, scopeID: String) throws {
+        try db.execute(sql: "DELETE FROM _synchro_scope_verification WHERE scope_id = ?", arguments: [scopeID])
+    }
+
+    static func clearAllScopeVerifications(_ db: GRDB.Database) throws {
+        try db.execute(sql: "DELETE FROM _synchro_scope_verification")
+    }
+
+    static func getScopeRetryState(_ db: GRDB.Database, scopeID: String) throws -> LocalScopeRetryState? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT scope_id, failure_kind, consecutive_restarts, next_retry_at_ms, last_progress_cursor
+                FROM _synchro_scope_retry_state
+                WHERE scope_id = ?
+                """,
+            arguments: [scopeID]
+        ) else {
+            return nil
+        }
+        return LocalScopeRetryState(
+            scopeID: row["scope_id"],
+            failureKind: row["failure_kind"],
+            consecutiveRestarts: row["consecutive_restarts"],
+            nextRetryAtMS: row["next_retry_at_ms"],
+            lastProgressCursor: row["last_progress_cursor"]
+        )
+    }
+
+    static func upsertScopeRetryState(_ db: GRDB.Database, _ state: LocalScopeRetryState) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO _synchro_scope_retry_state (
+                    scope_id, failure_kind, consecutive_restarts, next_retry_at_ms, last_progress_cursor
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (scope_id) DO UPDATE SET
+                    failure_kind = excluded.failure_kind,
+                    consecutive_restarts = excluded.consecutive_restarts,
+                    next_retry_at_ms = excluded.next_retry_at_ms,
+                    last_progress_cursor = excluded.last_progress_cursor
+                """,
+            arguments: [
+                state.scopeID,
+                state.failureKind,
+                state.consecutiveRestarts,
+                state.nextRetryAtMS,
+                state.lastProgressCursor,
+            ]
+        )
+    }
+
+    static func deleteScopeRetryState(_ db: GRDB.Database, scopeID: String) throws {
+        try db.execute(sql: "DELETE FROM _synchro_scope_retry_state WHERE scope_id = ?", arguments: [scopeID])
+    }
+
+    static func clearAllScopeRetryStates(_ db: GRDB.Database) throws {
+        try db.execute(sql: "DELETE FROM _synchro_scope_retry_state")
+    }
+
+    /// Persists authoritative row protection independently of inspection history (M05).
+    static func recordTerminalRejectionProtection(
+        _ db: GRDB.Database,
+        mutationID: String,
+        tableName: String,
+        recordID: String
+    ) throws {
+        try db.execute(
+            sql: """
+                INSERT OR IGNORE INTO _synchro_row_protection
+                    (mutation_id, table_name, record_id, operation, local_order)
+                SELECT ?, ?, ?, pending.operation, pending.local_order
+                FROM (SELECT 1) AS _one
+                LEFT JOIN _synchro_pending_changes AS pending
+                  ON pending.mutation_id = ?
+                """,
+            arguments: [mutationID, tableName, recordID, mutationID]
+        )
     }
 
     // MARK: - Rejected Mutations
@@ -391,6 +577,14 @@ enum SynchroMeta {
                 """,
             arguments: [mutationID, tableName, recordID, status, code, message, serverRowJSON, serverVersion, mutationJSON, rejectedJSON, now, now]
         )
+        if status == "rejected_terminal" && serverRowJSON == nil && serverVersion == nil {
+            try recordTerminalRejectionProtection(
+                db,
+                mutationID: mutationID,
+                tableName: tableName,
+                recordID: recordID
+            )
+        }
     }
 
     static func listRejectedMutations(_ db: GRDB.Database) throws -> [LocalRejectedMutation] {
@@ -460,6 +654,7 @@ enum SynchroMeta {
                 """,
             arguments: [scopeID, tableName, recordID, checksum, generation]
         )
+        _ = try bumpIntegrityEpoch(db)
     }
 
     static func deleteScopeRow(_ db: GRDB.Database, scopeID: String, tableName: String, recordID: String) throws {
@@ -467,6 +662,7 @@ enum SynchroMeta {
             sql: "DELETE FROM _synchro_scope_rows WHERE scope_id = ? AND table_name = ? AND record_id = ?",
             arguments: [scopeID, tableName, recordID]
         )
+        _ = try bumpIntegrityEpoch(db)
     }
 
     static func updateScopeRowChecksum(
@@ -483,6 +679,7 @@ enum SynchroMeta {
         guard db.changesCount == 1 else {
             throw SynchroError.invalidResponse(message: "scope row disappeared during schema activation")
         }
+        _ = try bumpIntegrityEpoch(db)
     }
 
     static func deleteScopeRows(_ db: GRDB.Database, scopeID: String) throws {
@@ -490,6 +687,7 @@ enum SynchroMeta {
             sql: "DELETE FROM _synchro_scope_rows WHERE scope_id = ?",
             arguments: [scopeID]
         )
+        _ = try bumpIntegrityEpoch(db)
     }
 
     static func getScopeRowRecordIDs(_ db: GRDB.Database, scopeID: String) throws -> [(tableName: String, recordID: String)] {

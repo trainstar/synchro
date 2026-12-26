@@ -732,6 +732,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 )
             }
             PullProcessor.retirePullBackoffForInvalidatedScopes(db, invalidatedScopes)
+            SynchroMeta.bumpIntegrityEpoch(db)
         }
     }
 
@@ -740,6 +741,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
         db.execSQL("DELETE FROM _synchro_mutation_values")
         db.execSQL("DELETE FROM _synchro_push_batch_members")
         db.execSQL("DELETE FROM _synchro_pending_changes")
+        SynchroMeta.bumpIntegrityEpoch(db)
     }
 
     /** Explicit cleanup for tests and local database reset tools. */
@@ -779,6 +781,38 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             "SELECT COUNT(*) FROM _synchro_pending_changes WHERE lifecycle_state IN ('captured', 'sealed')",
             null,
         ).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+
+    fun pendingChangeSummary(): PendingChangeSummary = database.readTransaction(::pendingChangeSummary)
+
+    internal fun pendingChangeSummary(db: SQLiteDatabase): PendingChangeSummary {
+        var sendable = 0
+        var sealed = 0
+        var blocked = 0
+        var terminal = 0
+        db.rawQuery(
+            "SELECT lifecycle_state, COUNT(*) FROM _synchro_pending_changes GROUP BY lifecycle_state",
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val state = cursor.getString(0)
+                val count = cursor.getInt(1)
+                when (state) {
+                    "captured" -> sendable += count
+                    "sealed" -> sealed += count
+                    "blocked_by_predecessor", "legacy_blocked", "exceeds_push_limit" -> blocked += count
+                    "accepted", "superseded_before_send", "cancelled_before_send", "rejected_terminal" ->
+                        terminal += count
+                }
+            }
+        }
+        return PendingChangeSummary(
+            unresolved = sendable + sealed + blocked,
+            sendable = sendable,
+            sealed = sealed,
+            blocked = blocked,
+            terminal = terminal,
+        )
+    }
 
     private fun queryChanges(db: SQLiteDatabase, sql: String, args: Array<String>): List<PendingChange> {
         val changes = mutableListOf<PendingChange>()

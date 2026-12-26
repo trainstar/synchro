@@ -428,7 +428,14 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                 while (cursor.moveToNext()) {
                     if (cursor.isNull(2)) throw SynchroError.InvalidResponse("schema migration view definition is missing")
                     val sql = cursor.getString(2)
-                    if (cursor.getString(0) == "view") views += cursor.getString(1) to sql else viewTriggers += sql
+                    if (cursor.getString(0) == "view") {
+                        views += cursor.getString(1) to sql
+                    } else {
+                        if (stripSqlCommentsAndStringLiterals(sql).contains("_synchro_", ignoreCase = true)) {
+                            throw IllegalStateException("Application view triggers must not reference Synchro metadata")
+                        }
+                        viewTriggers += sql
+                    }
                 }
             }
             views.forEach { (name, _) -> db.execSQL("DROP VIEW ${SQLiteHelpers.quoteIdentifier(name)}") }
@@ -512,6 +519,8 @@ internal class SchemaManager(private val database: SynchroDatabase) {
         views.forEach { (name, _) ->
             db.rawQuery("SELECT * FROM ${SQLiteHelpers.quoteIdentifier(name)} LIMIT 0", null).use { it.columnCount }
         }
+        SynchroMeta.bumpIntegrityEpoch(db)
+        ApplicationWriteGuard.invalidateCache(db.path ?: "")
     }
 
     /** Explicit reset replaces only materialized synced tables and state. */
@@ -1096,6 +1105,47 @@ internal class SchemaManager(private val database: SynchroDatabase) {
     private companion object {
         const val MIGRATION_JOURNAL_VERSION = 2
         const val MIGRATION_PLAN_VERSION = 2
+
+        fun stripSqlCommentsAndStringLiterals(sql: String): String {
+            val out = StringBuilder(sql.length)
+            var i = 0
+            while (i < sql.length) {
+                val ch = sql[i]
+                if (ch == '\'') {
+                    out.append(' ')
+                    i++
+                    while (i < sql.length) {
+                        if (sql[i] == '\'') {
+                            if (i + 1 < sql.length && sql[i + 1] == '\'') {
+                                i += 2
+                            } else {
+                                i++
+                                break
+                            }
+                        } else {
+                            i++
+                        }
+                    }
+                    continue
+                }
+                if (ch == '-' && i + 1 < sql.length && sql[i + 1] == '-') {
+                    out.append(' ')
+                    i += 2
+                    while (i < sql.length && sql[i] != '\n') i++
+                    continue
+                }
+                if (ch == '/' && i + 1 < sql.length && sql[i + 1] == '*') {
+                    out.append(' ')
+                    i += 2
+                    while (i + 1 < sql.length && !(sql[i] == '*' && sql[i + 1] == '/')) i++
+                    i = if (i + 1 < sql.length) i + 2 else sql.length
+                    continue
+                }
+                out.append(ch)
+                i++
+            }
+            return out.toString()
+        }
 
         val unsignedUTF8Comparator = Comparator<String> { left, right ->
             val leftBytes = left.toByteArray(Charsets.UTF_8)

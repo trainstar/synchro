@@ -1,13 +1,41 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { SynchroClient } from '../SynchroClient';
 import type { AsyncUnsubscribe, Row, SQLiteBindValue } from '../types';
-import type { SynchroError } from '../errors';
+import { mapNativeError, type SynchroError } from '../errors';
 
 interface UseQueryResult {
   data: Row[];
   loading: boolean;
   error: SynchroError | null;
   refresh: () => void;
+}
+
+interface QuerySnapshot {
+  client: SynchroClient;
+  key: string;
+  data: Row[];
+  loading: boolean;
+  error: SynchroError | null;
+}
+
+function serializeBindValue(value: SQLiteBindValue): string {
+  if (value === null) return 'n';
+  if (typeof value === 'boolean') return value ? 'b:1' : 'b:0';
+  if (typeof value === 'number') return `d:${Object.is(value, -0) ? '-0' : String(value)}`;
+  if (typeof value === 'string') return `s:${JSON.stringify(value)}`;
+  if (value.type === 'int64') return `i64:${JSON.stringify(value.value)}`;
+  if (value.type === 'bytes') return `blob:${JSON.stringify(value.base64)}`;
+  return `u:${JSON.stringify(value)}`;
+}
+
+function buildQueryKey(
+  sql: string,
+  params?: readonly SQLiteBindValue[],
+  tables?: readonly string[]
+): string {
+  const encodedParams = params ? params.map(serializeBindValue).join(',') : '';
+  const encodedTables = tables ? tables.map((t) => JSON.stringify(t)).join(',') : '';
+  return `${JSON.stringify(sql)}|p:[${encodedParams}]|t:[${encodedTables}]`;
 }
 
 function arraysEqual(
@@ -58,47 +86,62 @@ export function useQuery(
   params?: SQLiteBindValue[],
   tables?: string[]
 ): UseQueryResult {
-  const [data, setData] = useState<Row[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<SynchroError | null>(null);
-  const refreshCounter = useRef(0);
-  const [, setRefreshTrigger] = useState(0);
   const stableParams = useStableArray(params);
-  const stableTables = useStableArray(tables);
+  const stableTables = useStableArray(tables) as readonly string[] | undefined;
+  const queryKey = buildQueryKey(sql, stableParams, stableTables);
+
+  const [snapshot, setSnapshot] = useState<QuerySnapshot>({
+    client,
+    key: queryKey,
+    data: [],
+    loading: true,
+    error: null,
+  });
+  const operationGen = useRef(0);
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   const refresh = useCallback(() => {
-    refreshCounter.current += 1;
-    setRefreshTrigger(refreshCounter.current);
+    setRefreshTrigger((prev) => prev + 1);
   }, []);
 
   useEffect(() => {
+    const gen = ++operationGen.current;
+    setSnapshot((prev) =>
+      prev.client === client && prev.key === queryKey
+        ? { ...prev, loading: true }
+        : { client, key: queryKey, data: [], loading: true, error: null }
+    );
+
     if (stableTables && stableTables.length > 0) {
-      // Reactive mode: use watch()
-      setLoading(true);
-      let firstResult = true;
       let disposed = false;
       let unsubscribe: AsyncUnsubscribe | null = null;
       client
-        .watch(sql, stableParams, stableTables as string[], (rows) => {
-          if (disposed) return;
-          setData(rows);
-          setError(null);
-          if (firstResult) {
-            setLoading(false);
-            firstResult = false;
-          }
+        .watch(sql, stableParams, [...stableTables], (rows) => {
+          if (disposed || operationGen.current !== gen) return;
+          setSnapshot({
+            client,
+            key: queryKey,
+            data: rows,
+            loading: false,
+            error: null,
+          });
         })
         .then((remove) => {
-          if (disposed) {
+          if (disposed || operationGen.current !== gen) {
             void remove().catch(() => {});
           } else {
             unsubscribe = remove;
           }
         })
-        .catch((err) => {
-          if (!disposed) {
-            setError(err);
-            setLoading(false);
+        .catch((err: unknown) => {
+          if (!disposed && operationGen.current === gen) {
+            setSnapshot({
+              client,
+              key: queryKey,
+              data: [],
+              loading: false,
+              error: mapNativeError(err),
+            });
           }
         });
       return () => {
@@ -108,29 +151,47 @@ export function useQuery(
         }
       };
     } else {
-      // One-shot mode: use query()
       let cancelled = false;
-      setLoading(true);
       client
         .query(sql, stableParams)
         .then((rows) => {
-          if (!cancelled) {
-            setData(rows);
-            setError(null);
-            setLoading(false);
+          if (!cancelled && operationGen.current === gen) {
+            setSnapshot({
+              client,
+              key: queryKey,
+              data: rows,
+              loading: false,
+              error: null,
+            });
           }
         })
-        .catch((err) => {
-          if (!cancelled) {
-            setError(err);
-            setLoading(false);
+        .catch((err: unknown) => {
+          if (!cancelled && operationGen.current === gen) {
+            setSnapshot({
+              client,
+              key: queryKey,
+              data: [],
+              loading: false,
+              error: mapNativeError(err),
+            });
           }
         });
       return () => {
         cancelled = true;
       };
     }
-  }, [client, sql, stableParams, stableTables, refreshCounter.current]);
+  }, [client, sql, stableParams, stableTables, queryKey, refreshTrigger]);
 
-  return { data, loading, error, refresh };
+  // Isolate render state immediately when client or query identity changes so
+  // rows from a previous account or query never flash for a single frame.
+  if (snapshot.client !== client || snapshot.key !== queryKey) {
+    return { data: [], loading: true, error: null, refresh };
+  }
+
+  return {
+    data: snapshot.data,
+    loading: snapshot.loading,
+    error: snapshot.error,
+    refresh,
+  };
 }
