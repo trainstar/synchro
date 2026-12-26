@@ -1,12 +1,21 @@
 diff --git a/extensions/synchro-pg/src/portable_seed.rs b/extensions/synchro-pg/src/portable_seed.rs
 --- a/extensions/synchro-pg/src/portable_seed.rs
 +++ b/extensions/synchro-pg/src/portable_seed.rs
-@@ -462,7 +462,7 @@
+@@ -464,7 +464,7 @@
          })?;
          let mut scopes = Vec::new();
          for row in rows {
 -            if maximum == Some(scopes.len()) {
-+            if maximum == Some(scopes.len()) && false {
++            if maximum.is_some_and(|bound| scopes.len() > bound) {
+                 pgrx::error!("assignment function exceeded its registered scope bound");
+             }
+             let scope_id = row
+@@ -549,7 +549,7 @@
+         })?;
+         let mut scopes = Vec::new();
+         for row in &rows {
+-            if maximum == Some(scopes.len()) {
++            if maximum.is_some_and(|bound| scopes.len() > bound) {
                  pgrx::error!("assignment function exceeded its registered scope bound");
              }
              let scope_id = row

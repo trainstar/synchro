@@ -138,7 +138,7 @@ struct SpillFrame(Vec<u8>);
 impl SpillFrame {
     fn put(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
         if bytes.len() > MAX_SPILL_FRAME_BYTES - self.0.len() {
-            return Err(malformed_spill());
+            return Err(DecodeError::SpillFrameLimitExceeded);
         }
         self.0.extend_from_slice(bytes);
         Ok(())
@@ -1224,6 +1224,7 @@ pub enum DecodeError {
         max_bytes: usize,
         max_records: usize,
     },
+    SpillFrameLimitExceeded,
     SpillIo(String),
 }
 
@@ -1238,6 +1239,10 @@ impl std::fmt::Display for DecodeError {
             } => write!(
                 f,
                 "WAL transaction exceeds the {max_bytes}-byte or {max_records}-record decode limit"
+            ),
+            Self::SpillFrameLimitExceeded => write!(
+                f,
+                "WAL record exceeds the {MAX_SPILL_FRAME_BYTES}-byte spill frame limit"
             ),
             Self::SpillIo(message) => write!(f, "WAL spill storage error: {message}"),
         }
@@ -1538,6 +1543,26 @@ mod tests {
             log.framed_bytes = 4;
             assert!(log.read_all().is_err());
         }
+    }
+
+    #[test]
+    fn oversized_wal_record_exceeds_frame_limit_before_transaction_limit() {
+        let mut decoder = WalDecoder::new();
+        decoder.feed(&relation(7, "public", "items", b'd')).unwrap();
+        decoder.feed(&begin(10, 20, 1)).unwrap();
+        let insert = dml(
+            INSERT_MSG,
+            7,
+            None,
+            Some(&[
+                TupleValue::Text(b"a".to_vec()),
+                TupleValue::Text(vec![b'x'; 33 * 1024 * 1024]),
+            ]),
+        );
+        assert!(matches!(
+            decoder.feed(&insert),
+            Err(DecodeError::SpillFrameLimitExceeded)
+        ));
     }
 
     #[test]

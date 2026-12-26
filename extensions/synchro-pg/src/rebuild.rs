@@ -929,18 +929,9 @@ fn stage_records(
             .map_err(|_| "rebuild staged row count exceeds u64".to_string())?,
     )
     .map_err(|error| format!("initializing rebuild snapshot checksum: {error}"))?;
-    let mut by_identity = staged
-        .iter()
-        .map(|record| (record.row_identity.as_slice(), record.checksum.digest()))
-        .collect::<Vec<_>>();
-    // This sorted index spans the entire snapshot, including page boundaries.
-    by_identity.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    if by_identity.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err("duplicate canonical rebuild identity".into());
-    }
-    for (identity, row_checksum) in by_identity {
+    for record in &staged {
         digest_writer
-            .push(identity, row_checksum)
+            .push(&record.row_identity, record.checksum.digest())
             .map_err(|error| format!("streaming rebuild snapshot checksum: {error}"))?;
     }
     let checksum = digest_writer

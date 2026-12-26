@@ -877,6 +877,218 @@
         .expect("bind test WAL progress");
     }
 
+    // Pair decoded after-images with the fences emitted by the actual source DML.
+    // pg_test runs inside one transaction, so a logical slot cannot see those writes.
+    fn materialize_fenced_images(commit_lsn: u64, images: Vec<TupleImage>) -> Result<(), String> {
+        let xid = Spi::get_one::<String>("SELECT pg_current_xact_id()::text").unwrap().unwrap();
+        let fences = Spi::get_one::<pgrx::JsonB>(
+            "SELECT jsonb_agg(f ORDER BY dml_ordinal) FROM (
+                 SELECT fence_id, dml_ordinal, registration_kind, relation_id, table_id,
+                        physical_schema, physical_relation, physical_relation_oid::bigint,
+                        operation, old_record_id, new_record_id, old_capture_key, new_capture_key,
+                        row_version
+                 FROM synchro.sync_write_fences
+                 WHERE transaction_xid = pg_current_xact_id() AND coverage = 'pending'
+             ) f",
+        ).unwrap().unwrap().0;
+        let fences = fences.as_array().unwrap();
+        assert_eq!(fences.len(), images.len());
+        let mut events = Vec::new();
+        let mut messages = Vec::new();
+        for (index, (fence, image)) in fences.iter().zip(images).enumerate() {
+            events.push(WalEvent {
+                operation: match fence["operation"].as_str().unwrap() {
+                    "insert" => ChangeOperation::Insert,
+                    "update" => ChangeOperation::Update,
+                    other => panic!("unexpected source operation {other}"),
+                },
+                relation: RelationKey::new(
+                    fence["physical_schema"].as_str().unwrap(),
+                    fence["physical_relation"].as_str().unwrap(),
+                    fence["physical_relation_oid"].as_u64().unwrap() as u32,
+                ),
+                event_ordinal: index as u64,
+                before: None,
+                after: Some(image),
+            });
+            messages.push(WalLogicalMessage {
+                prefix: "synchro_fence".into(),
+                content: serde_json::to_vec(fence).unwrap(),
+                message_lsn: commit_lsn,
+                event_boundary: index as u64 + 1,
+            });
+        }
+        let transaction = WalTransaction {
+            xid: xid.parse().unwrap(),
+            final_lsn: commit_lsn,
+            commit_lsn,
+            end_lsn: commit_lsn + 1,
+            commit_timestamp: 0,
+            events,
+            truncates: Vec::new(),
+            messages,
+        };
+        Spi::connect_mut(|client| {
+            crate::bgworker::materialize_transaction_for_test(client, &transaction)
+        })
+    }
+
+    #[pg_test]
+    fn wal_key_type_output_matches_push_pull_rebuild_and_reset() {
+        setup_test_tables();
+        let cases = [
+            ("network_items", "inet", "10.0.0.1"),
+            ("padded_items", "char(4)", "a   "),
+        ];
+        for (table, key_type, _) in cases {
+            Spi::run(&format!(
+                "CREATE TABLE public.{table} (id {key_type} PRIMARY KEY, label text NOT NULL);
+                 SELECT tests.register_test_table(
+                     '{table}', $$SELECT 'user:u1'::text WHERE p_key IS NOT NULL$$, 'single_scope'
+                 )"
+            )).unwrap();
+        }
+        activate_pending_registry_for_test();
+        bind_test_wal_progress();
+        register_client("u1", "c1");
+        let mut images = Vec::new();
+        let mut checksums = HashMap::new();
+        for (table, _, key) in cases {
+            let response = push_client(
+                "u1", "c1", table,
+                vec![push_mutation(
+                    ("u1", "c1"), table, table, "insert", key, None,
+                    Some(&[("label", json!("item"))]),
+                )],
+            );
+            let accepted = &response.json["accepted"][0];
+            assert_eq!(accepted["status"], "applied", "{}", response.json);
+            assert_eq!(accepted["server_row"][primary_key_field_id(table)], key);
+            assert_eq!(synced_fence_operations(table, key).as_deref(), Some("insert"));
+            checksums.insert(table_id(table), accepted["row_checksum"].clone());
+            images.push(TupleImage::from([
+                ("id".into(), TupleValue::Text(key.as_bytes().to_vec())),
+                ("label".into(), TupleValue::Text(b"item".to_vec())),
+            ]));
+        }
+        materialize_fenced_images(5, images).unwrap();
+        let pull = pull_client(
+            "u1", "c1", 1, json!({"user:u1": scope_cursor_ref("u1", "c1", "user:u1", 0)}), 10,
+        );
+        let rebuild = rebuild_client("u1", "c1", "user:u1", None, 10);
+        for rows in [&pull["changes"], &rebuild["records"]] {
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            for (table, _, key) in cases {
+                let id = table_id(table);
+                let row = rows.as_array().unwrap().iter().find(|r| r["table"] == id).unwrap();
+                assert_eq!(row["row"][primary_key_field_id(table)], key);
+                assert_eq!(row["row_checksum"], checksums[&id]);
+            }
+        }
+        configure_reset_test_slot("synchro_reset_old");
+        let id = reset_id(&prepare_reset_for_test("synchro_reset_candidate"));
+        lock_and_stage_reset(&id, "synchro_reset_candidate");
+        assert_eq!(Spi::get_one_with_args::<i64>(
+            "SELECT count(*) FROM synchro.sync_stream_reset_captured_rows staged
+             JOIN synchro.sync_captured_rows live USING (relation_id, record_id, row_data, checksum)
+             WHERE staged.reset_id = $1::uuid",
+            &[id.as_str().into()],
+        ).unwrap(), Some(2));
+    }
+
+    #[pg_test]
+    fn wal_capture_json_matches_reset_and_revokes_dependent_membership() {
+        let fixture = membership_dependency_fixture();
+        let dependency = create_capture_dependency_table(false);
+        Spi::run(&format!(
+            "ALTER TABLE public.{dependency} ADD COLUMN policy jsonb, ADD COLUMN metadata json;
+             SELECT synchro.synchro_prepare_projection_view(
+                 'public.{dependency}', '{dependency}', ARRAY['policy']
+             );
+             SELECT synchro.synchro_register_capture_dependency(
+                 'public.{dependency}', ARRAY['id'], ARRAY['policy', 'metadata']
+             )"
+        )).unwrap();
+        let body = format!(
+            "SELECT {} WHERE new_row #> '{{policy,target}}' IS NOT NULL",
+            target_row_expression(&fixture, "(new_row #>> '{policy,target}')::integer")
+        );
+        create_impact_function(&fixture, &body, true, true);
+        ensure_authoritative_scopes(&["target-scope", "restricted"]);
+        Spi::run(&format!(
+            "SELECT synchro.synchro_register_membership_dependency(
+                 '{dependency}', '{target}', 'public.{impact}', ARRAY['id','policy','metadata'], 1
+             );
+             CREATE OR REPLACE FUNCTION public.{membership}(p_key integer) RETURNS SETOF text
+             LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, synchro
+             BEGIN ATOMIC
+                 SELECT CASE WHEN EXISTS (
+                     SELECT FROM synchro_projection.{dependency}
+                     WHERE policy ->> 'target' = p_key::text AND policy -> 'allow' = 'false'::jsonb
+                 ) THEN 'restricted' ELSE 'target-scope' END;
+             END;
+             SELECT synchro.synchro_register_table(
+                 'public.{target}', 'public.{membership}', 'single_scope',
+                 p_affected_scopes => ARRAY['target-scope','restricted']
+             )",
+            target = fixture.target_table,
+            membership = fixture.target_membership,
+            impact = fixture.impact_function,
+        )).unwrap();
+        activate_pending_registry_for_test();
+        bind_test_wal_progress();
+        Spi::run(&format!(
+            "INSERT INTO public.{} (id, updated_at) VALUES (7, '2000-01-01 00:00:00+00')",
+            fixture.target_table,
+        )).unwrap();
+        materialize_fenced_images(3, vec![TupleImage::from([
+            ("id".into(), TupleValue::Text(b"7".to_vec())),
+            ("label".into(), TupleValue::Text(Vec::new())),
+            ("updated_at".into(), TupleValue::Text(b"2000-01-01 00:00:00+00".to_vec())),
+            ("deleted_at".into(), TupleValue::Null),
+        ])]).unwrap();
+        let membership = || Spi::get_one_with_args::<String>(
+            "SELECT bucket_id FROM synchro.sync_bucket_edges WHERE relation_id = $1::uuid AND record_id = '7'",
+            &[fixture.target_relation_id.as_str().into()],
+        ).unwrap().unwrap();
+        assert_eq!(membership(), "target-scope");
+
+        let policy = json!({"allow":false,"target":7,"rules":{"roles":["admin"]}});
+        let metadata = json!({"source":{"version":1}});
+        // Start a second logical transaction in the pg_test transaction.
+        Spi::run("SET LOCAL synchro.dml_ordinal = '0'").unwrap();
+        Spi::run_with_args(
+            &format!("INSERT INTO public.{dependency} (id, target_id, policy, metadata)
+                      VALUES (1, 7, $1::jsonb, $2::json)"),
+            &[policy.to_string().into(), metadata.to_string().into()],
+        ).unwrap();
+        Spi::run(&format!("UPDATE public.{dependency} SET internal_note = 'changed'")).unwrap();
+        let image = |policy, metadata| TupleImage::from([
+            ("id".into(), TupleValue::Text(b"1".to_vec())),
+            ("policy".into(), policy),
+            ("metadata".into(), metadata),
+        ]);
+        materialize_fenced_images(5, vec![
+            image(TupleValue::Text(policy.to_string().into_bytes()), TupleValue::Text(metadata.to_string().into_bytes())),
+            image(TupleValue::Unchanged, TupleValue::Unchanged),
+        ]).unwrap();
+        assert_eq!(membership(), "restricted");
+        let live = Spi::get_one::<pgrx::JsonB>(
+            "SELECT row_data FROM synchro.sync_capture_dependency_rows",
+        ).unwrap().unwrap().0;
+        assert_eq!(live, json!({"id":1, "policy":policy, "metadata":metadata}));
+        configure_reset_test_slot("synchro_reset_old");
+        let id = reset_id(&prepare_reset_for_test("synchro_reset_candidate"));
+        lock_and_stage_reset(&id, "synchro_reset_candidate");
+        let staged = Spi::get_one_with_args::<pgrx::JsonB>(
+            "SELECT row_data FROM synchro.sync_stream_reset_capture_dependency_rows WHERE reset_id = $1::uuid",
+            &[id.as_str().into()],
+        ).unwrap().unwrap().0;
+        assert_eq!(staged, live);
+        Spi::connect_mut(|client| crate::stream_reset::activate_stream_reset_for_test(client, &id)).unwrap();
+        assert_eq!(membership(), "restricted");
+    }
+
     fn wal_counting_image(registration: &TableRegistration, record_id: &str) -> TupleImage {
         registration
             .fields

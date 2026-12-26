@@ -757,6 +757,37 @@
     }
 
     #[pg_test]
+    fn pull_orders_tied_scopes_bytewise_before_limit() {
+        setup_test_tables();
+        Spi::run(
+            r#"ALTER TABLE synchro.sync_changelog
+                   ALTER COLUMN bucket_id TYPE text COLLATE "en-US-x-icu";
+               CREATE TABLE public.tied_scopes (id integer PRIMARY KEY, label text NOT NULL);
+               SELECT tests.register_test_table(
+                   'tied_scopes', $$SELECT unnest(ARRAY['a','b','Z'])$$, 'multi_scope'
+               )"#,
+        ).unwrap();
+        activate_pending_registry_for_test();
+        bind_test_wal_progress();
+        for scope in ["a", "b", "Z"] {
+            register_shared_scope(scope, false);
+        }
+        register_client("u1", "c1");
+        Spi::run("INSERT INTO public.tied_scopes VALUES (7, 'shared')").unwrap();
+        materialize_fenced_images(5, vec![TupleImage::from([
+            ("id".into(), TupleValue::Text(b"7".to_vec())),
+            ("label".into(), TupleValue::Text(b"shared".to_vec())),
+        ])]).unwrap();
+        let mut scopes = json!({});
+        for scope in ["user:u1", "a", "b", "Z"] {
+            scopes[scope] = scope_cursor_ref("u1", "c1", scope, 0);
+        }
+        let response = pull_client("u1", "c1", 1, scopes, 1);
+        assert_eq!(response["changes"][0]["scope"], "Z", "{response}");
+        assert_eq!(response["has_more"], true);
+    }
+
+    #[pg_test]
     fn test_pull_applies_limit_after_each_scope_is_eligible() {
         setup_test_tables();
         register_shared_scope("global", false);

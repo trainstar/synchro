@@ -1455,15 +1455,19 @@ fn encode_lower_hex(value: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn authored_vectors() -> Vec<Value> {
+    fn conformance_fixture(relative_path: &str) -> Value {
         let path = std::env::var_os("SYNCHRO_REPO_ROOT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .join("conformance/vectors/canonical-v1.json");
-        let authored =
-            std::fs::read_to_string(path).expect("canonical vector file must be readable");
-        let vectors: Value =
-            serde_json::from_str(&authored).expect("canonical vector file must be valid JSON");
+            .join("conformance")
+            .join(relative_path);
+        let input = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        serde_json::from_str(&input).expect("fixture must be valid JSON")
+    }
+
+    fn authored_vectors() -> Vec<Value> {
+        let vectors = conformance_fixture("vectors/canonical-v1.json");
         vectors["vectors"]
             .as_array()
             .expect("canonical vectors must be an array")
@@ -1666,10 +1670,7 @@ mod tests {
 
     #[test]
     fn direct_binary64_encoding_matches_frozen_wire_boundaries() {
-        let cases: Value = serde_json::from_str(include_str!(
-            "../../../conformance/protocol/float-wire-boundaries-v1.json"
-        ))
-        .unwrap();
+        let cases = conformance_fixture("protocol/float-wire-boundaries-v1.json");
         let spec = FieldSpec::new(PortableType::Float, false, None, None).unwrap();
         for case in cases["cases"].as_array().unwrap() {
             let value = Value::from(case["source"].as_str().unwrap().parse::<f64>().unwrap());

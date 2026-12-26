@@ -842,7 +842,7 @@
                 OR (coverage = 'materialized'
                     AND stream_generation IS NOT NULL
                     AND commit_lsn IS NOT NULL
-                    AND event_ordinal >= 0
+                    AND event_ordinal IS NOT NULL AND event_ordinal >= 0
                     AND materialized_at IS NOT NULL
                     AND reset_id IS NULL
                     AND reset_slot_name IS NULL
@@ -858,7 +858,7 @@
                 OR (coverage = 'projection_bootstrap'
                     AND stream_generation IS NOT NULL
                     AND commit_lsn IS NOT NULL
-                    AND event_ordinal >= 0
+                    AND event_ordinal IS NOT NULL AND event_ordinal >= 0
                     AND materialized_at IS NOT NULL
                     AND reset_id IS NOT NULL
                     AND reset_slot_name IS NOT NULL

@@ -3614,21 +3614,15 @@ fn poll_and_process(
         |error| match error {
             PeekDecodeError::Read => PollFailure::Transient("peek"),
             PeekDecodeError::Decode {
-                error: DecodeError::SpillIo(_),
-                ..
-            } => PollFailure::Transient("spill_io"),
-            PeekDecodeError::Decode {
                 lsn,
                 pending_final_lsn,
                 pending_commit_timestamp,
                 error,
-            } => PollFailure::Poison(PoisonFailure {
-                class: "decode_failed",
-                detail: decode_failure_detail(&error),
-                commit_lsn: pending_final_lsn.unwrap_or(lsn),
-                relation_id: None,
-                commit_timestamp: pending_commit_timestamp,
-            }),
+            } => decode_poll_failure(
+                &error,
+                pending_final_lsn.unwrap_or(lsn),
+                pending_commit_timestamp,
+            ),
             PeekDecodeError::Identity { transaction } => PollFailure::Poison(PoisonFailure {
                 class: "validation_failed",
                 detail: "WAL transaction identifier did not match the decoded transaction"
@@ -3783,6 +3777,7 @@ fn decode_failure_detail(error: &DecodeError) -> String {
         } => format!(
             "WAL source transaction exceeds the decode limit of {max_bytes} bytes or {max_records} payload records"
         ),
+        DecodeError::SpillFrameLimitExceeded => error.to_string(),
         DecodeError::SpillIo(_) => {
             "WAL decoder temporary spill storage operation failed".to_string()
         }
@@ -3800,6 +3795,23 @@ enum PeekDecodeError {
     Identity {
         transaction: Box<WalTransaction>,
     },
+}
+
+fn decode_poll_failure(
+    error: &DecodeError,
+    commit_lsn: u64,
+    commit_timestamp: Option<i64>,
+) -> PollFailure {
+    if matches!(error, DecodeError::SpillIo(_)) {
+        return PollFailure::Transient("spill_io");
+    }
+    PollFailure::Poison(PoisonFailure {
+        class: "decode_failed",
+        detail: decode_failure_detail(error),
+        commit_lsn,
+        relation_id: None,
+        commit_timestamp,
+    })
 }
 
 fn peek_and_decode(
@@ -5688,6 +5700,15 @@ fn capture_dependency_after_raw(
             .ok_or_else(|| format!("capture dependency image omits column {column}"))?;
         let value = match value {
             TupleValue::Null => serde_json::Value::Null,
+            TupleValue::Text(bytes)
+                if matches!(
+                    field.physical_type_oid.map(pg_sys::Oid::from),
+                    Some(pg_sys::JSONOID | pg_sys::JSONBOID)
+                ) =>
+            {
+                serde_json::from_slice(bytes)
+                    .map_err(|_| format!("capture dependency column {column} has invalid JSON"))?
+            }
             TupleValue::Text(bytes) => serde_json::Value::String(
                 std::str::from_utf8(bytes)
                     .map_err(|_| format!("capture dependency column {column} has invalid text"))?
@@ -8754,6 +8775,23 @@ fn run_replication_transaction<R, E, F: FnOnce() -> Result<R, E> + UnwindSafe + 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spill_frame_limit_poisons_the_source_commit_while_io_retries() {
+        let classify = |error| decode_poll_failure(&error, 20, Some(1));
+        assert!(matches!(
+            classify(DecodeError::SpillFrameLimitExceeded),
+            PollFailure::Poison(PoisonFailure {
+                class: "decode_failed",
+                commit_lsn: 20,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classify(DecodeError::SpillIo("disk full".into())),
+            PollFailure::Transient("spill_io")
+        ));
+    }
 
     #[test]
     fn decode_failure_details_are_fixed_and_distinct() {

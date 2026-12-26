@@ -382,8 +382,7 @@ def main() -> int:
         matching = [row for row in notes_a if row[0] == note_id]
         require(
             len(matching) == 1
-            and matching[0][1] == "Launch Checklist (Online B)"
-            and matching[0][2] == "Edited online by B",
+            and matching[0][2:] == ("Launch Checklist (Online B)", "Edited online by B"),
             f"Expected winning authoritative note for {note_id}, got {matching}",
         )
         print("OK Concurrent edit resolved via server conflict; both SQLite databases converged to winning online edit")

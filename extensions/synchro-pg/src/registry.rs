@@ -3034,6 +3034,12 @@ fn primary_key_from_catalog(
     primary_key_from_rows(rows, requested_column)
 }
 
+/// PostgreSQL format's %s uses the type output function, just like pgoutput
+/// and the capture fence. Explicit text casts change inet and bpchar keys.
+pub(crate) fn key_output_sql(expression: &str) -> String {
+    format!("pg_catalog.format('%s', {expression})")
+}
+
 /// Fences, the WAL worker, and clients identify a row by the text form of its
 /// key. The output function of each of these built-in types reads no
 /// configuration parameter, and equal text means an equal key.

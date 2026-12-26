@@ -24,7 +24,8 @@ if os.environ.get("FIXTURE_EXIT"):
     raise SystemExit(7)
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(503 if os.environ.get("FIXTURE_UNREADY") else 200)
+        status = 503 if os.environ.get("FIXTURE_UNREADY") else 200
+        self.send_response(status if self.path == "/ready" else 404)
         self.end_headers()
     def log_message(self, *args):
         pass
@@ -100,7 +101,7 @@ class AdapterProcessTests(unittest.TestCase):
             wrong = {**state, "run_id": "0" * 64}
             with self.assertRaises(RuntimeError):
                 adapter_process.request(wrong, "stop")
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/sync/schema", timeout=2) as response:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/ready", timeout=2) as response:
                 self.assertEqual(response.status, 200)
             stopped = self.invoke("stop")
             self.assertEqual(stopped.returncode, 0, stopped.stderr)

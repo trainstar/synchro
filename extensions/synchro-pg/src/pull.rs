@@ -414,32 +414,6 @@ pub(crate) fn client_has_pending_fence_snapshot(
         .unwrap_or(true)
 }
 
-#[allow(dead_code)]
-pub(crate) fn client_has_pending_fence(
-    client: &SpiClient<'_>,
-    user_id: &str,
-    client_id: &str,
-) -> bool {
-    client
-        .select(
-            "SELECT EXISTS (
-                 SELECT 1
-                 FROM sync_write_fences
-                 WHERE user_id = $1
-                   AND client_id = $2
-                   AND mutation_id IS NOT NULL
-                   AND coverage = 'pending'
-             ) AS pending",
-            None,
-            &[user_id.into(), client_id.into()],
-        )
-        .unwrap_or_else(|error| pgrx::error!("checking pending write fences: {}", error))
-        .first()
-        .get_by_name::<bool, &str>("pending")
-        .unwrap_or_else(|error| pgrx::error!("reading pending write-fence state: {}", error))
-        .unwrap_or(true)
-}
-
 // ---------------------------------------------------------------------------
 // Internal helpers (pub(crate) for use by rebuild.rs)
 // ---------------------------------------------------------------------------
@@ -1122,7 +1096,7 @@ fn query_all_scope_candidates(
              ), page AS (
                  SELECT *
                  FROM retained
-                 ORDER BY commit_lsn, event_ordinal, effect_ordinal
+                 ORDER BY commit_lsn, event_ordinal, effect_ordinal, bucket_id COLLATE \"C\"
                  LIMIT $4
              )
              SELECT page.bucket_id, page.table_name, page.record_id, page.operation,
@@ -1136,7 +1110,7 @@ fn query_all_scope_candidates(
                     p.checksum AS projection_checksum, p.deleted AS projection_deleted,
                     CASE
                         WHEN row_number() OVER (
-                            ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal
+                            ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal, page.bucket_id COLLATE \"C\"
                         ) = 1 THEN counts.scope_totals
                         ELSE NULL
                     END AS scope_totals
@@ -1149,7 +1123,7 @@ fn query_all_scope_candidates(
               AND p.relation_id = page.relation_id
               AND p.image_kind = page.projection_image
               AND p.record_id = page.record_id
-             ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal",
+             ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal, page.bucket_id COLLATE \"C\"",
             &[
                 scope_inputs_json.into(),
                 boundary.stream_generation.as_str().into(),
@@ -1594,16 +1568,17 @@ pub(crate) fn hydrate_records(
 
     // Build hydration query.
     let query = format!(
-        "SELECT {pk}::text AS id, \
+        "SELECT {key_text} AS id, \
          ({projection})::text AS data, \
          {updated_at} AS updated_at, \
          {deleted_at} AS deleted_at, \
           v.row_version::text AS row_version \
          FROM {table} t \
          LEFT JOIN sync_row_versions v \
-           ON v.relation_id = $2::uuid AND v.record_id = t.{pk}::text \
-         WHERE t.{pk}::text = ANY($1)",
-        pk = pg_quote_ident(&table_reg.pk_column),
+           ON v.relation_id = $2::uuid AND v.record_id = {key_text} \
+         WHERE {key_text} = ANY($1)",
+        key_text =
+            crate::registry::key_output_sql(&format!("t.{}", pg_quote_ident(&table_reg.pk_column))),
         projection = synced_row_projection_sql(table_reg, "t"),
         updated_at = updated_at_expr,
         deleted_at = deleted_at_expr,
@@ -1678,6 +1653,7 @@ pub(crate) fn synced_row_projection_sql(table_reg: &TableRegistration, row_alias
         .map(|field| {
             let column = qualified(&field.physical_column);
             let expression = match field.portable_type.as_str() {
+                "string" if field.primary_key => format!("to_jsonb({column})"),
                 "string" => format!("to_jsonb(({column})::text)"),
                 "int" => format!("to_jsonb(({column})::int4)"),
                 "int64" => format!("to_jsonb(({column})::text)"),

@@ -44,7 +44,7 @@ def configuration() -> tuple[Path, str, str, float, str]:
         raise RuntimeError("adapter binary is not executable")
     listen = os.environ["LISTEN_ADDR"]
     authority = "127.0.0.1" + listen if listen.startswith(":") else listen
-    ready_url = os.environ.get("SYNCHROD_ADAPTER_READY_URL", f"http://{authority}/sync/schema")
+    ready_url = os.environ.get("SYNCHROD_ADAPTER_READY_URL", f"http://{authority}/ready")
     parsed = urllib.parse.urlsplit(ready_url)
     if parsed.scheme != "http" or parsed.username or parsed.password or not parsed.hostname or not parsed.port:
         raise RuntimeError("adapter readiness URL is invalid")
