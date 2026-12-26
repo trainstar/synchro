@@ -183,7 +183,7 @@ func TestTransientErrorUsesTypedClassification(t *testing.T) {
 		{name: "no rows", err: sql.ErrNoRows, transient: false},
 		{name: "transaction done", err: sql.ErrTxDone, transient: false},
 		{name: "unique violation", err: testSQLStateError("23505"), transient: false},
-		{name: "query canceled SQLSTATE", err: testSQLStateError("57014"), transient: false},
+		{name: "query canceled SQLSTATE", err: testSQLStateError("57014"), transient: true},
 		{name: "malformed SQLSTATE", err: testSQLStateError("08"), transient: false},
 		{name: "connection text", err: errors.New("connection timeout: database is closed"), transient: false},
 	}
@@ -233,7 +233,7 @@ func TestAdapterDatabaseQueryTimeoutReturnsRetryableTemporaryUnavailable(t *test
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	handler := Routes(Config{
+	handler := AdminRoutes(Config{
 		DB:                   db,
 		JWTSecret:            []byte("unused-secret"),
 		DatabaseQueryTimeout: 10 * time.Millisecond,

@@ -26,9 +26,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,13 +40,17 @@ var supportedAdapterCapabilities = map[string]struct{}{
 	"atomic_push":         {},
 	"connect_attempt_id":  {},
 	"empty_column_insert": {},
+	"live_events_v1":      {},
 }
 
-func formatAdvertisedCapabilities(requested []string) string {
-	seen := make(map[string]struct{}, len(requested))
-	filtered := make([]string, 0, len(requested))
+func formatAdvertisedCapabilities(requested []string, liveEventsEnabled bool) string {
+	seen := make(map[string]struct{}, len(requested)+1)
+	filtered := make([]string, 0, len(requested)+1)
 	for _, raw := range requested {
 		capName := strings.TrimSpace(raw)
+		if capName == "live_events_v1" && !liveEventsEnabled {
+			continue
+		}
 		if _, ok := supportedAdapterCapabilities[capName]; !ok {
 			continue
 		}
@@ -53,6 +59,11 @@ func formatAdvertisedCapabilities(requested []string) string {
 		}
 		seen[capName] = struct{}{}
 		filtered = append(filtered, capName)
+	}
+	if liveEventsEnabled {
+		if _, ok := seen["live_events_v1"]; !ok {
+			filtered = append(filtered, "live_events_v1")
+		}
 	}
 	sort.Strings(filtered)
 	return strings.Join(filtered, ",")
@@ -64,7 +75,24 @@ const (
 	// DefaultDatabaseQueryTimeout bounds preparation and the canonical extension call.
 	// It remains below the standalone server write timeout.
 	DefaultDatabaseQueryTimeout = 25 * time.Second
+
+	// DefaultRequestTimeout bounds the total ordinary HTTP request budget.
+	DefaultRequestTimeout = 40 * time.Second
 )
+
+// RequestMetrics summarizes one completed adapter request for optional observability hooks.
+type RequestMetrics struct {
+	Route      string
+	Status     int
+	Duration   time.Duration
+	Compressed bool
+	RejectedBy string
+}
+
+// RequestObserver receives bounded request lifecycle events without row data or secrets.
+type RequestObserver interface {
+	ObserveRequest(metrics RequestMetrics)
+}
 
 // Config configures the sync HTTP handler.
 type Config struct {
@@ -92,6 +120,15 @@ type Config struct {
 	// JWTUserClaim is the JWT claim containing the user ID (default: "sub").
 	JWTUserClaim string
 
+	// JWTIssuer enforces the JWT iss claim when non-empty.
+	JWTIssuer string
+
+	// JWTAudience enforces the JWT aud claim when non-empty.
+	JWTAudience string
+
+	// JWTLeeway allows bounded clock skew (0 to 5 minutes) for exp/nbf checks.
+	JWTLeeway time.Duration
+
 	// MinClientVersion is the minimum client version allowed (semver).
 	// When set, authenticated sync requests must send exactly one
 	// X-Client-Version or X-App-Version header at or above this version.
@@ -102,6 +139,10 @@ type Config struct {
 	// A zero value uses DefaultDatabaseQueryTimeout. A negative value is invalid.
 	DatabaseQueryTimeout time.Duration
 
+	// RequestTimeout bounds total ordinary request execution before DB calls.
+	// A zero value uses DefaultRequestTimeout. A negative value is invalid.
+	RequestTimeout time.Duration
+
 	// PreparePush sets transaction-local host context before canonical push.
 	// It must honor ctx and must not perform application DML, commit, rollback,
 	// or change transaction isolation. Synchro does not interpret its settings.
@@ -111,37 +152,60 @@ type Config struct {
 	// ServerCapabilities overrides the X-Synchro-Capabilities header advertised on
 	// POST /sync/connect. A nil slice uses the adapter's verified default set.
 	ServerCapabilities []string
+
+	// Admission optionally enforces bounded concurrency and per-client rate limits.
+	Admission *AdmissionController
+
+	// EventHub enables GET /sync/events SSE live invalidation and advertises live_events_v1.
+	EventHub *EventHub
+
+	// ExposeMetadataRoutes mounts GET /sync/schema and GET /sync/tables on the
+	// public Routes handler. Leave false in production and mount AdminRoutes on
+	// a private listener instead.
+	ExposeMetadataRoutes bool
+
+	// Logger optionally overrides the structured slog.Logger used by the handler.
+	Logger *slog.Logger
+
+	// Observer optionally receives request lifecycle metrics.
+	Observer RequestObserver
+
+	// SSEHeartbeatInterval overrides the 15s SSE heartbeat cadence (primarily for tests).
+	SSEHeartbeatInterval time.Duration
+
+	// SSERoutingRefreshInterval overrides the 60s SSE routing refresh cadence (primarily for tests).
+	SSERoutingRefreshInterval time.Duration
 }
 
 // Handler holds the database connection and serves sync endpoints.
 type Handler struct {
-	db                 *sql.DB
-	queryTimeout       time.Duration
-	preparePush        func(context.Context, *sql.Tx) error
-	capabilitiesHeader string
+	cfg                       Config
+	db                        *sql.DB
+	queryTimeout              time.Duration
+	requestTimeout            time.Duration
+	preparePush               func(context.Context, *sql.Tx) error
+	capabilitiesHeader        string
+	admission                 *AdmissionController
+	eventHub                  *EventHub
+	routingSem                chan struct{}
+	logger                    *slog.Logger
+	observer                  RequestObserver
+	sseHeartbeatInterval      time.Duration
+	sseRoutingRefreshInterval time.Duration
+	draining                  atomic.Bool
 }
 
-// Routes returns an http.Handler with all sync endpoints mounted.
-// The returned handler applies version check and one auth mode:
-//
-// - trusted upstream auth via UserIDResolver
-// - JWT validation via JWTSecret or JWKSURL
-//
-// Endpoints:
-//
-//	POST /sync/connect  (auth required)
-//	POST /sync/pull     (auth required)
-//	POST /sync/push     (auth required)
-//	POST /sync/rebuild  (auth required)
-//	GET  /sync/schema   (no auth)
-//	GET  /sync/tables   (no auth)
-//	GET  /ready         (no auth)
-func Routes(cfg Config) http.Handler {
+// NewHandler validates cfg and creates a reusable sync Handler supporting both
+// public Routes() and private AdminRoutes().
+func NewHandler(cfg Config) *Handler {
 	if cfg.DB == nil {
 		panic("synchroapi: Config.DB is required")
 	}
 	if cfg.DatabaseQueryTimeout < 0 {
 		panic("synchroapi: Config.DatabaseQueryTimeout must not be negative")
+	}
+	if cfg.RequestTimeout < 0 {
+		panic("synchroapi: Config.RequestTimeout must not be negative")
 	}
 	queryTimeout := cfg.DatabaseQueryTimeout
 	if queryTimeout == 0 {
@@ -150,43 +214,120 @@ func Routes(cfg Config) http.Handler {
 	if queryTimeout <= 0 {
 		panic("synchroapi: effective database query timeout must be positive")
 	}
+	requestTimeout := cfg.RequestTimeout
+	if requestTimeout == 0 {
+		requestTimeout = DefaultRequestTimeout
+	}
 
-	capsHeader := defaultServerCapabilitiesHeader
+	liveEventsEnabled := cfg.EventHub != nil
+	var capsHeader string
 	if cfg.ServerCapabilities != nil {
-		capsHeader = formatAdvertisedCapabilities(cfg.ServerCapabilities)
-	}
-	h := &Handler{
-		db:                 cfg.DB,
-		queryTimeout:       queryTimeout,
-		preparePush:        cfg.PreparePush,
-		capabilitiesHeader: capsHeader,
+		capsHeader = formatAdvertisedCapabilities(cfg.ServerCapabilities, liveEventsEnabled)
+	} else {
+		baseCaps := strings.Split(defaultServerCapabilitiesHeader, ",")
+		capsHeader = formatAdvertisedCapabilities(baseCaps, liveEventsEnabled)
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	return &Handler{
+		cfg:                       cfg,
+		db:                        cfg.DB,
+		queryTimeout:              queryTimeout,
+		requestTimeout:            requestTimeout,
+		preparePush:               cfg.PreparePush,
+		capabilitiesHeader:        capsHeader,
+		admission:                 cfg.Admission,
+		eventHub:                  cfg.EventHub,
+		routingSem:                make(chan struct{}, 4),
+		logger:                    logger,
+		observer:                  cfg.Observer,
+		sseHeartbeatInterval:      cfg.SSEHeartbeatInterval,
+		sseRoutingRefreshInterval: cfg.SSERoutingRefreshInterval,
+	}
+}
+
+// StartDraining marks readiness false, stops new admission, and disconnects active SSE streams.
+func (h *Handler) StartDraining() {
+	h.draining.Store(true)
+	if h.admission != nil {
+		h.admission.Close()
+	}
+	if h.eventHub != nil {
+		h.eventHub.Close()
+	}
+}
+
+// Routes returns the public sync http.Handler.
+//
+// Endpoints:
+//
+//	POST /sync/connect  (auth required)
+//	POST /sync/pull     (auth required)
+//	POST /sync/push     (auth required)
+//	POST /sync/rebuild  (auth required)
+//	GET  /sync/events   (auth required)
+//	GET  /ready         (no auth)
+//
+// GET /sync/schema and GET /sync/tables are served on AdminRoutes by default
+// and return 404 here unless Config.ExposeMetadataRoutes is true.
+func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
-
-	// Unauthenticated endpoints.
-	mux.HandleFunc("/sync/schema", h.serveSchema)
-	mux.HandleFunc("/sync/tables", h.serveTables)
 	mux.HandleFunc("/ready", h.serveReadiness)
 
-	// Authenticated endpoints wrapped in JWT middleware.
+	if h.cfg.ExposeMetadataRoutes {
+		mux.HandleFunc("/sync/schema", h.serveSchema)
+		mux.HandleFunc("/sync/tables", h.serveTables)
+	}
+
 	authMux := http.NewServeMux()
 	authMux.HandleFunc("/sync/connect", h.serveConnect)
 	authMux.HandleFunc("/sync/pull", h.servePull)
 	authMux.HandleFunc("/sync/push", h.servePush)
 	authMux.HandleFunc("/sync/rebuild", h.serveRebuild)
+	authMux.HandleFunc("/sync/events", h.serveEvents)
 
-	authed := authMiddleware(cfg, versionCheckMiddleware(cfg.MinClientVersion, authMux))
+	authed := rejectCredentialQueryMiddleware(
+		authMiddleware(h.cfg, versionCheckMiddleware(h.cfg.MinClientVersion, authMux)),
+	)
 	mux.Handle("/sync/connect", authed)
 	mux.Handle("/sync/pull", authed)
 	mux.Handle("/sync/push", authed)
 	mux.Handle("/sync/rebuild", authed)
+	mux.Handle("/sync/events", authed)
 
 	return mux
 }
 
+// AdminRoutes returns the private operator metadata http.Handler serving
+// GET /sync/schema, GET /sync/tables, and GET /ready.
+func (h *Handler) AdminRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sync/schema", h.serveSchema)
+	mux.HandleFunc("/sync/tables", h.serveTables)
+	mux.HandleFunc("/ready", h.serveReadiness)
+	return mux
+}
+
+// Routes returns an http.Handler with public sync endpoints mounted.
+func Routes(cfg Config) http.Handler {
+	return NewHandler(cfg).Routes()
+}
+
+// AdminRoutes returns an http.Handler with private metadata endpoints mounted.
+func AdminRoutes(cfg Config) http.Handler {
+	return NewHandler(cfg).AdminRoutes()
+}
+
 func (h *Handler) serveReadiness(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if h.draining.Load() {
+		writeRawJSON(w, http.StatusServiceUnavailable, []byte(`{"ready":false}`))
 		return
 	}
 

@@ -2239,6 +2239,7 @@ func (h *Harness) startAdapter(ctx context.Context) error {
 		"DATABASE_URL="+databaseURL,
 		"LISTEN_ADDR="+net.JoinHostPort("127.0.0.1", strconv.Itoa(h.adapterPort)),
 		"JWT_SECRET="+string(h.env.jwtSecret),
+		"SYNCHRO_EXPOSE_METADATA_ROUTES=true",
 		"LOG_LEVEL=error",
 	)
 	process, err := startOwnedProcess(
@@ -2295,8 +2296,10 @@ func (h *Harness) startAdapter(ctx context.Context) error {
 
 func scrubPostgresEnvironment(source []string) []string {
 	blocked := map[string]struct{}{
-		"DATABASE_URL": {}, "WORKER_DATABASE_URL": {}, "LISTEN_ADDR": {}, "JWT_SECRET": {}, "JWKS_URL": {},
-		"JWT_USER_CLAIM": {}, "MIN_CLIENT_VERSION": {}, "LOG_LEVEL": {},
+		"DATABASE_URL": {}, "WORKER_DATABASE_URL": {}, "LISTEN_ADDR": {}, "ADMIN_LISTEN_ADDR": {},
+		"JWT_SECRET": {}, "JWKS_URL": {}, "JWT_USER_CLAIM": {}, "JWT_ISSUER": {}, "JWT_AUDIENCE": {},
+		"JWT_LEEWAY_SECONDS": {}, "MIN_CLIENT_VERSION": {}, "LOG_LEVEL": {},
+		"SYNCHRO_EXPOSE_METADATA_ROUTES": {}, "DISABLE_LIVE_EVENTS": {},
 		"PGHOST": {}, "PGPORT": {}, "PGUSER": {}, "PGPASSWORD": {}, "PGDATABASE": {},
 	}
 	result := make([]string, 0, len(source))
