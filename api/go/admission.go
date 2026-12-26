@@ -32,6 +32,11 @@ func (cfg AdmissionConfig) withDefaults() AdmissionConfig {
 	if cfg.MaxActiveRebuilds <= 0 {
 		cfg.MaxActiveRebuilds = 2
 	}
+	if cfg.MaxActiveSync >= 2 && cfg.MaxActiveRebuilds >= cfg.MaxActiveSync {
+		cfg.MaxActiveRebuilds = cfg.MaxActiveSync - 1
+	} else if cfg.MaxActiveRebuilds > cfg.MaxActiveSync {
+		cfg.MaxActiveRebuilds = cfg.MaxActiveSync
+	}
 	if cfg.MaxConcurrentPerPrincipal <= 0 {
 		cfg.MaxConcurrentPerPrincipal = 4
 	}

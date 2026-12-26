@@ -199,29 +199,35 @@ enum LedgerCompactor {
 
             // Fixed-point prune over the candidate window: drop any mutation referenced by
             // a surviving (non-selected) mutation, and drop whole atomic groups if any
-            // member is pruned.
+            // member is pruned. Chunk SQL IN-lists to stay well below SQLite's 999 bind limit.
             var dependentsByTarget: [String: Set<String>] = [:]
             if !chunkIDs.isEmpty {
-                let placeholders = Array(repeating: "?", count: chunkIDs.count).joined(separator: ", ")
                 let selectedList = Array(chunkIDs)
-                let externalRefs = try Row.fetchAll(
-                    db,
-                    sql: """
-                        SELECT mutation_id, dependency_mutation_id, normalized_mutation_id
-                        FROM _synchro_pending_changes
-                        WHERE dependency_mutation_id IN (\(placeholders))
-                           OR normalized_mutation_id IN (\(placeholders))
-                        """,
-                    arguments: StatementArguments(selectedList + selectedList)
-                )
-
-                for ref in externalRefs {
-                    let refID: String = ref["mutation_id"]
-                    if let dep: String = ref["dependency_mutation_id"], chunkIDs.contains(dep) {
-                        dependentsByTarget[dep, default: []].insert(refID)
-                    }
-                    if let norm: String = ref["normalized_mutation_id"], chunkIDs.contains(norm) {
-                        dependentsByTarget[norm, default: []].insert(refID)
+                let lookupBatchSize = 200
+                var batchStart = 0
+                while batchStart < selectedList.count {
+                    let batchEnd = min(batchStart + lookupBatchSize, selectedList.count)
+                    let batch = Array(selectedList[batchStart..<batchEnd])
+                    batchStart = batchEnd
+                    let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+                    let externalRefs = try Row.fetchAll(
+                        db,
+                        sql: """
+                            SELECT mutation_id, dependency_mutation_id, normalized_mutation_id
+                            FROM _synchro_pending_changes
+                            WHERE dependency_mutation_id IN (\(placeholders))
+                               OR normalized_mutation_id IN (\(placeholders))
+                            """,
+                        arguments: StatementArguments(batch + batch)
+                    )
+                    for ref in externalRefs {
+                        let refID: String = ref["mutation_id"]
+                        if let dep: String = ref["dependency_mutation_id"], chunkIDs.contains(dep) {
+                            dependentsByTarget[dep, default: []].insert(refID)
+                        }
+                        if let norm: String = ref["normalized_mutation_id"], chunkIDs.contains(norm) {
+                            dependentsByTarget[norm, default: []].insert(refID)
+                        }
                     }
                 }
 
@@ -332,34 +338,41 @@ enum LedgerCompactor {
 
         let currentVersion = try SynchroMeta.getInt64(db, key: .schemaVersion)
         let currentHash = try SynchroMeta.get(db, key: .schemaHash) ?? ""
-        try db.execute(
+        let obsoleteArchives = try Row.fetchAll(
+            db,
             sql: """
-                DELETE FROM _synchro_schema_archive
-                WHERE rowid IN (
-                    SELECT a.rowid
-                    FROM _synchro_schema_archive AS a
-                    WHERE NOT (a.schema_version = ? AND a.schema_hash = ?)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM _synchro_pending_changes AS p
-                          WHERE p.authored_schema_version = a.schema_version
-                            AND p.authored_schema_hash = a.schema_hash
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM _synchro_rebuild_attempts AS r
-                          WHERE r.schema_version = a.schema_version
-                            AND r.schema_hash = a.schema_hash
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM _synchro_seed_receipts AS s
-                          WHERE s.schema_version = a.schema_version
-                            AND s.schema_hash = a.schema_hash
-                      )
-                    LIMIT ?
-                )
+                SELECT a.schema_version, a.schema_hash
+                FROM _synchro_schema_archive AS a
+                WHERE NOT (a.schema_version = ? AND a.schema_hash = ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_pending_changes AS p
+                      WHERE p.authored_schema_version = a.schema_version
+                        AND p.authored_schema_hash = a.schema_hash
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_rebuild_attempts AS r
+                      WHERE r.schema_version = a.schema_version
+                        AND r.schema_hash = a.schema_hash
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_seed_receipts AS s
+                      WHERE s.schema_version = a.schema_version
+                        AND s.schema_hash = a.schema_hash
+                  )
+                LIMIT ?
                 """,
             arguments: [currentVersion, currentHash, maxMutations]
         )
-        let compactedArchives = db.changesCount
+        var compactedArchives = 0
+        for row in obsoleteArchives {
+            let version: Int64 = row["schema_version"]
+            let hash: String = row["schema_hash"]
+            try db.execute(
+                sql: "DELETE FROM _synchro_schema_archive WHERE schema_version = ? AND schema_hash = ?",
+                arguments: [version, hash]
+            )
+            compactedArchives += db.changesCount
+        }
 
         return LedgerCompactionResult(
             compactedMutations: compactedMutations,

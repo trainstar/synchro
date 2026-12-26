@@ -216,6 +216,29 @@ func TestAdmissionControllerBoundsAndConcurrency(t *testing.T) {
 	relNorm2()
 	relNorm1()
 
+	// Equal/inverted capacity configs clamp MaxActiveRebuilds < MaxActiveSync (for MaxActiveSync >= 2)
+	// so ordinary requests still cannot starve the reserved rebuild slot.
+	eqAC := NewAdmissionController(AdmissionConfig{
+		MaxActiveSync:             2,
+		MaxActiveRebuilds:         2,
+		MaxConcurrentPerPrincipal: 2,
+		ClientRatePerSecond:       10,
+		ClientBurst:               10,
+	})
+	relEqNorm, _, _, _, ok := eqAC.Acquire(context.Background(), "u1", "c1", false)
+	if !ok {
+		t.Fatal("expected ordinary slot on clamped equal-capacity controller")
+	}
+	if _, _, status, _, ok := eqAC.Acquire(context.Background(), "u2", "c2", false); ok || status != http.StatusServiceUnavailable {
+		t.Fatalf("second ordinary request on clamped controller got ok=%v status=%d, want 503", ok, status)
+	}
+	relEqRebuild, _, _, _, ok := eqAC.Acquire(context.Background(), "u3", "c3", true)
+	if !ok {
+		t.Fatal("expected reserved rebuild slot on clamped equal-capacity controller")
+	}
+	relEqRebuild()
+	relEqNorm()
+
 	// Concurrent race hammer.
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {

@@ -180,30 +180,32 @@ internal object LedgerCompactor {
 
             // Fixed-point prune over the candidate window: drop any mutation referenced by
             // a surviving (non-selected) mutation, and drop whole atomic groups if any
-            // member is pruned.
+            // member is pruned. Chunk SQL IN-lists to stay well below SQLite's 999 bind limit.
             if (chunkIDs.isNotEmpty()) {
                 val selectedList = chunkIDs.toList()
-                val placeholders = selectedList.joinToString(", ") { "?" }
-                val args = (selectedList + selectedList).toTypedArray()
                 val dependentsByTarget = mutableMapOf<String, MutableSet<String>>()
-                db.rawQuery(
-                    """
-                    SELECT mutation_id, depends_on_mutation_id, normalized_mutation_id
-                    FROM _synchro_pending_changes
-                    WHERE depends_on_mutation_id IN ($placeholders)
-                       OR normalized_mutation_id IN ($placeholders)
-                    """.trimIndent(),
-                    args,
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val refID = cursor.getString(0)
-                        val dep = if (cursor.isNull(1)) null else cursor.getString(1)
-                        val norm = if (cursor.isNull(2)) null else cursor.getString(2)
-                        if (dep != null && dep in chunkIDs) {
-                            dependentsByTarget.getOrPut(dep) { mutableSetOf() } += refID
-                        }
-                        if (norm != null && norm in chunkIDs) {
-                            dependentsByTarget.getOrPut(norm) { mutableSetOf() } += refID
+                for (batch in selectedList.chunked(200)) {
+                    val placeholders = batch.joinToString(", ") { "?" }
+                    val args = (batch + batch).toTypedArray()
+                    db.rawQuery(
+                        """
+                        SELECT mutation_id, depends_on_mutation_id, normalized_mutation_id
+                        FROM _synchro_pending_changes
+                        WHERE depends_on_mutation_id IN ($placeholders)
+                           OR normalized_mutation_id IN ($placeholders)
+                        """.trimIndent(),
+                        args,
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val refID = cursor.getString(0)
+                            val dep = if (cursor.isNull(1)) null else cursor.getString(1)
+                            val norm = if (cursor.isNull(2)) null else cursor.getString(2)
+                            if (dep != null && dep in chunkIDs) {
+                                dependentsByTarget.getOrPut(dep) { mutableSetOf() } += refID
+                            }
+                            if (norm != null && norm in chunkIDs) {
+                                dependentsByTarget.getOrPut(norm) { mutableSetOf() } += refID
+                            }
                         }
                     }
                 }
@@ -305,33 +307,43 @@ internal object LedgerCompactor {
 
         val currentVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
         val currentHash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH).orEmpty()
-        val compactedArchives = db.delete(
-            "_synchro_schema_archives",
+        val obsoleteArchives = mutableListOf<Pair<Long, String>>()
+        db.rawQuery(
             """
-            rowid IN (
-                SELECT a.rowid
-                FROM _synchro_schema_archives AS a
-                WHERE NOT (a.schema_version = ? AND a.schema_hash = ?)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM _synchro_pending_changes AS p
-                      WHERE p.authored_schema_version = a.schema_version
-                        AND p.authored_schema_hash = a.schema_hash
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM _synchro_rebuild_attempts AS r
-                      WHERE r.schema_version = a.schema_version
-                        AND r.schema_hash = a.schema_hash
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM _synchro_seed_receipts AS s
-                      WHERE s.schema_version = a.schema_version
-                        AND s.schema_hash = a.schema_hash
-                  )
-                LIMIT ?
-            )
+            SELECT a.schema_version, a.schema_hash
+            FROM _synchro_schema_archives AS a
+            WHERE NOT (a.schema_version = ? AND a.schema_hash = ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM _synchro_pending_changes AS p
+                  WHERE p.authored_schema_version = a.schema_version
+                    AND p.authored_schema_hash = a.schema_hash
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM _synchro_rebuild_attempts AS r
+                  WHERE r.schema_version = a.schema_version
+                    AND r.schema_hash = a.schema_hash
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM _synchro_seed_receipts AS s
+                  WHERE s.schema_version = a.schema_version
+                    AND s.schema_hash = a.schema_hash
+              )
+            LIMIT ?
             """.trimIndent(),
             arrayOf(currentVersion.toString(), currentHash, maxMutations.toString()),
-        )
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                obsoleteArchives += cursor.getLong(0) to cursor.getString(1)
+            }
+        }
+        var compactedArchives = 0
+        for ((version, hash) in obsoleteArchives) {
+            compactedArchives += db.delete(
+                "_synchro_schema_archives",
+                "schema_version = ? AND schema_hash = ?",
+                arrayOf(version.toString(), hash),
+            )
+        }
 
         return LedgerCompactionResult(
             compactedMutations = compactedMutations,
