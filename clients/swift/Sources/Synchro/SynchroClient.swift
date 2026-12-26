@@ -186,7 +186,10 @@ public final class SynchroClient: @unchecked Sendable {
                 toCancel?.cancel()
             }
             let handle = self.watch(sql, params: params, tables: tables) { rows in
-                continuation.yield(rows)
+                // GRDB Row.copy() detaches each row into an immutable snapshot; transfer
+                // the detached array across the AsyncStream continuation boundary.
+                nonisolated(unsafe) let snapshot = rows.map { $0.copy() }
+                continuation.yield(snapshot)
             }
             let cancelImmediately = state.withLock { current -> Bool in
                 if current.terminated {
