@@ -814,6 +814,7 @@ final class ChangeTracker: @unchecked Sendable {
                 sql: "UPDATE _synchro_pending_changes SET lifecycle_state = 'cancelled_before_send', updated_at = ? WHERE lifecycle_state = 'unsealed'",
                 arguments: [SynchroDateCoding.now()]
             )
+            _ = try SynchroMeta.bumpIntegrityEpoch(db)
         }
     }
 
@@ -831,10 +832,117 @@ final class ChangeTracker: @unchecked Sendable {
     }
 
     func pendingChangeCount() throws -> Int {
-        try database.writeTransaction { db in
+        let (count, needsNormalization) = try database.readTransaction { db -> (Int, Bool) in
+            if try hasPendingNormalizationWork(db) {
+                return (0, true)
+            }
+            return (try countPendingChanges(db), false)
+        }
+        if !needsNormalization {
+            return count
+        }
+        return try database.writeTransaction { db in
             try normalizeUnsealedChains(db)
             return try countPendingChanges(db)
         }
+    }
+
+    /// Cheap read-only check so healthy polls avoid taking a SQLite write lock
+    /// while multi-entry chains or newly blocked dependents still normalize on demand.
+    private func hasPendingNormalizationWork(_ db: GRDB.Database) throws -> Bool {
+        let hasChain = try Bool.fetchOne(
+            db,
+            sql: """
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM _synchro_pending_changes
+                    WHERE lifecycle_state = 'unsealed'
+                      AND table_id IS NOT NULL
+                      AND pk_field_id IS NOT NULL
+                      AND pk_logical_type IS NOT NULL
+                    GROUP BY table_id, pk_field_id, pk_logical_type, record_id
+                    HAVING COUNT(*) > 1
+                )
+                """
+        ) ?? false
+        if hasChain {
+            return true
+        }
+        let hasBlockedDependent = try Bool.fetchOne(
+            db,
+            sql: """
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM _synchro_pending_changes AS child
+                    JOIN _synchro_pending_changes AS parent
+                      ON parent.mutation_id = child.dependency_mutation_id
+                    WHERE child.lifecycle_state = 'unsealed'
+                      AND parent.lifecycle_state IN ('blocked_by_predecessor', 'legacy_blocked')
+                )
+                """
+        ) ?? false
+        if hasBlockedDependent {
+            return true
+        }
+        return try Bool.fetchOne(
+            db,
+            sql: """
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM _synchro_pending_changes AS member
+                    WHERE member.lifecycle_state = 'unsealed'
+                      AND member.atomic_group_id IS NOT NULL
+                      AND member.atomic_group_id IN (
+                          SELECT other.atomic_group_id
+                          FROM _synchro_pending_changes AS other
+                          LEFT JOIN _synchro_pending_changes AS predecessor
+                            ON predecessor.mutation_id = other.dependency_mutation_id
+                          WHERE other.atomic_group_id IS NOT NULL
+                            AND 'blocked_by_predecessor' IN (other.lifecycle_state, predecessor.lifecycle_state)
+                      )
+                )
+                """
+        ) ?? false
+    }
+
+    func pendingChangeSummary() throws -> PendingChangeSummary {
+        try database.readTransaction { db in
+            try pendingChangeSummary(db)
+        }
+    }
+
+    func pendingChangeSummary(_ db: GRDB.Database) throws -> PendingChangeSummary {
+        var sendable = 0
+        var sealed = 0
+        var blocked = 0
+        var terminal = 0
+        let rows = try Row.fetchAll(
+            db,
+            sql: "SELECT lifecycle_state, COUNT(*) AS cnt FROM _synchro_pending_changes GROUP BY lifecycle_state"
+        )
+        for row in rows {
+            let state: String = row["lifecycle_state"]
+            let count: Int = row["cnt"]
+            switch state {
+            case "unsealed":
+                sendable += count
+            case "sealed":
+                sealed += count
+            case "blocked_by_predecessor", "legacy_blocked", "exceeds_push_limit":
+                blocked += count
+            case "accepted", "rejected", "superseded_before_send", "cancelled_before_send":
+                terminal += count
+            default:
+                break
+            }
+        }
+        return PendingChangeSummary(
+            unresolved: sendable + sealed + blocked,
+            sendable: sendable,
+            sealed: sealed,
+            blocked: blocked,
+            terminal: terminal
+        )
     }
 
     /// Counts pending changes without normalization, so a read-only snapshot can use it.
@@ -1081,7 +1189,19 @@ final class ChangeTracker: @unchecked Sendable {
                         """,
                     arguments: [resolutionID, now, depID]
                 )
+                try db.execute(
+                    sql: """
+                        DELETE FROM _synchro_row_protection
+                        WHERE mutation_id = ?
+                          AND EXISTS (
+                              SELECT 1 FROM _synchro_pending_changes
+                              WHERE mutation_id = ? AND discarded_by_resolution_id IS NOT NULL
+                          )
+                        """,
+                    arguments: [depID, depID]
+                )
             }
+            _ = try SynchroMeta.bumpIntegrityEpoch(db)
 
             func hasLaterAuthoritativeOutcome(_ info: AffectedRowInfo) throws -> Bool {
                 try Row.fetchOne(

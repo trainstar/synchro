@@ -69,24 +69,40 @@ private final class ProvenanceMaintenanceWorkObserver: TransactionObserver, @unc
     }
 }
 
+private struct TableChangeObserverEntry: Sendable {
+    let tables: Set<String>?
+    let callback: @Sendable () -> Void
+}
+
 final class SynchroDatabase: @unchecked Sendable {
     let dbPool: DatabasePool
     let path: String
     private let applicationPolicy = ApplicationSQLPolicy()
     private let provenanceMaintenanceWorkObserver: ProvenanceMaintenanceWorkObserver
+    private let syncTableChangeObserver = CommittedTableChangeObserver()
+    private let syncWriteDrainLock = NSLock()
     private var applicationDatabase: ApplicationDatabase!
-    private let changeObservers = OSAllocatedUnfairLock(initialState: [UUID: @Sendable () -> Void]())
+    private let changeObservers = OSAllocatedUnfairLock(initialState: [UUID: TableChangeObserverEntry]())
+
+    static func currentDataVersion(_ db: GRDB.Database) -> Int64 {
+        (try? Int64.fetchOne(db, sql: "PRAGMA data_version")) ?? -1
+    }
 
     init(path: String) throws {
         self.path = path
         let provenanceMaintenanceWorkObserver = ProvenanceMaintenanceWorkObserver()
         self.provenanceMaintenanceWorkObserver = provenanceMaintenanceWorkObserver
+        let syncTableChangeObserver = self.syncTableChangeObserver
         var config = Configuration()
         config.journalMode = .wal
         config.busyMode = .timeout(5)
         config.prepareDatabase { database in
             database.add(
                 transactionObserver: provenanceMaintenanceWorkObserver,
+                extent: .databaseLifetime
+            )
+            database.add(
+                transactionObserver: syncTableChangeObserver,
                 extent: .databaseLifetime
             )
         }
@@ -118,10 +134,10 @@ final class SynchroDatabase: @unchecked Sendable {
     }
 
     func execute(_ sql: String, params: [(any DatabaseValueConvertible)?]?) throws -> ExecResult {
-        let result = try applicationDatabase.write { transaction in
+        let (result, changes) = try applicationDatabase.write { transaction in
             try transaction.execute(sql, params: params)
         }
-        notifyDatabaseChange()
+        notifyDatabaseChange(changes, externalToPool: true)
         return result
     }
 
@@ -134,31 +150,73 @@ final class SynchroDatabase: @unchecked Sendable {
     }
 
     func writeTransaction<T>(_ block: (GRDB.Database) throws -> T) throws -> T {
-        let (result, changedRows) = try dbPool.write { db in
-            let changesBefore = db.totalChangesCount
-            let result = try block(db)
-            return (result, db.totalChangesCount != changesBefore)
+        syncWriteDrainLock.lock()
+        syncTableChangeObserver.resetPendingAndCommitted()
+        let result: T
+        let changedRows: Bool
+        let changes: CommittedTableChanges
+        do {
+            (result, changedRows) = try dbPool.write { db in
+                let changesBefore = db.totalChangesCount
+                let result = try block(db)
+                return (result, db.totalChangesCount != changesBefore)
+            }
+            changes = syncTableChangeObserver.takeCommittedChanges()
+            syncWriteDrainLock.unlock()
+        } catch {
+            syncTableChangeObserver.resetPendingAndCommitted()
+            syncWriteDrainLock.unlock()
+            throw error
         }
         // A notification restarts the push debounce. A write that changed no rows must not delay the push.
         if changedRows {
-            notifyDatabaseChange()
+            let effectiveChanges: CommittedTableChanges
+            if case .none = changes {
+                effectiveChanges = .fullDatabase
+            } else {
+                effectiveChanges = changes
+            }
+            notifyDatabaseChange(effectiveChanges, externalToPool: false)
         }
         return result
     }
 
     func writeSyncLockedTransaction<T>(_ block: (GRDB.Database) throws -> T) throws -> T {
-        let result = try dbPool.write { db in
-            try SynchroMeta.setSyncLock(db, locked: true)
-            do {
-                let result = try block(db)
-                try SynchroMeta.setSyncLock(db, locked: false)
-                return result
-            } catch {
-                try? SynchroMeta.setSyncLock(db, locked: false)
-                throw error
+        syncWriteDrainLock.lock()
+        syncTableChangeObserver.resetPendingAndCommitted()
+        let result: T
+        let changedRows: Bool
+        let changes: CommittedTableChanges
+        do {
+            (result, changedRows) = try dbPool.write { db in
+                try SynchroMeta.setSyncLock(db, locked: true)
+                do {
+                    let changesBefore = db.totalChangesCount
+                    let result = try block(db)
+                    let blockChanged = db.totalChangesCount != changesBefore
+                    try SynchroMeta.setSyncLock(db, locked: false)
+                    return (result, blockChanged)
+                } catch {
+                    try? SynchroMeta.setSyncLock(db, locked: false)
+                    throw error
+                }
             }
+            changes = syncTableChangeObserver.takeCommittedChanges()
+            syncWriteDrainLock.unlock()
+        } catch {
+            syncTableChangeObserver.resetPendingAndCommitted()
+            syncWriteDrainLock.unlock()
+            throw error
         }
-        notifyDatabaseChange()
+        if changedRows {
+            let effectiveChanges: CommittedTableChanges
+            if case .none = changes {
+                effectiveChanges = .fullDatabase
+            } else {
+                effectiveChanges = changes
+            }
+            notifyDatabaseChange(effectiveChanges, externalToPool: false)
+        }
         return result
     }
 
@@ -180,6 +238,7 @@ final class SynchroDatabase: @unchecked Sendable {
                 do {
                     try SynchroMeta.setSyncLock(db, locked: true)
                     let value = try block(db)
+                    _ = try SynchroMeta.bumpIntegrityEpoch(db)
                     try SynchroMeta.setSyncLock(db, locked: false)
                     try db.checkForeignKeys()
                     try db.commit()
@@ -192,15 +251,18 @@ final class SynchroDatabase: @unchecked Sendable {
             try db.execute(sql: "PRAGMA foreign_keys = \(foreignKeys ? "ON" : "OFF")")
             return try result.get()
         }
-        notifyDatabaseChange()
+        syncWriteDrainLock.lock()
+        _ = syncTableChangeObserver.takeCommittedChanges()
+        syncWriteDrainLock.unlock()
+        notifyDatabaseChange(.fullDatabase, externalToPool: true)
         return result
     }
 
     func applicationWriteTransaction<T>(
         _ block: (ApplicationTransaction) throws -> T
     ) throws -> T {
-        let result = try applicationDatabase.write(block)
-        notifyDatabaseChange()
+        let (result, changes) = try applicationDatabase.write(block)
+        notifyDatabaseChange(changes, externalToPool: true)
         return result
     }
 
@@ -208,8 +270,8 @@ final class SynchroDatabase: @unchecked Sendable {
         validate: (GRDB.Database, String) throws -> Void,
         _ block: (ApplicationTransaction) throws -> T
     ) throws -> T {
-        let result = try applicationDatabase.atomicWrite(validate: validate, block)
-        notifyDatabaseChange()
+        let (result, changes) = try applicationDatabase.atomicWrite(validate: validate, block)
+        notifyDatabaseChange(changes, externalToPool: true)
         return result
     }
 
@@ -236,7 +298,7 @@ final class SynchroDatabase: @unchecked Sendable {
         guard Set(columnNames).count == columnNames.count else {
             throw SynchroError.invalidResponse(message: "authored write column names must be unique")
         }
-        let result = try applicationDatabase.write(
+        let (result, changes) = try applicationDatabase.write(
             context: .authored(
                 tableName: tableName,
                 operation: operation.lowercased(),
@@ -244,21 +306,21 @@ final class SynchroDatabase: @unchecked Sendable {
             ),
             block
         )
-        notifyDatabaseChange()
+        notifyDatabaseChange(changes, externalToPool: true)
         return result
     }
 
     // MARK: - Batch
 
     func executeBatch(_ statements: [SQLStatement]) throws -> Int {
-        let total = try applicationDatabase.write { transaction in
+        let (total, changes) = try applicationDatabase.write { transaction in
             var total = 0
             for stmt in statements {
                 total += try transaction.execute(stmt.sql, params: stmt.params).rowsAffected
             }
             return total
         }
-        notifyDatabaseChange()
+        notifyDatabaseChange(changes, externalToPool: true)
         return total
     }
 
@@ -310,9 +372,13 @@ final class SynchroDatabase: @unchecked Sendable {
     // MARK: - Observation
 
     func onChange(tables: [String], callback: @escaping @Sendable () -> Void) -> DatabaseCancellable {
-        _ = tables
+        let normalizedTables: Set<String>? = tables.isEmpty
+            ? nil
+            : Set(tables.map { $0.lowercased(with: Locale(identifier: "en_US_POSIX")) })
         let id = UUID()
-        changeObservers.withLock { $0[id] = callback }
+        changeObservers.withLock {
+            $0[id] = TableChangeObserverEntry(tables: normalizedTables, callback: callback)
+        }
         return AnyDatabaseCancellable { [weak self] in
             _ = self?.changeObservers.withLock { $0.removeValue(forKey: id) }
         }
@@ -348,19 +414,57 @@ final class SynchroDatabase: @unchecked Sendable {
         try dbPool.close()
     }
 
-    private func notifyDatabaseChange() {
-        do {
-            // Application writes use another connection. GRDB cannot detect those commits itself.
-            try dbPool.write { db in
-                try db.notifyChanges(in: .fullDatabase)
-            }
-        } catch {
-            Logger(subsystem: "com.trainstar.synchro", category: "database")
-                .error("Database observation notification failed")
+    private func notifyDatabaseChange(_ changes: CommittedTableChanges, externalToPool: Bool) {
+        let changedTables: Set<String>?
+        switch changes {
+        case .none:
+            return
+        case .tables(let tables):
+            changedTables = tables
+        case .fullDatabase:
+            changedTables = nil
         }
-        let callbacks = changeObservers.withLock { Array($0.values) }
-        for callback in callbacks {
-            callback()
+
+        if externalToPool {
+            do {
+                // Application writes use another connection. Notify GRDB of only the
+                // committed table regions (falling back to .fullDatabase for DDL,
+                // WITHOUT ROWID changes, or dropped tables).
+                try dbPool.write { db in
+                    if let tables = changedTables, !tables.isEmpty {
+                        var combined = DatabaseRegion()
+                        var missingTable = false
+                        for table in tables {
+                            if try db.tableExists(table) {
+                                combined.formUnion(try Table<Row>(table).databaseRegion(db))
+                            } else {
+                                missingTable = true
+                                break
+                            }
+                        }
+                        if missingTable || combined.isEmpty {
+                            try db.notifyChanges(in: .fullDatabase)
+                        } else {
+                            try db.notifyChanges(in: combined)
+                        }
+                    } else {
+                        try db.notifyChanges(in: .fullDatabase)
+                    }
+                }
+            } catch {
+                Logger(subsystem: "com.trainstar.synchro", category: "database")
+                    .error("Database observation notification failed")
+            }
+        }
+        let normalizedChangedTables: Set<String>? = changedTables.map { tables in
+            Set(tables.map { $0.lowercased(with: Locale(identifier: "en_US_POSIX")) })
+        }
+        let entries = changeObservers.withLock { Array($0.values) }
+        for entry in entries {
+            if let watchedTables = entry.tables, let normalizedChangedTables {
+                guard !watchedTables.isDisjoint(with: normalizedChangedTables) else { continue }
+            }
+            entry.callback()
         }
     }
 
@@ -960,6 +1064,62 @@ final class SynchroDatabase: @unchecked Sendable {
                 if !columns.contains("discarded_by_resolution_id") {
                     try db.execute(sql: "ALTER TABLE _synchro_pending_changes ADD COLUMN discarded_by_resolution_id TEXT")
                 }
+            }
+        }
+        migrator.registerMigration("synchro_v20_integrity_verification_and_retry") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS _synchro_integrity_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    integrity_epoch INTEGER NOT NULL DEFAULT 1
+                )
+                """)
+            try db.execute(sql: "INSERT OR IGNORE INTO _synchro_integrity_state (singleton, integrity_epoch) VALUES (1, 1)")
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS _synchro_scope_verification (
+                    scope_id TEXT PRIMARY KEY,
+                    verified_epoch INTEGER NOT NULL,
+                    verified_schema_hash TEXT NOT NULL,
+                    verified_client_generation INTEGER NOT NULL,
+                    verified_scope_generation INTEGER NOT NULL,
+                    verified_checksum TEXT NOT NULL,
+                    last_full_audit_at_ms INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS _synchro_scope_retry_state (
+                    scope_id TEXT PRIMARY KEY,
+                    failure_kind TEXT NOT NULL,
+                    consecutive_restarts INTEGER NOT NULL,
+                    next_retry_at_ms INTEGER NOT NULL,
+                    last_progress_cursor TEXT
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS _synchro_row_protection (
+                    mutation_id TEXT PRIMARY KEY,
+                    table_name TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    operation TEXT,
+                    local_order INTEGER
+                )
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_synchro_row_protection_record
+                ON _synchro_row_protection (table_name, record_id)
+                """)
+            if try db.tableExists("_synchro_rejected_mutations") {
+                try db.execute(sql: """
+                    INSERT OR IGNORE INTO _synchro_row_protection
+                        (mutation_id, table_name, record_id, operation, local_order)
+                    SELECT rejected.mutation_id, rejected.table_name, rejected.record_id,
+                           pending.operation, pending.local_order
+                    FROM _synchro_rejected_mutations AS rejected
+                    LEFT JOIN _synchro_pending_changes AS pending
+                      ON pending.mutation_id = rejected.mutation_id
+                    WHERE rejected.status = 'rejected_terminal'
+                      AND rejected.server_row_json IS NULL
+                      AND rejected.server_version IS NULL
+                    """)
             }
         }
         try migrator.migrate(dbPool)

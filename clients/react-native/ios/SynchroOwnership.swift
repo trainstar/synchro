@@ -123,51 +123,150 @@ final class ReactEventTarget: @unchecked Sendable {
 }
 
 final class AuthRequestStore: Sendable {
+    private enum Entry: Sendable {
+        case reserved(generation: UInt64)
+        case active(continuation: CheckedContinuation<String, Error>, generation: UInt64)
+    }
+
     private struct State: Sendable {
         var acceptsRequests = false
-        var continuations: [String: CheckedContinuation<String, Error>] = [:]
+        var generation: UInt64 = 0
+        var entries: [String: Entry] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     func activate() {
-        state.withLock { $0.acceptsRequests = true }
+        state.withLock { state in
+            state.acceptsRequests = true
+            state.generation &+= 1
+        }
     }
 
+    /// Direct insertion helper preserved for unit tests.
     func insert(_ continuation: CheckedContinuation<String, Error>, for requestID: String) -> Bool {
         state.withLock { state in
             guard state.acceptsRequests else { return false }
-            state.continuations[requestID] = continuation
+            state.entries[requestID] = .active(continuation: continuation, generation: state.generation)
             return true
         }
     }
 
     func resolve(_ requestID: String, token: String) {
-        let continuation = state.withLock { $0.continuations.removeValue(forKey: requestID) }
+        let continuation = state.withLock { state -> CheckedContinuation<String, Error>? in
+            guard case .active(let continuation, _)? = state.entries.removeValue(forKey: requestID) else {
+                return nil
+            }
+            return continuation
+        }
         continuation?.resume(returning: token)
     }
 
     func reject(_ requestID: String, error: Error) {
-        let continuation = state.withLock { $0.continuations.removeValue(forKey: requestID) }
+        let continuation = state.withLock { state -> CheckedContinuation<String, Error>? in
+            guard case .active(let continuation, _)? = state.entries.removeValue(forKey: requestID) else {
+                return nil
+            }
+            return continuation
+        }
         continuation?.resume(throwing: error)
     }
 
-    func cancelAll() {
-        let continuations = state.withLock { state in
-            state.acceptsRequests = false
-            let continuations = Array(state.continuations.values)
-            state.continuations.removeAll()
-            return continuations
+    func cancel(_ requestID: String, reason: String) {
+        let continuation = state.withLock { state -> CheckedContinuation<String, Error>? in
+            guard let entry = state.entries.removeValue(forKey: requestID) else {
+                return nil
+            }
+            if case .active(let continuation, _) = entry {
+                return continuation
+            }
+            return nil
         }
-        let error = NSError(
-            domain: "SynchroModule",
-            code: 0,
-            userInfo: [NSLocalizedDescriptionKey: "client closed"]
-        )
+        continuation?.resume(throwing: makeError(reason))
+    }
+
+    func suspendRequests(reason: String) {
+        let continuations = state.withLock { state -> [CheckedContinuation<String, Error>] in
+            state.acceptsRequests = false
+            state.generation &+= 1
+            let active = state.entries.values.compactMap { entry -> CheckedContinuation<String, Error>? in
+                if case .active(let continuation, _) = entry { return continuation }
+                return nil
+            }
+            state.entries.removeAll()
+            return active
+        }
+        let error = makeError(reason)
         continuations.forEach { $0.resume(throwing: error) }
     }
 
+    func cancelAll() {
+        suspendRequests(reason: "client closed")
+    }
+
+    func awaitToken(
+        timeoutNanoseconds: UInt64 = 30_000_000_000,
+        emit: @escaping @Sendable (String) -> Void
+    ) async throws -> String {
+        let requestID = UUID().uuidString
+        let capturedGeneration: UInt64? = state.withLock { state in
+            guard state.acceptsRequests else { return nil }
+            state.entries[requestID] = .reserved(generation: state.generation)
+            return state.generation
+        }
+        guard let capturedGeneration else {
+            throw makeError("authentication request cancelled")
+        }
+
+        let timeoutTask = Task { [self] in
+            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            guard !Task.isCancelled else { return }
+            self.cancel(requestID, reason: "authentication request timed out")
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let installed = state.withLock { state -> Bool in
+                    guard !Task.isCancelled,
+                          state.acceptsRequests,
+                          state.generation == capturedGeneration,
+                          case .reserved(let gen)? = state.entries[requestID],
+                          gen == capturedGeneration else {
+                        state.entries.removeValue(forKey: requestID)
+                        return false
+                    }
+                    state.entries[requestID] = .active(
+                        continuation: continuation,
+                        generation: capturedGeneration
+                    )
+                    return true
+                }
+                guard installed else {
+                    continuation.resume(throwing: makeError("authentication request cancelled"))
+                    return
+                }
+                emit(requestID)
+            }
+        } onCancel: {
+            self.cancel(requestID, reason: "authentication task cancelled")
+        }
+    }
+
     var count: Int {
-        state.withLock { $0.continuations.count }
+        state.withLock { state in
+            state.entries.values.reduce(0) { acc, entry in
+                if case .active = entry { return acc + 1 }
+                return acc
+            }
+        }
+    }
+
+    private func makeError(_ reason: String) -> NSError {
+        NSError(
+            domain: "SynchroModule",
+            code: 0,
+            userInfo: [NSLocalizedDescriptionKey: reason]
+        )
     }
 }

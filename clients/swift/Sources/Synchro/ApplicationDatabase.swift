@@ -110,6 +110,50 @@ private func applicationSQLiteAuthorizer(
         )
 }
 
+private func applicationSQLiteUpdateHook(
+    _ context: UnsafeMutableRawPointer?,
+    _ operation: CInt,
+    _ databaseName: UnsafePointer<CChar>?,
+    _ tableName: UnsafePointer<CChar>?,
+    _ rowID: sqlite3_int64
+) {
+    _ = operation
+    _ = databaseName
+    _ = rowID
+    guard let context, let tableName else { return }
+    Unmanaged<SQLiteUpdateHookTracker>
+        .fromOpaque(context)
+        .takeUnretainedValue()
+        .record(tableName: String(cString: tableName))
+}
+
+private final class SQLiteUpdateHookTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tables: Set<String> = []
+    private var eventCount: Int = 0
+
+    func reset() {
+        lock.lock()
+        tables.removeAll(keepingCapacity: true)
+        eventCount = 0
+        lock.unlock()
+    }
+
+    func record(tableName: String) {
+        lock.lock()
+        tables.insert(tableName)
+        eventCount += 1
+        lock.unlock()
+    }
+
+    func snapshot() -> (tables: Set<String>, eventCount: Int) {
+        lock.lock()
+        let copy = (tables, eventCount)
+        lock.unlock()
+        return copy
+    }
+}
+
 /// Enforces the application SQLite boundary at statement compilation time.
 ///
 /// SQLite reports resolved target objects to the authorizer. Aliases, CTEs,
@@ -287,7 +331,8 @@ final class ApplicationSQLPolicy: @unchecked Sendable {
     private func isSDKWriteTable(_ name: String) -> Bool {
         switch normalized(name) {
         case "_synchro_capture_context", "_synchro_capture_fields",
-             "_synchro_meta", "_synchro_pending_changes", "_synchro_mutation_values":
+             "_synchro_meta", "_synchro_pending_changes", "_synchro_mutation_values",
+             "_synchro_integrity_state":
             return true
         default:
             return false
@@ -337,18 +382,112 @@ enum ApplicationCaptureContext {
     case authored(tableName: String, operation: String, columnNames: [String])
 }
 
+enum CommittedTableChanges: Sendable {
+    case none
+    case tables(Set<String>)
+    case fullDatabase
+}
+
+final class CommittedTableChangeObserver: TransactionObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingTables: Set<String> = []
+    private var pendingUnspecified = false
+    private var committedTables: Set<String> = []
+    private var committedUnspecified = false
+
+    func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+        true
+    }
+
+    func databaseDidChange() {
+        // SQLite update hooks do not report WITHOUT ROWID row changes; fall back
+        // to full-database notification when unspecified changes occur.
+        lock.lock()
+        pendingUnspecified = true
+        lock.unlock()
+    }
+
+    func databaseDidChange(with event: DatabaseEvent) {
+        lock.lock()
+        pendingTables.insert(event.tableName)
+        lock.unlock()
+    }
+
+    func databaseDidCommit(_ db: GRDB.Database) {
+        _ = db
+        lock.lock()
+        committedTables.formUnion(pendingTables)
+        if pendingUnspecified {
+            committedUnspecified = true
+        }
+        pendingTables.removeAll(keepingCapacity: true)
+        pendingUnspecified = false
+        lock.unlock()
+    }
+
+    func databaseDidRollback(_ db: GRDB.Database) {
+        _ = db
+        lock.lock()
+        pendingTables.removeAll(keepingCapacity: true)
+        pendingUnspecified = false
+        lock.unlock()
+    }
+
+    func resetPendingAndCommitted() {
+        lock.lock()
+        pendingTables.removeAll(keepingCapacity: true)
+        pendingUnspecified = false
+        committedTables.removeAll(keepingCapacity: true)
+        committedUnspecified = false
+        lock.unlock()
+    }
+
+    func takeCommittedChanges() -> CommittedTableChanges {
+        lock.lock()
+        let unspecified = committedUnspecified
+        let tables = committedTables
+        committedUnspecified = false
+        committedTables.removeAll(keepingCapacity: true)
+        lock.unlock()
+        if unspecified {
+            return .fullDatabase
+        }
+        if tables.isEmpty {
+            return .none
+        }
+        return .tables(tables)
+    }
+}
+
 final class ApplicationDatabase: @unchecked Sendable {
+    private struct VerifiedTriggerCacheKey: Equatable {
+        let schemaCookie: Int64
+        let schemaHash: String
+    }
+
     private let queue: DatabaseQueue
     private let policy: ApplicationSQLPolicy
+    private let updateHookTracker = SQLiteUpdateHookTracker()
+    private let writeDrainLock = NSLock()
     private let writableColumnsLock = NSLock()
     private var syncedTablesByName: [String: LocalSchemaTable] = [:]
+    private var verifiedTriggerCache: VerifiedTriggerCacheKey?
 
     init(path: String, policy: ApplicationSQLPolicy) throws {
         self.policy = policy
+        let updateHookTracker = self.updateHookTracker
         var configuration = Configuration()
         configuration.busyMode = .timeout(5)
         configuration.prepareDatabase { database in
             try policy.install(on: database)
+            // ApplicationSQLPolicy installs sqlite3_set_authorizer, which replaces
+            // GRDB's statement authorizer. Track rowid mutations directly through
+            // sqlite3_update_hook so committed table-scoped notifications remain exact.
+            sqlite3_update_hook(
+                database.sqliteConnection,
+                applicationSQLiteUpdateHook,
+                Unmanaged.passUnretained(updateHookTracker).toOpaque()
+            )
         }
         queue = try DatabaseQueue(path: path, configuration: configuration)
     }
@@ -358,10 +497,11 @@ final class ApplicationDatabase: @unchecked Sendable {
         syncedTablesByName = Dictionary(uniqueKeysWithValues: tables.map { table in
             (normalized(table.tableName), table)
         })
+        verifiedTriggerCache = nil
         writableColumnsLock.unlock()
     }
 
-    func write<T>(_ body: (ApplicationTransaction) throws -> T) throws -> T {
+    func write<T>(_ body: (ApplicationTransaction) throws -> T) throws -> (result: T, changes: CommittedTableChanges) {
         try managedWrite { database in
             try body(capturingTransaction(database))
         }
@@ -374,7 +514,7 @@ final class ApplicationDatabase: @unchecked Sendable {
     func atomicWrite<T>(
         validate: (GRDB.Database, String) throws -> Void,
         _ body: (ApplicationTransaction) throws -> T
-    ) throws -> T {
+    ) throws -> (result: T, changes: CommittedTableChanges) {
         try managedWrite { database in
             let groupID = UUID().uuidString.lowercased()
             try sdkWrite {
@@ -410,7 +550,7 @@ final class ApplicationDatabase: @unchecked Sendable {
     func write<T>(
         context: ApplicationCaptureContext,
         _ body: (ApplicationTransaction) throws -> T
-    ) throws -> T {
+    ) throws -> (result: T, changes: CommittedTableChanges) {
         try managedWrite { database in
             try withCaptureContext(context, database: database) {
                 try body(ApplicationTransaction(database: database))
@@ -420,14 +560,148 @@ final class ApplicationDatabase: @unchecked Sendable {
 
     /// GRDB begins the transaction before this closure and commits or rolls
     /// back after it, so the transaction-control scope ends before either.
-    private func managedWrite<T>(_ body: (GRDB.Database) throws -> T) throws -> T {
-        try queue.write { database in
+    private func managedWrite<T>(_ body: (GRDB.Database) throws -> T) throws -> (result: T, changes: CommittedTableChanges) {
+        writeDrainLock.lock()
+        defer { writeDrainLock.unlock() }
+        updateHookTracker.reset()
+        let (result, changeDelta, schemaChanged, hookSnapshot): (T, Int, Bool, (tables: Set<String>, eventCount: Int)) = try queue.write { database in
             policy.openManagedWriteScope()
             defer { policy.closeManagedWriteScope() }
+            try verifyInstalledCaptureTriggersIfNeeded(database)
+            let schemaBefore = try Int64.fetchOne(database, sql: "PRAGMA schema_version") ?? -1
+            let changesBefore = database.totalChangesCount
+            updateHookTracker.reset()
             let result = try body(database)
             try requireNoCaptureContext(database)
-            return result
+            let delta = database.totalChangesCount - changesBefore
+            let schemaAfter = try Int64.fetchOne(database, sql: "PRAGMA schema_version") ?? -1
+            let snapshot = updateHookTracker.snapshot()
+            if delta > 0 {
+                try sdkWrite {
+                    _ = try SynchroMeta.bumpIntegrityEpoch(database)
+                }
+            }
+            return (result, delta, schemaAfter != schemaBefore, snapshot)
         }
+        let changes: CommittedTableChanges
+        if schemaChanged || changeDelta > hookSnapshot.eventCount {
+            // DDL or WITHOUT ROWID row writes do not fire sqlite3_update_hook for every change.
+            changes = .fullDatabase
+        } else if !hookSnapshot.tables.isEmpty {
+            changes = .tables(hookSnapshot.tables)
+        } else if changeDelta > 0 {
+            changes = .fullDatabase
+        } else {
+            changes = .none
+        }
+        return (result, changes)
+    }
+
+    /// Verifies that every expected CDC trigger definition matches canonical generated DDL
+    /// whenever SQLite's schema cookie or Synchro's schema hash changes (M08).
+    private func verifyInstalledCaptureTriggersIfNeeded(_ database: GRDB.Database) throws {
+        writableColumnsLock.lock()
+        let syncedTables = Array(syncedTablesByName.values)
+        let cached = verifiedTriggerCache
+        writableColumnsLock.unlock()
+        guard !syncedTables.isEmpty else { return }
+
+        let schemaCookie = try Int64.fetchOne(database, sql: "PRAGMA schema_version") ?? -1
+        let schemaHash = try sdkWrite {
+            try SynchroMeta.get(database, key: .schemaHash) ?? ""
+        }
+        let key = VerifiedTriggerCacheKey(schemaCookie: schemaCookie, schemaHash: schemaHash)
+        if schemaCookie >= 0, cached == key {
+            return
+        }
+
+        var expectedByName: [String: String] = [:]
+        for table in syncedTables {
+            let names = [
+                "_synchro_cdc_insert_\(table.tableName)",
+                "_synchro_cdc_update_\(table.tableName)",
+                "_synchro_cdc_delete_\(table.tableName)",
+            ]
+            let generatedCreates = SQLiteSchema.generateCDCTriggers(table: table).filter {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("CREATE TRIGGER")
+            }
+            guard generatedCreates.count == names.count else {
+                throw SynchroError.invalidResponse(message: "generated capture trigger set is invalid")
+            }
+            for (name, createSQL) in zip(names, generatedCreates) {
+                expectedByName[name] = Self.canonicalDDL(createSQL)
+            }
+        }
+
+        let installedRows = try Row.fetchAll(
+            database,
+            sql: #"SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '\_synchro\_cdc\_%' ESCAPE '\'"#
+        )
+        var installedByName: [String: String] = [:]
+        for row in installedRows {
+            if let name: String = row["name"], let sql: String = row["sql"], !sql.isEmpty {
+                installedByName[name] = Self.canonicalDDL(sql)
+            }
+        }
+        for (name, expectedSQL) in expectedByName {
+            guard let installedSQL = installedByName[name], installedSQL == expectedSQL else {
+                writableColumnsLock.lock()
+                verifiedTriggerCache = nil
+                writableColumnsLock.unlock()
+                throw SynchroError.invalidResponse(message: "required Synchro capture trigger \(name) is missing or modified")
+            }
+        }
+
+        if schemaCookie >= 0 {
+            writableColumnsLock.lock()
+            verifiedTriggerCache = key
+            writableColumnsLock.unlock()
+        }
+    }
+
+    private static func canonicalDDL(_ source: String) -> String {
+        var output = String()
+        output.reserveCapacity(source.count)
+        var pendingSpace = false
+        var quote: Character? = nil
+        let chars = Array(source)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            i += 1
+            if let q = quote {
+                output.append(ch)
+                if ch == q {
+                    if q != "]", i < chars.count, chars[i] == q {
+                        output.append(chars[i])
+                        i += 1
+                    } else {
+                        quote = nil
+                    }
+                }
+            } else if ch.isWhitespace {
+                pendingSpace = !output.isEmpty
+            } else {
+                if pendingSpace { output.append(" ") }
+                output.append(ch)
+                pendingSpace = false
+                if ch == "'" || ch == "\"" || ch == "`" {
+                    quote = ch
+                } else if ch == "[" {
+                    quote = "]"
+                }
+            }
+        }
+        var end = output.endIndex
+        while end > output.startIndex {
+            let prev = output.index(before: end)
+            if output[prev] == ";" || output[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(output[..<end])
     }
 
     /// A callback can catch a statement error and continue. Residual context

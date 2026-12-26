@@ -23,6 +23,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import java.security.MessageDigest
 
 class SynchroClient(private val config: SynchroConfig, context: Context) {
     init {
@@ -30,7 +31,7 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
             SeedDatabaseInstaller.installIfNeeded(context, seedPath, config.dbPath)
         }
     }
-    private val database: SynchroDatabase = SynchroDatabase.open(context, config.dbPath)
+    private val database: SynchroDatabase = openAndBindDatabase(context, config)
     private val okHttpClient: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
@@ -48,7 +49,8 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
         schemaManager = schemaManager,
         changeTracker = changeTracker,
         pullProcessor = pullProcessor,
-        pushProcessor = pushProcessor
+        pushProcessor = pushProcessor,
+        liveEventsOkHttpClient = okHttpClient,
     )
     private val application: Application? = context.applicationContext as? Application
     private val lifecycleObserver: Application.ActivityLifecycleCallbacks? = application?.let { app ->
@@ -168,6 +170,8 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
     // MARK: - Sync Status
 
     fun pendingChangeCount(): Int = changeTracker.pendingChangeCount()
+
+    fun pendingChangeSummary(): PendingChangeSummary = changeTracker.pendingChangeSummary()
 
     fun getSyncStatus(): SyncStatus = syncEngine.getSyncStatus()
 
@@ -1077,6 +1081,138 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
         val SCHEMA_HASH = Regex("[0-9a-f]{64}")
         val CHECKSUM_KEYS = setOf("algorithm", "version", "encoding", "digest")
         val RECEIPT_JSON = Json { ignoreUnknownKeys = false }
+
+        fun openAndBindDatabase(context: Context, config: SynchroConfig): SynchroDatabase {
+            if (config.clientID.isEmpty()) {
+                throw SynchroError.InvalidResponse("configured client ID is empty")
+            }
+            val database = SynchroDatabase.open(context, config.dbPath)
+            try {
+                database.writeTransaction { db ->
+                    val clientBindings = listOfNotNull(
+                        SynchroMeta.get(db, MetaKey.CLIENT_ID),
+                        SynchroMeta.get(db, MetaKey.CLIENT_SERVER_ID),
+                    ).toSet()
+                    if (clientBindings.size > 1 || clientBindings.singleOrNull()?.let { it != config.clientID } == true) {
+                        throw SynchroError.InvalidResponse("database is bound to a different client ID")
+                    }
+                    val isUnboundSeed = SynchroMeta.get(db, MetaKey.SNAPSHOT_COMPLETE) == "1" &&
+                        SynchroMeta.getInt64(db, MetaKey.CLIENT_GENERATION) == 0L
+                    if (clientBindings.isEmpty() && !isUnboundSeed) {
+                        SynchroMeta.set(db, MetaKey.CLIENT_ID, config.clientID)
+                    }
+
+                    val configuredAccount = config.accountID?.trim()
+                    val configuredAccountBinding = configuredAccount?.let { accountBindingDigest(it) }
+                    val existingAccount = SynchroMeta.get(db, MetaKey.ACCOUNT_ID)
+                    val normalizedServer = canonicalServerIdentity(config.serverURL)
+                    val existingServer = SynchroMeta.get(db, MetaKey.SERVER_IDENTITY)
+
+                    if (configuredAccountBinding != null) {
+                        if (existingAccount != null && existingAccount != configuredAccountBinding) {
+                            throw SynchroError.InvalidResponse("database is bound to a different account")
+                        }
+                        if (existingServer != null && existingServer != normalizedServer) {
+                            throw SynchroError.InvalidResponse("database is bound to a different server")
+                        }
+                        if (existingAccount == null) {
+                            val hasPriorState = !isUnboundSeed && (
+                                SynchroMeta.getInt64(db, MetaKey.CLIENT_GENERATION) > 0L ||
+                                    SynchroMeta.getAllScopes(db).isNotEmpty() ||
+                                    hasAnyUserApplicationRows(db)
+                                )
+                            if (hasPriorState) {
+                                throw SynchroError.InvalidResponse(
+                                    "existing populated database lacks an account binding"
+                                )
+                            }
+                            SynchroMeta.set(db, MetaKey.ACCOUNT_ID, configuredAccountBinding)
+                        }
+                        if (existingServer == null) {
+                            SynchroMeta.set(db, MetaKey.SERVER_IDENTITY, normalizedServer)
+                        }
+                    } else if (existingAccount != null) {
+                        throw SynchroError.InvalidResponse("database requires an account binding")
+                    }
+                }
+                return database
+            } catch (error: Throwable) {
+                try {
+                    database.close()
+                } catch (closeError: Throwable) {
+                    error.addSuppressed(closeError)
+                }
+                throw error
+            }
+        }
+
+        private fun accountBindingDigest(accountId: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update("synchro:v1:account-binding\u0000".toByteArray(Charsets.UTF_8))
+            digest.update(accountId.toByteArray(Charsets.UTF_8))
+            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            return "sha256:$hex"
+        }
+
+        private fun hasAnyUserApplicationRows(db: SQLiteDatabase): Boolean {
+            val tables = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0)
+                    if (!name.startsWith("sqlite_") &&
+                        !name.startsWith("_synchro_") &&
+                        name != "android_metadata"
+                    ) {
+                        tables += name
+                    }
+                }
+            }
+            for (table in tables) {
+                val hasRow = db.rawQuery(
+                    "SELECT 1 FROM ${SQLiteHelpers.quoteIdentifier(table)} LIMIT 1",
+                    null,
+                ).use { cursor -> cursor.moveToFirst() }
+                if (hasRow) return true
+            }
+            return false
+        }
+
+        private fun canonicalServerIdentity(rawURL: String): String {
+            val trimmed = rawURL.trim()
+            return try {
+                val uri = java.net.URI(trimmed)
+                val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT)
+                val host = uri.host?.lowercase(java.util.Locale.ROOT)
+                if (scheme == null || host == null) {
+                    return trimmed.trimEnd('/')
+                }
+                val port = when {
+                    scheme == "https" && uri.port == 443 -> -1
+                    scheme == "http" && uri.port == 80 -> -1
+                    else -> uri.port
+                }
+                val path = (uri.rawPath ?: "").trimEnd('/')
+                buildString {
+                    append(scheme).append("://")
+                    if (!uri.rawUserInfo.isNullOrEmpty()) {
+                        append(uri.rawUserInfo).append('@')
+                    }
+                    append(host)
+                    if (port != -1) {
+                        append(':').append(port)
+                    }
+                    append(path)
+                    if (!uri.rawQuery.isNullOrEmpty()) {
+                        append('?').append(uri.rawQuery)
+                    }
+                }
+            } catch (_: Throwable) {
+                trimmed.trimEnd('/')
+            }
+        }
     }
 
     private data class RebuildReceiptGroupKey(val scopeID: String, val rebuildID: String)

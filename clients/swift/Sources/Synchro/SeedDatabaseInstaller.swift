@@ -100,6 +100,7 @@ private enum SeedDatabaseValidator {
         "synchro_v18_atomic_groups",
         "synchro_v18_key_only_insert_capture",
         "synchro_v19_blocked_mutation_resolution",
+        "synchro_v20_integrity_verification_and_retry",
     ]
 
     private static let emptyWorkTables = [
@@ -115,6 +116,9 @@ private enum SeedDatabaseValidator {
         "_synchro_backoff",
         "_synchro_blocking_error",
         "_synchro_schema_migration",
+        "_synchro_scope_verification",
+        "_synchro_scope_retry_state",
+        "_synchro_row_protection",
     ]
 
     private struct SchemaState {
@@ -233,7 +237,9 @@ private enum SeedDatabaseValidator {
         guard metadata[MetaKey.snapshotComplete.rawValue] == "1",
               metadata[MetaKey.syncLock.rawValue] == "0",
               metadata[MetaKey.checkpoint.rawValue] == "0",
-              metadata[MetaKey.clientServerID.rawValue] == nil else {
+              metadata[MetaKey.clientServerID.rawValue] == nil,
+              metadata[MetaKey.accountID.rawValue] == nil,
+              metadata[MetaKey.serverIdentity.rawValue] == nil else {
             throw SeedInstallationError.invalidState
         }
         if let generation = metadata[MetaKey.clientGeneration.rawValue] {

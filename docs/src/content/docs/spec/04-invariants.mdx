@@ -351,7 +351,7 @@ A valid cursor MUST prove only resumable progress and MUST NOT by itself mark lo
 
 ### Final Pull Checksum Requirement
 
-Every terminal pull page MUST include authoritative scope checksums, and a client MUST verify each applicable local scope before treating it as healthy or installing terminal progress. A terminal page accepted without that verification is a violation of Wire checksum objects and terminal maps in [ADR 005].
+Every terminal pull page MUST include authoritative scope checksums, and a client MUST verify each applicable local scope before treating it as healthy or installing terminal progress. Reuse of a previously fully verified canonical scope digest is permitted only on a healthy unchanged terminal pull when durable local verification metadata proves no integrity-relevant state has changed since verification and no periodic full audit is due; seed validation and rebuild finality MUST always perform full recomputation. A terminal page accepted without that verification is a violation of Wire checksum objects and terminal maps in [ADR 005].
 
 ### Complete Terminal Checksum Maps
 

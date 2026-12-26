@@ -768,17 +768,30 @@ request can acknowledge the presented position for that scope.
 
 ### Terminal checksum verification
 
-When `has_more` is false, the client recomputes the canonical scope digest for
-every active scope named by the terminal checksum map, including scopes with no
-row change in the page. The digest uses the protocol 3 typed SHA-256 grammar,
-the exact schema hash, scope ID, cardinality, sorted row identities, and row
-digests. A cursor alone never marks a scope healthy.
+When `has_more` is false, the client MUST verify every active scope named by
+the terminal checksum map, including scopes with no row change in the page.
+The digest uses the protocol 3 typed SHA-256 grammar, the exact schema hash,
+scope ID, cardinality, sorted row identities, and row digests. A cursor alone
+never marks a scope healthy.
 
-For each scope whose recomputed digest matches, the client commits the
-verified checksum and eligible cursor with the page transaction. If one scope
-digest differs, that scope's resumable state is invalidated and marked for
-rebuild; the client does not install that scope's terminal cursor or checksum.
-Other scopes retain only state that was independently applied and verified.
+The client MAY reuse a previously fully verified canonical scope digest on a
+healthy unchanged terminal pull only when durable local verification metadata
+establishes that no integrity-relevant application row, provenance, protection,
+assignment, schema, or generation state has changed since verification, the
+stored verified digest matches the server digest, and no periodic full audit
+is due. The client MUST perform periodic full verification (at least every 24
+hours while active, or immediately on clock rollback) and MUST fully recompute
+scope digests during seed validation, rebuild finality, and the first terminal
+verification after opening an upgraded or untrusted database. Missing, stale,
+ambiguous, or inconsistent verification metadata requires full recomputation.
+Silent offline SQLite corruption that bypasses all ordinary change detection
+is discovered at the next mandatory full audit.
+
+For each scope whose verified digest matches, the client commits the verified
+checksum and eligible cursor with the page transaction. If one scope digest
+differs, that scope's resumable state is invalidated and marked for rebuild;
+the client does not install that scope's terminal cursor or checksum. Other
+scopes retain only state that was independently applied and verified.
 
 A missing, malformed, incomplete, or extra terminal checksum key fails the
 whole page and advances no cursor. A row digest or checksum mismatch never

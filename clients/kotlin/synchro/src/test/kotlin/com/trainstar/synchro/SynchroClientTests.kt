@@ -1095,7 +1095,7 @@ class SynchroClientTests {
             val pendingSub = db.onChange(listOf("_synchro_pending_changes")) {
                 pendingNotifications.incrementAndGet()
             }
-            val watchSnapshots = mutableListOf<List<Row>>()
+            val watchSnapshots = java.util.concurrent.CopyOnWriteArrayList<List<Row>>()
             val watchSub = db.watch("SELECT id, title FROM orders ORDER BY id", null, listOf("ORDERS")) { rows ->
                 watchSnapshots += rows
             }
@@ -1134,6 +1134,16 @@ class SynchroClientTests {
                 schemaHash = PROTOCOL_TEST_SCHEMA_HASH,
             )
 
+            fun awaitSnapshots(expected: Int) {
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (synchronized(watchSnapshots) { watchSnapshots.size } < expected &&
+                    System.currentTimeMillis() < deadline
+                ) {
+                    Thread.sleep(10)
+                }
+            }
+
+            awaitSnapshots(2)
             assertEquals(2, watchSnapshots.size)
             assertEquals("from-sync", watchSnapshots.last().single()["title"])
             assertEquals(0, pendingNotifications.get())
@@ -1146,10 +1156,12 @@ class SynchroClientTests {
                 }
             } catch (_: IllegalStateException) {
             }
+            Thread.sleep(50)
             assertEquals(2, watchSnapshots.size)
 
             // Scope removal must remove the orphaned row and notify observers.
             pullProcessor.removeScope("orders:u1", listOf(table))
+            awaitSnapshots(3)
             assertEquals(3, watchSnapshots.size)
             assertTrue(watchSnapshots.last().isEmpty())
             assertEquals(0, pendingNotifications.get())
@@ -1163,7 +1175,7 @@ class SynchroClientTests {
             assertEquals(3, watchSnapshots.size)
 
             // Reentrant write inside watch() callback must coalesce without deadlocking or recursing.
-            val reentrantSnapshots = mutableListOf<Int>()
+            val reentrantSnapshots = java.util.concurrent.CopyOnWriteArrayList<Int>()
             var didWriteDuringInitial = false
             var didWriteDuringRefresh = false
             val reentrantSub = db.watch("SELECT id FROM orders", null, listOf("orders")) { rows ->
@@ -1186,7 +1198,11 @@ class SynchroClientTests {
                     }
                 }
             }
-            assertEquals(listOf(0, 1, 2), reentrantSnapshots)
+            val reentrantDeadline = System.currentTimeMillis() + 3_000L
+            while (reentrantSnapshots.size < 3 && System.currentTimeMillis() < reentrantDeadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(listOf(0, 1, 2), reentrantSnapshots.toList())
             reentrantSub.cancel()
         } finally {
             db.close()

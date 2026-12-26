@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @preconcurrency import GRDB
 
@@ -25,6 +26,12 @@ public final class SynchroClient: @unchecked Sendable {
             try SeedDatabaseInstaller.installIfNeeded(seedPath: seedPath, databasePath: config.dbPath)
         }
         self.database = try SynchroDatabase(path: config.dbPath)
+        do {
+            try Self.bindDatabaseIdentity(database: database, config: config)
+        } catch {
+            try? database.close()
+            throw error
+        }
         self.httpClient = HttpClient(config: config)
         self.schemaManager = SchemaManager(database: database)
         self.changeTracker = ChangeTracker(database: database)
@@ -183,6 +190,96 @@ public final class SynchroClient: @unchecked Sendable {
     /// Returns the number of local changes waiting to be pushed to the server.
     public func pendingChangeCount() throws -> Int {
         try changeTracker.pendingChangeCount()
+    }
+
+    /// Returns indexed lifecycle counts for pending and retained local mutations.
+    public func pendingChangeSummary() throws -> PendingChangeSummary {
+        try changeTracker.pendingChangeSummary()
+    }
+
+    private static func bindDatabaseIdentity(database: SynchroDatabase, config: SynchroConfig) throws {
+        try database.writeTransaction { db in
+            try SynchroMeta.bindClientIDForNonSeedDatabase(db, clientID: config.clientID)
+            let isUnboundSeed = try SynchroMeta.getInt64(db, key: .clientGeneration) == 0 &&
+                Row.fetchOne(db, sql: "SELECT 1 FROM _synchro_seed_receipts LIMIT 1") != nil
+
+            let configuredAccount = config.accountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let configuredAccountBinding = configuredAccount.map(accountBindingDigest)
+            let existingAccount = try SynchroMeta.get(db, key: .accountID)
+            let normalizedServer = canonicalServerIdentity(config.serverURL)
+            let existingServer = try SynchroMeta.get(db, key: .serverIdentity)
+
+            if let configuredAccountBinding {
+                if let existingAccount, existingAccount != configuredAccountBinding {
+                    throw SynchroError.invalidResponse(message: "database is bound to a different account")
+                }
+                if let existingServer, existingServer != normalizedServer {
+                    throw SynchroError.invalidResponse(message: "database is bound to a different server")
+                }
+                if existingAccount == nil {
+                    let hasGeneration = try SynchroMeta.getInt64(db, key: .clientGeneration) > 0
+                    let hasScopes = try !SynchroMeta.getAllScopes(db).isEmpty
+                    let hasLocalAppRows = try hasAnyUserApplicationRows(db)
+                    let hasPriorState = !isUnboundSeed && (hasGeneration || hasScopes || hasLocalAppRows)
+                    if hasPriorState {
+                        throw SynchroError.invalidResponse(
+                            message: "existing populated database lacks an account binding"
+                        )
+                    }
+                    try SynchroMeta.set(db, key: .accountID, value: configuredAccountBinding)
+                }
+                if existingServer == nil {
+                    try SynchroMeta.set(db, key: .serverIdentity, value: normalizedServer)
+                }
+            } else if existingAccount != nil {
+                throw SynchroError.invalidResponse(message: "database requires an account binding")
+            }
+        }
+    }
+
+    private static func accountBindingDigest(_ accountID: String) -> String {
+        var preimage = Data("synchro:v1:account-binding\0".utf8)
+        preimage.append(Data(accountID.utf8))
+        let digest = SHA256.hash(data: preimage)
+        return "sha256:" + Integrity.hexString(digest)
+    }
+
+    private static func hasAnyUserApplicationRows(_ db: GRDB.Database) throws -> Bool {
+        let tables = try String.fetchAll(
+            db,
+            sql: "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).filter {
+            !$0.hasPrefix("sqlite_") &&
+            !$0.hasPrefix("_synchro_") &&
+            $0 != "grdb_migrations" &&
+            $0 != "_grdb_migrations"
+        }
+        for table in tables {
+            let hasRow = try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM \(SQLiteHelpers.quoteIdentifier(table)) LIMIT 1"
+            ) != nil
+            if hasRow {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func canonicalServerIdentity(_ url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let scheme = components.scheme?.lowercased(with: Locale(identifier: "en_US_POSIX"))
+        components.scheme = scheme
+        components.host = components.host?.lowercased(with: Locale(identifier: "en_US_POSIX"))
+        if (scheme == "https" && components.port == 443) || (scheme == "http" && components.port == 80) {
+            components.port = nil
+        }
+        if components.path.hasSuffix("/") {
+            components.path = String(components.path.dropLast(components.path.reversed().prefix { $0 == "/" }.count))
+        }
+        return components.string ?? url.absoluteString
     }
 
     public func getSyncStatus() -> SyncStatus {

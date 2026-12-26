@@ -30,6 +30,9 @@ private struct SyncEngineState: Sendable {
     var lifecycleGeneration: Int64 = 0
     var activeOperations = 0
     var operationWaiters: [CheckedContinuation<Void, Never>] = []
+    var liveHintDirty = false
+    var liveStreamConnected = false
+    var lastCompactionAtMS: Int64 = 0
 }
 
 private struct ConnectOperationResult {
@@ -173,7 +176,12 @@ final class SyncEngine: @unchecked Sendable {
     private var pendingObserverGeneration: Int64?
     private var stopTask: Task<Void, Never>?
     private var schedulerIdleWait: SchedulerIdleWait?
+    private var liveEventsClient: LiveEventsClient?
+    private var activeLiveClientID: UInt64 = 0
     private var nativeLifecycleObservers: [NSObjectProtocol] = []
+
+    private static let maxConsecutiveRebuildRestarts = 3
+    private static let compactionMinIntervalMS: Int64 = 60 * 60 * 1000
 
     private let state = OSAllocatedUnfairLock(initialState: SyncEngineState())
 
@@ -495,7 +503,12 @@ final class SyncEngine: @unchecked Sendable {
                 if try loadPersistedBackoff() != nil {
                     continue
                 }
-                guard regularIntervalElapsed else { continue }
+                let consumedLiveHint = state.withLock { state -> Bool in
+                    guard state.liveHintDirty else { return false }
+                    state.liveHintDirty = false
+                    return true
+                }
+                guard regularIntervalElapsed || consumedLiveHint else { continue }
                 try await runSerializedSyncCyclePersistingBackoff(lifecycleGeneration: generation)
             } catch is CancellationError {
                 return
@@ -603,6 +616,7 @@ final class SyncEngine: @unchecked Sendable {
                 )
                 replayCycleBackoff = nil
                 startPendingObserver(generation: generation)
+                maybeStartLiveEvents(generation: generation)
 
                 if !gateResolved {
                     await startupGate.succeed()
@@ -883,8 +897,20 @@ final class SyncEngine: @unchecked Sendable {
     }
 
     private func waitForRegularCycleOrBackoff(generation: Int64) async throws -> Bool {
+        if state.withLock({ $0.liveHintDirty }) {
+            return false
+        }
         let waitID = UUID()
-        let intervalNanoseconds = UInt64(config.syncInterval * 1_000_000_000)
+        let liveConnected = state.withLock { $0.liveStreamConnected }
+        let effectiveInterval: TimeInterval
+        if liveConnected && config.liveSafetyPollInterval > 0 {
+            effectiveInterval = config.liveSafetyPollInterval * Double.random(in: 0.8...1.2)
+        } else {
+            effectiveInterval = config.syncInterval
+        }
+        let intervalNanoseconds: UInt64 = effectiveInterval > 0
+            ? max(UInt64(effectiveInterval * 1_000_000_000), UInt64(1))
+            : 0
         let idleTask = Task<Bool, Never> {
             do {
                 while intervalNanoseconds == 0 {
@@ -896,13 +922,16 @@ final class SyncEngine: @unchecked Sendable {
                 return false
             }
         }
-        let installation = state.withLock { state -> (installed: Bool, previousTask: Task<Bool, Never>?) in
+        let installation = state.withLock { state -> (installed: Bool, liveHintPending: Bool, previousTask: Task<Bool, Never>?) in
             guard state.started,
                   !state.stopping,
                   !state.backgrounded,
                   !state.closed,
                   state.lifecycleGeneration == generation else {
-                return (false, nil)
+                return (false, false, nil)
+            }
+            if state.liveHintDirty {
+                return (false, true, nil)
             }
             let previousTask = schedulerIdleWait?.task
             schedulerIdleWait = SchedulerIdleWait(
@@ -910,7 +939,11 @@ final class SyncEngine: @unchecked Sendable {
                 generation: generation,
                 task: idleTask
             )
-            return (true, previousTask)
+            return (true, false, previousTask)
+        }
+        if installation.liveHintPending {
+            idleTask.cancel()
+            return false
         }
         guard installation.installed else {
             idleTask.cancel()
@@ -1069,9 +1102,26 @@ final class SyncEngine: @unchecked Sendable {
         try await runPullLoop(lifecycleGeneration: lifecycleGeneration)
         if getSyncStatus() == .rebuilding {
             try schemaManager.finishAppliedMigrationIfPossible()
+            maybeCompactIdleHistory()
             try transition(to: .ready, lifecycleGeneration: lifecycleGeneration)
         } else {
+            maybeCompactIdleHistory()
             try transition(to: .ready, lifecycleGeneration: lifecycleGeneration)
+        }
+    }
+
+    private func maybeCompactIdleHistory() {
+        let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let shouldRun = state.withLock { state -> Bool in
+            guard nowMS - state.lastCompactionAtMS >= Self.compactionMinIntervalMS else {
+                return false
+            }
+            state.lastCompactionAtMS = nowMS
+            return true
+        }
+        guard shouldRun else { return }
+        _ = try? database.writeTransaction { db in
+            try LedgerCompactor.compactEligibleHistory(db)
         }
     }
 
@@ -1312,13 +1362,27 @@ final class SyncEngine: @unchecked Sendable {
                 )))
                 return
             } catch is ScopeChecksumMismatchError {
-                attempt = try restartScopeRebuild(scopeID: scopeID)
+                guard let restarted = try await handleBoundedRebuildRestart(
+                    scopeID: scopeID,
+                    failureKind: "checksum_mismatch",
+                    currentProgressCursor: attempt.cursor
+                ) else {
+                    return
+                }
+                attempt = restarted
                 replayRequestBody = nil
             } catch let error as RebuildRestartRequiredError {
                 guard error.scopeID == scopeID else {
                     throw SynchroError.invalidResponse(message: "rebuild restart response targets an unexpected scope")
                 }
-                attempt = try restartScopeRebuild(scopeID: scopeID)
+                guard let restarted = try await handleBoundedRebuildRestart(
+                    scopeID: scopeID,
+                    failureKind: "rebuild_restart_required",
+                    currentProgressCursor: attempt.cursor
+                ) else {
+                    return
+                }
+                attempt = restarted
                 replayRequestBody = nil
             } catch let error as SynchroError {
                 let isInvalidRequest: Bool
@@ -1388,6 +1452,46 @@ final class SyncEngine: @unchecked Sendable {
         return try database.readTransaction { db in
             try SynchroMeta.getScope(db, scopeID: scopeID) == nil
         }
+    }
+
+    private func handleBoundedRebuildRestart(
+        scopeID: String,
+        failureKind: String,
+        currentProgressCursor: String?
+    ) async throws -> LocalRebuildAttempt? {
+        let nowMS = currentTimeMS()
+        let retryState: LocalScopeRetryState = try database.writeTransaction { db in
+            let previous = try SynchroMeta.getScopeRetryState(db, scopeID: scopeID)
+            let consecutive = (previous?.consecutiveRestarts ?? 0) + 1
+            let delayMS = Int64(min(250.0 * pow(2.0, Double(max(consecutive - 1, 0))), 16_000.0))
+            let next = LocalScopeRetryState(
+                scopeID: scopeID,
+                failureKind: failureKind,
+                consecutiveRestarts: consecutive,
+                nextRetryAtMS: max(nowMS + delayMS, previous?.nextRetryAtMS ?? 0),
+                lastProgressCursor: currentProgressCursor ?? previous?.lastProgressCursor
+            )
+            try SynchroMeta.upsertScopeRetryState(db, next)
+            return next
+        }
+        if retryState.consecutiveRestarts > Self.maxConsecutiveRebuildRestarts {
+            throw SynchroError.invalidResponse(
+                message: "scope \(scopeID) exceeded bounded rebuild restart limit after \(failureKind)"
+            )
+        }
+        if retryState.consecutiveRestarts >= 2 {
+            do {
+                if try await reconcileRevokedScopeDuringRebuild(scopeID: scopeID) {
+                    return nil
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall through to bounded rebuild restart when reconciliation itself fails.
+            }
+        }
+        try await sleep(until: retryState.nextRetryAtMS)
+        return try restartScopeRebuild(scopeID: scopeID)
     }
 
     private func restartScopeRebuild(scopeID: String) throws -> LocalRebuildAttempt {
@@ -2241,12 +2345,95 @@ final class SyncEngine: @unchecked Sendable {
         await task.value
     }
 
+    private func maybeStartLiveEvents(generation: Int64) {
+        guard config.liveSyncEnabled, config.syncInterval > 0 else { return }
+        let caps = try? database.readTransaction { db in
+            try SynchroMeta.effectiveServerCapabilities(db, configuredServerCapabilities: config.serverCapabilities)
+        }
+        guard caps?.contains("live_events_v1") == true else { return }
+
+        let newClient: LiveEventsClient? = state.withLock { state in
+            guard state.started,
+                  !state.stopping,
+                  !state.backgrounded,
+                  !state.closed,
+                  state.lifecycleGeneration == generation,
+                  liveEventsClient == nil else {
+                return nil
+            }
+            activeLiveClientID &+= 1
+            let liveClientID = activeLiveClientID
+            let client = LiveEventsClient(
+                serverURL: config.serverURL,
+                appVersion: config.appVersion,
+                clientID: config.clientID,
+                clientGenerationProvider: { [weak self] in
+                    self?.clientGeneration ?? 0
+                },
+                authProvider: config.authProvider,
+                onHint: { [weak self] hint in
+                    guard let self, hint == .ready || hint == .invalidate else { return }
+                    let shouldWake = self.state.withLock { state -> Bool in
+                        guard state.lifecycleGeneration == generation,
+                              self.activeLiveClientID == liveClientID,
+                              self.liveEventsClient != nil else {
+                            return false
+                        }
+                        state.liveHintDirty = true
+                        return true
+                    }
+                    if shouldWake {
+                        self.wakeManagedScheduler(generation: generation)
+                    }
+                },
+                onGenerationExpired: { [weak self] _ in
+                    guard let self else { return }
+                    let shouldWake = self.state.withLock { state -> Bool in
+                        guard state.lifecycleGeneration == generation,
+                              self.activeLiveClientID == liveClientID,
+                              self.liveEventsClient != nil else {
+                            return false
+                        }
+                        self.liveEventsClient = nil
+                        state.liveStreamConnected = false
+                        state.liveHintDirty = true
+                        return true
+                    }
+                    if shouldWake {
+                        self.wakeManagedScheduler(generation: generation)
+                    }
+                },
+                onConnectionStateChanged: { [weak self] connected in
+                    guard let self else { return }
+                    let shouldWakeOnDisconnect = self.state.withLock { state -> Bool in
+                        guard state.lifecycleGeneration == generation,
+                              self.activeLiveClientID == liveClientID,
+                              self.liveEventsClient != nil else {
+                            return false
+                        }
+                        let wasConnected = state.liveStreamConnected
+                        state.liveStreamConnected = connected
+                        return wasConnected && !connected
+                    }
+                    if shouldWakeOnDisconnect {
+                        self.wakeManagedScheduler(generation: generation)
+                    }
+                }
+            )
+            liveEventsClient = client
+            return client
+        }
+        newClient?.start()
+    }
+
     private func performStop() async {
         let stopState = state.withLock { state in
             let generation = state.lifecycleGeneration
             state.stopping = true
             state.started = false
             state.connectionReady = false
+            state.liveHintDirty = false
+            state.liveStreamConnected = false
             state.lifecycleGeneration &+= 1
             let resources = LifecycleResources(
                 syncTask: syncTask,
@@ -2254,15 +2441,18 @@ final class SyncEngine: @unchecked Sendable {
                 schedulerIdleTask: schedulerIdleWait?.task,
                 pendingObserver: pendingObserver
             )
+            let liveClient = liveEventsClient
+            liveEventsClient = nil
             syncTask = nil
             debounceTask = nil
             debounceTaskID = nil
             schedulerIdleWait = nil
             pendingObserver = nil
             pendingObserverGeneration = nil
-            return (generation: generation, resources: resources)
+            return (generation: generation, resources: resources, liveClient: liveClient)
         }
 
+        await stopState.liveClient?.stopAndWait()
         let cycleTasks = cycleGate.invalidate(generation: stopState.generation)
         stopState.resources.syncTask?.cancel()
         stopState.resources.debounceTask?.cancel()

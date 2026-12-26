@@ -459,14 +459,7 @@ public class SynchroModuleImpl: NSObject {
             dbPath: resolvedDbPath,
             serverURL: url,
             authProvider: {
-                try await withCheckedThrowingContinuation { continuation in
-                    let requestID = UUID().uuidString
-                    guard authRequests.insert(continuation, for: requestID) else {
-                        continuation.resume(throwing: TransactionAbortedError(
-                            message: "Client closed during authentication"
-                        ))
-                        return
-                    }
+                try await authRequests.awaitToken { requestID in
                     eventTarget.emit(
                         "onAuthRequest",
                         body: .object(["requestID": .string(requestID)])
@@ -1498,6 +1491,7 @@ public class SynchroModuleImpl: NSObject {
             settlement.reject("NOT_CONNECTED", "Client not initialized", nil)
             return
         }
+        authRequests.activate()
         Task {
             do {
                 try await client.start()
@@ -1522,6 +1516,7 @@ public class SynchroModuleImpl: NSObject {
             settlement.reject("NOT_CONNECTED", "Client not initialized", nil)
             return
         }
+        authRequests.suspendRequests(reason: "client stopped")
         Task {
             await client.stop()
             DispatchQueue.main.async {
@@ -1540,6 +1535,7 @@ public class SynchroModuleImpl: NSObject {
             settlement.reject("NOT_CONNECTED", "Client not initialized", nil)
             return
         }
+        authRequests.suspendRequests(reason: "client entered background")
         Task {
             await client.enterBackground()
             DispatchQueue.main.async {
@@ -1558,6 +1554,7 @@ public class SynchroModuleImpl: NSObject {
             settlement.reject("NOT_CONNECTED", "Client not initialized", nil)
             return
         }
+        authRequests.activate()
         Task {
             do {
                 try await client.enterForeground()

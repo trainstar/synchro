@@ -222,7 +222,7 @@ For a valid page, one local apply transaction:
 
 For `has_more = true`, `checksums` is absent. After the local transaction commits, `pulling -> pulling` sends the next page using the newly persisted cursors.
 
-For `has_more = false`, the response contains the complete checksum map for the active assigned scope set after that response's assignment updates. Before committing the terminal local transaction, the client recomputes each local scope digest from the post-page materialization state.
+For `has_more = false`, the response contains the complete checksum map for the active assigned scope set after that response's assignment updates. Before committing the terminal local transaction, the client verifies each local scope digest from the post-page materialization state, recomputing it whenever local or remote integrity-relevant state changed, verification metadata is missing or stale, or a periodic full audit is due.
 
 - For a verified incrementally valid scope, the client stores its terminal cursor and authoritative checksum.
 - For a scope listed in `rebuild`, the client installs no new incremental cursor and retains its rebuild-required state even if a digest is present.

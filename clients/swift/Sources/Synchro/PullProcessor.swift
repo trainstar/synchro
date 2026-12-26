@@ -1,4 +1,5 @@
 import Foundation
+import os
 @preconcurrency import GRDB
 
 struct ScopeChecksumMismatchError: Error, Sendable, Equatable {
@@ -29,11 +30,28 @@ private struct ValidatedPullChange {
 
 final class PullProcessor: @unchecked Sendable {
     private static let protectionLookupChunkSize = 400
+    static let fullAuditIntervalMS: Int64 = 24 * 60 * 60 * 1000
+
+    private struct VerificationState: Sendable {
+        var computations: Int64 = 0
+        var verifiedDataVersionByScope: [String: Int64] = [:]
+        var lastObservedClockMS: Int64 = .min
+    }
 
     private let database: SynchroDatabase
+    private let clockMS: @Sendable () -> Int64
+    private let verificationState = OSAllocatedUnfairLock(initialState: VerificationState())
 
-    init(database: SynchroDatabase) {
+    var fullScopeChecksumComputations: Int64 {
+        verificationState.withLock { $0.computations }
+    }
+
+    init(
+        database: SynchroDatabase,
+        clockMS: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) {
         self.database = database
+        self.clockMS = clockMS
     }
 
     func updateCheckpoint(_ checkpoint: Int64) throws {
@@ -128,7 +146,7 @@ final class PullProcessor: @unchecked Sendable {
         }
         try validateUniquePullEffects(validatedChanges)
 
-        try database.writeSyncLockedTransaction { db in
+        let commitOutcome = try database.writeSyncLockedTransaction { db in
             var invalidatedScopes = Set<String>()
             if let expectedScopeGenerations {
                 for (scopeID, expectedGen) in expectedScopeGenerations {
@@ -139,6 +157,7 @@ final class PullProcessor: @unchecked Sendable {
                 }
             }
 
+            var anyDataStateChanged = false
             for validated in validatedChanges {
                 let change = validated.change
                 if invalidatedScopes.contains(change.scope) {
@@ -151,6 +170,7 @@ final class PullProcessor: @unchecked Sendable {
                 case .insert, .update:
                     throw SynchroError.invalidResponse(message: "invalid pull operation \(change.op.rawValue)")
                 case .delete:
+                    anyDataStateChanged = true
                     try applyScopeDeleteChange(
                         db: db,
                         change: change,
@@ -175,20 +195,24 @@ final class PullProcessor: @unchecked Sendable {
                         recordID: recordID
                     )
                     if !protected {
-                        try upsertRecord(db: db, recordID: recordID, data: localRow, schema: schema)
+                        if try upsertRecordChanged(db: db, recordID: recordID, data: localRow, schema: schema) {
+                            anyDataStateChanged = true
+                        }
                     }
                     guard let rowChecksum = change.rowChecksum else {
                         throw SynchroError.invalidResponse(message: "missing row checksum for \(change.table)/\(recordID)")
                     }
-                    try SynchroMeta.upsertRowVersion(
+                    if try SynchroMeta.upsertRowVersion(
                         db,
                         tableName: schema.tableName,
                         recordID: recordID,
                         serverVersion: change.serverVersion,
                         rowChecksum: rowChecksum
-                    )
+                    ) {
+                        anyDataStateChanged = true
+                    }
                     let generation = try SynchroMeta.getScopeGeneration(db, scopeID: change.scope)
-                    try SynchroMeta.upsertScopeRow(
+                    if try SynchroMeta.upsertScopeRow(
                         db,
                         scopeID: change.scope,
                         tableName: schema.tableName,
@@ -199,14 +223,18 @@ final class PullProcessor: @unchecked Sendable {
                             recordID: recordID
                         ),
                         generation: generation
-                    )
+                    ) {
+                        anyDataStateChanged = true
+                    }
                 }
             }
 
             for scopeID in scopeUpdates.remove {
+                anyDataStateChanged = true
                 try removeScope(db: db, scopeID: scopeID, tablesByName: tablesByName)
             }
             for scope in scopeUpdates.add {
+                anyDataStateChanged = true
                 try SynchroMeta.upsertScope(
                     db,
                     scopeID: scope.id,
@@ -215,9 +243,27 @@ final class PullProcessor: @unchecked Sendable {
                 )
             }
 
+            let hadIntegrityChanges = anyDataStateChanged
+            if hadIntegrityChanges {
+                _ = try SynchroMeta.bumpIntegrityEpoch(db)
+            }
+            let currentIntegrityEpoch = try SynchroMeta.getIntegrityEpoch(db)
+            let currentClientGeneration = try SynchroMeta.getInt64(db, key: .clientGeneration)
+            let nowMS = clockMS()
+            let dataVersion = SynchroDatabase.currentDataVersion(db)
+            let verificationSnapshot = verificationState.withLock { state in
+                (
+                    verifiedByScope: state.verifiedDataVersionByScope,
+                    clockRolledBack: state.lastObservedClockMS != .min && nowMS < state.lastObservedClockMS
+                )
+            }
+            var newlyVerifiedScopes: [String] = []
+            var invalidatedVerifiedScopes: [String] = []
+
             let scopeIDs = Set(scopeCursors.keys).union(checksumMap.keys).union(rebuildScopes)
             for scopeID in scopeIDs {
                 guard let existingScope = try SynchroMeta.getScope(db, scopeID: scopeID) else {
+                    invalidatedVerifiedScopes.append(scopeID)
                     continue
                 }
                 if rebuildScopes.contains(scopeID) || invalidatedScopes.contains(scopeID) {
@@ -229,6 +275,8 @@ final class PullProcessor: @unchecked Sendable {
                         generation: existingScope.generation,
                         localChecksum: ""
                     )
+                    try SynchroMeta.deleteScopeVerification(db, scopeID: scopeID)
+                    invalidatedVerifiedScopes.append(scopeID)
                     continue
                 }
                 let nextCursor = scopeCursors[scopeID] ?? existingScope.cursor
@@ -243,10 +291,56 @@ final class PullProcessor: @unchecked Sendable {
                         generation: existingScope.generation,
                         localChecksum: ""
                     )
+                    try SynchroMeta.deleteScopeVerification(db, scopeID: scopeID)
+                    invalidatedVerifiedScopes.append(scopeID)
                     continue
+                }
+                if let serverChecksum {
+                    let serverChecksumJSON = try checksumJSON(serverChecksum)
+                    let lastScopeDataVersion = verificationSnapshot.verifiedByScope[scopeID] ?? -1
+                    let scopeDataVersionUnchanged = dataVersion >= 0 &&
+                        lastScopeDataVersion >= 0 &&
+                        dataVersion == lastScopeDataVersion
+                    let verification: LocalScopeVerification?
+                    if !hadIntegrityChanges,
+                       currentIntegrityEpoch > 0,
+                       !verificationSnapshot.clockRolledBack,
+                       existingScope.cursor != nil,
+                       existingScope.checksum == serverChecksumJSON,
+                       existingScope.localChecksum == serverChecksumJSON,
+                       scopeDataVersionUnchanged,
+                       try SynchroMeta.getRebuildAttempt(db, scopeID: scopeID) == nil {
+                        verification = try SynchroMeta.getScopeVerification(db, scopeID: scopeID)
+                    } else {
+                        verification = nil
+                    }
+                    if let verification,
+                       verification.verifiedEpoch == currentIntegrityEpoch,
+                       verification.verifiedSchemaHash == schemaHash,
+                       verification.verifiedClientGeneration == currentClientGeneration,
+                       verification.verifiedScopeGeneration == existingScope.generation,
+                       verification.verifiedChecksum == serverChecksumJSON,
+                       nowMS >= verification.lastFullAuditAtMS,
+                       (nowMS - verification.lastFullAuditAtMS) < Self.fullAuditIntervalMS {
+                        if existingScope.cursor != nextCursor ||
+                           existingScope.checksum != serverChecksumJSON ||
+                           existingScope.localChecksum != serverChecksumJSON {
+                            try SynchroMeta.upsertScope(
+                                db,
+                                scopeID: scopeID,
+                                cursor: nextCursor,
+                                checksum: serverChecksumJSON,
+                                generation: existingScope.generation,
+                                localChecksum: serverChecksumJSON
+                            )
+                        }
+                        newlyVerifiedScopes.append(scopeID)
+                        continue
+                    }
                 }
                 let localChecksum: ChecksumObject
                 do {
+                    verificationState.withLock { $0.computations += 1 }
                     localChecksum = try computeScopeChecksum(
                         db: db,
                         scopeID: scopeID,
@@ -262,6 +356,8 @@ final class PullProcessor: @unchecked Sendable {
                         generation: existingScope.generation,
                         localChecksum: ""
                     )
+                    try SynchroMeta.deleteScopeVerification(db, scopeID: scopeID)
+                    invalidatedVerifiedScopes.append(scopeID)
                     continue
                 }
                 if let serverChecksum {
@@ -276,6 +372,22 @@ final class PullProcessor: @unchecked Sendable {
                             generation: existingScope.generation,
                             localChecksum: localChecksumJSON
                         )
+                        let epochToStore = currentIntegrityEpoch > 0
+                            ? currentIntegrityEpoch
+                            : (try SynchroMeta.bumpIntegrityEpoch(db))
+                        try SynchroMeta.upsertScopeVerification(
+                            db,
+                            LocalScopeVerification(
+                                scopeID: scopeID,
+                                verifiedEpoch: epochToStore,
+                                verifiedSchemaHash: schemaHash,
+                                verifiedClientGeneration: currentClientGeneration,
+                                verifiedScopeGeneration: existingScope.generation,
+                                verifiedChecksum: serverChecksumJSON,
+                                lastFullAuditAtMS: nowMS
+                            )
+                        )
+                        newlyVerifiedScopes.append(scopeID)
                     } else {
                         try SynchroMeta.upsertScope(
                             db,
@@ -285,6 +397,8 @@ final class PullProcessor: @unchecked Sendable {
                             generation: existingScope.generation,
                             localChecksum: localChecksumJSON
                         )
+                        try SynchroMeta.deleteScopeVerification(db, scopeID: scopeID)
+                        invalidatedVerifiedScopes.append(scopeID)
                     }
                     continue
                 }
@@ -306,6 +420,29 @@ final class PullProcessor: @unchecked Sendable {
                     resumeState: .pulling,
                     workIdentity: completedPullRequestJSON
                 )
+            }
+            return (
+                dataVersion: dataVersion,
+                nowMS: nowMS,
+                clockRolledBack: verificationSnapshot.clockRolledBack,
+                newlyVerifiedScopes: newlyVerifiedScopes,
+                invalidatedVerifiedScopes: invalidatedVerifiedScopes
+            )
+        }
+        verificationState.withLock { state in
+            if commitOutcome.clockRolledBack {
+                state.verifiedDataVersionByScope.removeAll()
+                state.lastObservedClockMS = commitOutcome.nowMS
+            } else if commitOutcome.nowMS > state.lastObservedClockMS {
+                state.lastObservedClockMS = commitOutcome.nowMS
+            }
+            for scopeID in commitOutcome.invalidatedVerifiedScopes {
+                state.verifiedDataVersionByScope.removeValue(forKey: scopeID)
+            }
+            if commitOutcome.dataVersion >= 0 {
+                for scopeID in commitOutcome.newlyVerifiedScopes {
+                    state.verifiedDataVersionByScope[scopeID] = commitOutcome.dataVersion
+                }
             }
         }
     }
@@ -423,7 +560,7 @@ final class PullProcessor: @unchecked Sendable {
         let requestJSON = try rebuildRequestJSON(request, body: requestBody)
         let responseJSON = try rebuildResponseJSON(response, body: responseBody)
 
-        return try database.writeSyncLockedTransaction { db in
+        let rebuildOutcome: (attempt: LocalRebuildAttempt, finalizedDataVersion: Int64?) = try database.writeSyncLockedTransaction { db in
             guard request.scope == attempt.scopeID,
                   request.rebuildID == attempt.rebuildID,
                   request.clientGeneration == attempt.clientGeneration,
@@ -452,7 +589,7 @@ final class PullProcessor: @unchecked Sendable {
                       currentAttempt.pageLimit == attempt.pageLimit else {
                     throw SynchroError.invalidResponse(message: "rebuild page receipt has no active attempt")
                 }
-                return currentAttempt
+                return (currentAttempt, nil)
             }
 
             let currentAttempt = try SynchroMeta.getRebuildAttempt(db, scopeID: attempt.scopeID)
@@ -622,14 +759,14 @@ final class PullProcessor: @unchecked Sendable {
                       let checksum = response.checksum else {
                     throw SynchroError.invalidResponse(message: "final rebuild page finality is missing")
                 }
-                try finalizeScopeRebuild(
+                let finalizedDataVersion = try finalizeScopeRebuild(
                     db,
                     attempt: attempt,
                     finalCursor: finalCursor,
                     checksum: checksum,
                     tablesByName: tablesByName
                 )
-                return attempt
+                return (attempt, finalizedDataVersion)
             }
             guard let nextCursor = response.cursor else {
                 throw SynchroError.invalidResponse(message: "intermediate rebuild page cursor is missing")
@@ -645,8 +782,14 @@ final class PullProcessor: @unchecked Sendable {
                 pageLimit: attempt.pageLimit
             )
             try SynchroMeta.upsertRebuildAttempt(db, attempt: nextAttempt)
-            return nextAttempt
+            return (nextAttempt, nil)
         }
+        if let finalizedDataVersion = rebuildOutcome.finalizedDataVersion, finalizedDataVersion >= 0 {
+            verificationState.withLock { state in
+                state.verifiedDataVersionByScope[attempt.scopeID] = finalizedDataVersion
+            }
+        }
+        return rebuildOutcome.attempt
     }
 
     private func finalizeScopeRebuild(
@@ -655,7 +798,7 @@ final class PullProcessor: @unchecked Sendable {
         finalCursor: String,
         checksum: ChecksumObject,
         tablesByName: [String: LocalSchemaTable]
-    ) throws {
+    ) throws -> Int64 {
         guard try SynchroMeta.getRebuildAttempt(db, scopeID: attempt.scopeID) == attempt,
               try SynchroMeta.getScopeGeneration(db, scopeID: attempt.scopeID) == attempt.generation else {
             throw SynchroError.invalidResponse(message: "rebuild finality targets an inactive attempt")
@@ -677,6 +820,7 @@ final class PullProcessor: @unchecked Sendable {
             )
         }
 
+        verificationState.withLock { $0.computations += 1 }
         let localChecksum = try computeScopeChecksum(
             db: db,
             scopeID: attempt.scopeID,
@@ -688,15 +832,31 @@ final class PullProcessor: @unchecked Sendable {
             throw ScopeChecksumMismatchError(scopeID: attempt.scopeID)
         }
 
+        let currentIntegrityEpoch = try SynchroMeta.bumpIntegrityEpoch(db)
+        let serverChecksumJSON = try checksumJSON(checksum)
         try SynchroMeta.upsertScope(
             db,
             scopeID: attempt.scopeID,
             cursor: finalCursor,
-            checksum: try checksumJSON(checksum),
+            checksum: serverChecksumJSON,
             generation: attempt.generation,
             localChecksum: try checksumJSON(localChecksum)
         )
+        try SynchroMeta.upsertScopeVerification(
+            db,
+            LocalScopeVerification(
+                scopeID: attempt.scopeID,
+                verifiedEpoch: currentIntegrityEpoch,
+                verifiedSchemaHash: attempt.schemaHash,
+                verifiedClientGeneration: attempt.clientGeneration,
+                verifiedScopeGeneration: attempt.generation,
+                verifiedChecksum: serverChecksumJSON,
+                lastFullAuditAtMS: clockMS()
+            )
+        )
+        try SynchroMeta.deleteScopeRetryState(db, scopeID: attempt.scopeID)
         try SynchroMeta.deleteRebuildAttempt(db, scopeID: attempt.scopeID)
+        return SynchroDatabase.currentDataVersion(db)
     }
 
     func removeScope(scopeID: String, syncedTables: [LocalSchemaTable]) throws {
@@ -1102,12 +1262,13 @@ final class PullProcessor: @unchecked Sendable {
 
     // MARK: - Private
 
-    private func upsertRecord(
+    @discardableResult
+    private func upsertRecordChanged(
         db: GRDB.Database,
         recordID: String,
         data: [String: AnyCodable],
         schema: LocalSchemaTable
-    ) throws {
+    ) throws -> Bool {
         let columns = schema.columns.map(\.name)
         let dbValues = try buildDatabaseValues(
             columns: columns,
@@ -1117,6 +1278,16 @@ final class PullProcessor: @unchecked Sendable {
             schema: schema
         )
         try db.execute(sql: upsertSQL(schema: schema), arguments: StatementArguments(dbValues))
+        return db.changesCount > 0
+    }
+
+    private func upsertRecord(
+        db: GRDB.Database,
+        recordID: String,
+        data: [String: AnyCodable],
+        schema: LocalSchemaTable
+    ) throws {
+        _ = try upsertRecordChanged(db: db, recordID: recordID, data: data, schema: schema)
     }
 
     private func upsertSQL(schema: LocalSchemaTable) -> String {
@@ -1126,12 +1297,20 @@ final class PullProcessor: @unchecked Sendable {
         let columns = schema.columns.map(\.name)
         let quotedColumns = columns.map { SQLiteHelpers.quoteIdentifier($0) }.joined(separator: ", ")
         let placeholders = SQLiteHelpers.placeholders(count: columns.count)
-        let updateClauses = columns
-            .filter { $0 != pkCol }
+        let nonPKColumns = columns.filter { $0 != pkCol }
+        let updateClauses = nonPKColumns
             .map { "\(SQLiteHelpers.quoteIdentifier($0)) = excluded.\(SQLiteHelpers.quoteIdentifier($0))" }
             .joined(separator: ", ")
+        let changePredicates: String = nonPKColumns
+            .map { (column: String) -> String in
+                let q = SQLiteHelpers.quoteIdentifier(column)
+                return "\(quoted).\(q) IS NOT excluded.\(q)"
+            }
+            .joined(separator: " OR ")
 
-        let conflictAction = updateClauses.isEmpty ? "DO NOTHING" : "DO UPDATE SET \(updateClauses)"
+        let conflictAction = updateClauses.isEmpty
+            ? "DO NOTHING"
+            : "DO UPDATE SET \(updateClauses) WHERE \(changePredicates)"
         return "INSERT INTO \(quoted) (\(quotedColumns)) VALUES (\(placeholders)) ON CONFLICT (\(quotedPK)) \(conflictAction)"
     }
 
@@ -1297,7 +1476,7 @@ final class PullProcessor: @unchecked Sendable {
         }
     }
 
-    private func computeScopeChecksum(
+    func computeScopeChecksum(
         db: GRDB.Database,
         scopeID: String,
         schemaHash: String,
@@ -1513,6 +1692,22 @@ final class PullProcessor: @unchecked Sendable {
             WHERE replacement.table_name = rejected.table_name
               AND replacement.record_id = rejected.record_id
               AND replacement.local_order > pending.local_order
+              AND (replacement.lifecycle_state = 'accepted'
+                   OR (replacement.lifecycle_state = 'rejected' AND outcome.status = 'conflict'))
+        )
+        UNION ALL
+        SELECT protection.table_name, protection.record_id,
+               COALESCE(pending.operation, protection.operation),
+               COALESCE(pending.local_order, protection.local_order)
+        FROM _synchro_row_protection AS protection
+        LEFT JOIN _synchro_pending_changes AS pending ON pending.mutation_id = protection.mutation_id
+        WHERE (pending.mutation_id IS NULL OR pending.discarded_by_resolution_id IS NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM _synchro_pending_changes AS replacement
+            LEFT JOIN _synchro_rejected_mutations AS outcome ON outcome.mutation_id = replacement.mutation_id
+            WHERE replacement.table_name = protection.table_name
+              AND replacement.record_id = protection.record_id
+              AND replacement.local_order > COALESCE(pending.local_order, protection.local_order, 0)
               AND (replacement.lifecycle_state = 'accepted'
                    OR (replacement.lifecycle_state = 'rejected' AND outcome.status = 'conflict'))
         )

@@ -960,7 +960,7 @@ Checksum presence and key sets are exact:
 5. Every value is the exact structured SHA-256 scope checksum at the schema and stream boundary represented by that response.
 6. Missing, extra, malformed, or boundary-mismatched entries invalidate the whole page and advance no local cursor.
 
-A checksum for a scope in `rebuild` does not make that scope healthy. Rebuild takes precedence. For every other active scope, the client verifies row checksums before apply and recomputes the terminal local scope checksum before installing the new cursor. A mismatch invalidates only that scope's resumable state and requires rebuild.
+A checksum for a scope in `rebuild` does not make that scope healthy. Rebuild takes precedence. For every other active scope, the client verifies row checksums before apply and verifies the terminal local scope checksum before installing the new cursor. The client MAY reuse a previously fully verified canonical scope digest only when durable local verification metadata establishes that no integrity-relevant application row, provenance, protection, assignment, schema, or generation state has changed since verification, the stored verified digest equals the server digest, and no periodic full audit is due. Missing, stale, ambiguous, or inconsistent verification metadata requires full recomputation. A mismatch invalidates only that scope's resumable state and requires rebuild.
 
 ### Stale, forged, and pending dispatch
 
@@ -984,6 +984,19 @@ coverage does not clear the gate. A page or terminal checksum can never claim
 state older than the client's accepted push.
 
 A transient read failure returns retryable `503 temporary_unavailable`. A missing captured projection, digest mismatch, authorization inconsistency, or impossible durable state returns non-retryable `500 sync_integrity_failure` and makes readiness unready. Both paths return no partial page or progress.
+
+## Live wakeup stream (`GET /sync/events`)
+
+When the server advertises `live_events_v1` in `X-Synchro-Capabilities` on `POST /sync/connect`, clients MAY open an authenticated, uncompressed Server-Sent Events stream at `GET /sync/events` carrying `X-Synchro-Client-ID` and `X-Synchro-Client-Generation` headers. Credentials MUST NOT be passed in query parameters.
+
+The stream carries best-effort wakeup hints only and never transfers synchronized row payloads or advances checkpoints:
+
+- `event: ready` (`data: {}`): stream registration succeeded; the client schedules an immediate normal sync cycle to close any race between subscription and concurrent materialization.
+- `event: invalidate` (`data: {}`): one or more scopes visible to this client may have new materialized state or assignment changes; the client marks sync dirty and runs its normal serialized sync cycle.
+- `event: reauth` (`data: {}`): the stream credential is nearing expiration; the client refreshes auth and reconnects.
+- `: heartbeat`: periodic keepalive comment to detect dead connections.
+
+Lost, duplicated, or reordered hints are harmless because authoritative convergence always comes from normal pull and rebuild synchronization plus periodic safety polling.
 
 ## Rebuild
 

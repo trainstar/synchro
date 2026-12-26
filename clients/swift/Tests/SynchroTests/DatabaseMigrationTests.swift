@@ -451,7 +451,7 @@ final class DatabaseMigrationTests: XCTestCase {
             )
         }
 
-        XCTAssertNotNil(try dependencyAfterPushLimitMutation(legacy, recordID: "r1"))
+        XCTAssertNotNil(try dependencyAfterPushLimitMutation(legacy, recordID: "r1", simulateLegacyWriter: true))
         try legacy.writeSyncLockedTransaction { connection in
             try connection.execute(sql: """
                 DELETE FROM _synchro_mutation_values
@@ -518,9 +518,12 @@ final class DatabaseMigrationTests: XCTestCase {
             try connection.execute(sql: "DROP INDEX idx_synchro_pending_changes_normalized")
             try connection.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'synchro_v18_atomic_groups'")
         }
-        _ = try legacy.execute(
-            "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES ('r1', 'queued', 'u1', '2026-01-01T10:00:00.000Z')",
-            params: nil
+        try legacyCapturedInsertOrder(
+            legacy,
+            recordID: "r1",
+            shipAddress: "queued",
+            userID: "u1",
+            updatedAt: "2026-01-01T10:00:00.000Z"
         )
         let queued = try XCTUnwrap(legacy.queryOne(
             "SELECT mutation_id, lifecycle_state FROM _synchro_pending_changes WHERE record_id = 'r1'",
@@ -573,13 +576,59 @@ final class DatabaseMigrationTests: XCTestCase {
         )
     }
 
+    /// Executes an authored INSERT against an intentionally downgraded pre-migration
+    /// database whose triggers predate the current canonical trigger check.
+    private func legacyCapturedInsertOrder(
+        _ db: SynchroDatabase,
+        recordID: String,
+        shipAddress: String,
+        userID: String,
+        updatedAt: String
+    ) throws {
+        try db.writeTransaction { connection in
+            let token = UUID().uuidString.lowercased()
+            try connection.execute(
+                sql: "INSERT INTO _synchro_capture_context (statement_token, table_name, operation) VALUES (?, 'orders', 'insert')",
+                arguments: [token]
+            )
+            for col in ["ship_address", "user_id"] {
+                try connection.execute(
+                    sql: "INSERT INTO _synchro_capture_fields (statement_token, table_name, column_name) VALUES (?, 'orders', ?)",
+                    arguments: [token, col]
+                )
+            }
+            defer {
+                try? connection.execute(sql: "DELETE FROM _synchro_capture_fields WHERE statement_token = ?", arguments: [token])
+                try? connection.execute(sql: "DELETE FROM _synchro_capture_context WHERE statement_token = ?", arguments: [token])
+            }
+            try connection.execute(
+                sql: "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES (?, ?, ?, ?)",
+                arguments: [recordID, shipAddress, userID, updatedAt]
+            )
+        }
+    }
+
     /// Inserts a row, moves its mutation to `exceeds_push_limit`, updates the row,
     /// and gives the dependency of the update mutation.
-    private func dependencyAfterPushLimitMutation(_ db: SynchroDatabase, recordID: String) throws -> String? {
-        _ = try db.execute(
-            "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES (?, 'a', 'u1', '2026-01-01T10:00:00.000Z')",
-            params: [recordID]
-        )
+    private func dependencyAfterPushLimitMutation(
+        _ db: SynchroDatabase,
+        recordID: String,
+        simulateLegacyWriter: Bool = false
+    ) throws -> String? {
+        if simulateLegacyWriter {
+            try legacyCapturedInsertOrder(
+                db,
+                recordID: recordID,
+                shipAddress: "a",
+                userID: "u1",
+                updatedAt: "2026-01-01T10:00:00.000Z"
+            )
+        } else {
+            _ = try db.execute(
+                "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES (?, 'a', 'u1', '2026-01-01T10:00:00.000Z')",
+                params: [recordID]
+            )
+        }
         try db.writeTransaction { connection in
             try connection.execute(
                 sql: """
@@ -590,7 +639,16 @@ final class DatabaseMigrationTests: XCTestCase {
             )
             XCTAssertEqual(connection.changesCount, 1)
         }
-        _ = try db.execute("UPDATE orders SET ship_address = 'b' WHERE id = ?", params: [recordID])
+        if simulateLegacyWriter {
+            try db.writeTransaction { connection in
+                try connection.execute(
+                    sql: "UPDATE orders SET ship_address = 'b' WHERE id = ?",
+                    arguments: [recordID]
+                )
+            }
+        } else {
+            _ = try db.execute("UPDATE orders SET ship_address = 'b' WHERE id = ?", params: [recordID])
+        }
         let update = try XCTUnwrap(
             db.queryOne(
                 "SELECT dependency_mutation_id FROM _synchro_pending_changes WHERE record_id = ? AND operation = 'update'",

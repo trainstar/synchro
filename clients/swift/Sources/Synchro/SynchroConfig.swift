@@ -21,6 +21,12 @@ public struct SynchroConfig: Sendable {
     /// Optional explicit server capability allowlist used before connect discovers
     /// server capabilities (for example `[]` when rolling out against a 0.3.x server).
     public let serverCapabilities: Set<String>?
+    /// Optional account namespace bound to the local database before application SQL is exposed.
+    public let accountID: String?
+    /// Enables foreground SSE wakeup hints when the server advertises live_events_v1 and syncInterval > 0.
+    public let liveSyncEnabled: Bool
+    /// Safety polling interval in seconds while the live wakeup stream is connected.
+    public let liveSafetyPollInterval: TimeInterval
     @_spi(Inspection)
     public let transportObservationCollector: TransportObservationCollector?
 
@@ -37,7 +43,10 @@ public struct SynchroConfig: Sendable {
         pullPageSize: Int = 100,
         pushBatchSize: Int = 100,
         seedDatabasePath: String? = nil,
-        serverCapabilities: Set<String>? = nil
+        serverCapabilities: Set<String>? = nil,
+        accountID: String? = nil,
+        liveSyncEnabled: Bool = true,
+        liveSafetyPollInterval: TimeInterval = 120
     ) {
         self.init(
             dbPath: dbPath,
@@ -53,6 +62,9 @@ public struct SynchroConfig: Sendable {
             pushBatchSize: pushBatchSize,
             seedDatabasePath: seedDatabasePath,
             serverCapabilities: serverCapabilities,
+            accountID: accountID,
+            liveSyncEnabled: liveSyncEnabled,
+            liveSafetyPollInterval: liveSafetyPollInterval,
             transportObservationCollector: nil
         )
     }
@@ -72,6 +84,9 @@ public struct SynchroConfig: Sendable {
         pushBatchSize: Int = 100,
         seedDatabasePath: String? = nil,
         serverCapabilities: Set<String>? = nil,
+        accountID: String? = nil,
+        liveSyncEnabled: Bool = true,
+        liveSafetyPollInterval: TimeInterval = 120,
         transportObservationCollector: TransportObservationCollector?
     ) {
         self.dbPath = dbPath
@@ -87,6 +102,9 @@ public struct SynchroConfig: Sendable {
         self.pushBatchSize = pushBatchSize
         self.seedDatabasePath = seedDatabasePath
         self.serverCapabilities = serverCapabilities
+        self.accountID = accountID
+        self.liveSyncEnabled = liveSyncEnabled
+        self.liveSafetyPollInterval = liveSafetyPollInterval
         self.transportObservationCollector = transportObservationCollector
     }
 
@@ -95,7 +113,10 @@ public struct SynchroConfig: Sendable {
               maxRetryAttempts >= 0 else {
             throw SynchroError.invalidResponse(message: "sync configuration limits are invalid")
         }
-        for interval in [syncInterval, pushDebounce] {
+        if let accountID, accountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw SynchroError.invalidResponse(message: "accountID must not be blank when provided")
+        }
+        for interval in [syncInterval, pushDebounce, liveSafetyPollInterval] {
             let nanoseconds = interval * 1_000_000_000
             guard interval.isFinite, interval >= 0,
                   interval == 0 || nanoseconds >= 1,

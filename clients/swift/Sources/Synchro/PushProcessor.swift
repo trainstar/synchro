@@ -104,6 +104,7 @@ final class PushProcessor: @unchecked Sendable {
                 historicalSchemas: &historicalSchemas
             )
             try completeBatch(db, batchID: batch.request.batchID)
+            _ = try SynchroMeta.bumpIntegrityEpoch(db)
             try SynchroMeta.clearMatchingBackoffRecord(
                 db,
                 resumeState: .pushing,

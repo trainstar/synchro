@@ -103,6 +103,7 @@ internal class PushProcessor(
                 mapOf(batch.request.schema to batch.historicalTables),
             )
             completeBatchInTransaction(db, batch.request.batchID)
+            SynchroMeta.bumpIntegrityEpoch(db)
             DurableBackoffStore.clearMatching(
                 db,
                 RetryOperation.PUSHING,
