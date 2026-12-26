@@ -139,6 +139,7 @@ SET search_path = pg_catalog, synchro, pg_temp
 AS $$
 DECLARE
     request RECORD;
+    v_payload BYTEA;
 BEGIN
     IF OLD.active_slot_name IS NULL AND NEW.active_slot_name IS NOT NULL THEN
         FOR request IN
@@ -151,16 +152,21 @@ BEGIN
             ORDER BY activation.registry_generation
             FOR UPDATE OF activation
         LOOP
+            v_payload := convert_to(
+                format(
+                    '{"generation":%s,"action":"activate"}',
+                    request.registry_generation
+                ),
+                'UTF8'
+            );
+            IF octet_length(v_payload) > 4096 THEN
+                RAISE EXCEPTION 'Synchro capture control exceeds limit'
+                    USING ERRCODE = '22001';
+            END IF;
             PERFORM pg_logical_emit_message(
                 true,
                 'synchro_registry',
-                convert_to(
-                    format(
-                        '{"generation":%s,"action":"activate"}',
-                        request.registry_generation
-                    ),
-                    'UTF8'
-                )
+                v_payload
             );
             UPDATE sync_registry_activation_requests
             SET emitted_at = now()
@@ -1832,6 +1838,7 @@ DECLARE
     v_deleted BOOLEAN;
     v_version_rows INTEGER;
     v_message JSONB;
+    v_payload BYTEA;
 BEGIN
     IF TG_NARGS <> 5 THEN
         RAISE EXCEPTION 'capture fence trigger arguments are invalid'
@@ -2004,15 +2011,39 @@ BEGIN
             'new_capture_key', v_new_capture_key
         );
     END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit'
+            USING ERRCODE = '22001';
+    END IF;
     PERFORM pg_logical_emit_message(
         true,
         'synchro_fence',
-        convert_to(v_message::text, 'UTF8')
+        v_payload
     );
 
     RETURN COALESCE(NEW, OLD);
 END;
 $$;
+
+CREATE TABLE IF NOT EXISTS sync_slot_operations (
+    operation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slot_name NAME NOT NULL,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN (
+        'create_active', 'advance_active', 'advance_candidate'
+    )),
+    stream_generation TEXT NOT NULL,
+    expected_previous_lsn PG_LSN,
+    target_lsn PG_LSN,
+    state TEXT NOT NULL CHECK (state IN (
+        'pending', 'completed', 'reconciled', 'failed'
+    )),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON sync_slot_operations (slot_name, operation_kind, created_at)
+    WHERE state = 'pending';
 
 CREATE OR REPLACE FUNCTION synchro_capture_truncate_guard()
 RETURNS trigger
@@ -2246,7 +2277,8 @@ GRANT SELECT ON synchro.sync_logical_ids, synchro.sync_registry,
 GRANT SELECT, UPDATE ON synchro.sync_write_fences TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_wal_transactions,
     synchro.sync_wal_events, synchro.sync_wal_progress,
-    synchro.sync_wal_poison, synchro.sync_wal_worker_state TO synchro_worker;
+    synchro.sync_wal_poison, synchro.sync_wal_worker_state,
+    synchro.sync_slot_operations TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_captured_rows,
     synchro.sync_capture_dependency_rows, synchro.sync_bucket_edges TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_captured_projections TO synchro_worker;
@@ -2319,6 +2351,10 @@ pub(crate) static MAX_WAL_LAG_BYTES_GUC: GucSetting<i32> = GucSetting::<i32>::ne
 /// Maximum accepted age of the oldest unmaterialized registered write, in seconds.
 // Thirty seconds permits brief materialization bursts while detecting sustained capture delay.
 pub(crate) static MAX_WAL_LAG_SECONDS_GUC: GucSetting<i32> = GucSetting::<i32>::new(30);
+
+/// Maximum accepted retained WAL held by a Synchro replication slot, in MiB.
+// 1024 MiB (1 GiB) bounds WAL disk retention before readiness fails.
+pub(crate) static MAX_RETAINED_WAL_MIB_GUC: GucSetting<i32> = GucSetting::<i32>::new(1024);
 
 pub(crate) fn configured_worker_login() -> Option<String> {
     WORKER_LOGIN_GUC
@@ -2404,6 +2440,17 @@ pub extern "C-unwind" fn _PG_init() {
         c"Maximum accepted WAL time lag.",
         c"Readiness fails when the oldest unmaterialized registered write exceeds this positive seconds limit.",
         &MAX_WAL_LAG_SECONDS_GUC,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"synchro.max_retained_wal_mib",
+        c"Maximum accepted retained WAL per replication slot in MiB.",
+        c"Readiness fails when current WAL exceeds slot restart_lsn by more than this positive MiB limit.",
+        &MAX_RETAINED_WAL_MIB_GUC,
         0,
         i32::MAX,
         GucContext::Sighup,

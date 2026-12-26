@@ -109,6 +109,7 @@ SET search_path = pg_catalog, synchro, pg_temp
 AS $$
 DECLARE
     request RECORD;
+    v_payload BYTEA;
 BEGIN
     IF OLD.active_slot_name IS NULL AND NEW.active_slot_name IS NOT NULL THEN
         FOR request IN
@@ -121,16 +122,21 @@ BEGIN
             ORDER BY activation.registry_generation
             FOR UPDATE OF activation
         LOOP
+            v_payload := convert_to(
+                format(
+                    '{"generation":%s,"action":"activate"}',
+                    request.registry_generation
+                ),
+                'UTF8'
+            );
+            IF octet_length(v_payload) > 4096 THEN
+                RAISE EXCEPTION 'Synchro capture control exceeds limit'
+                    USING ERRCODE = '22001';
+            END IF;
             PERFORM pg_logical_emit_message(
                 true,
                 'synchro_registry',
-                convert_to(
-                    format(
-                        '{"generation":%s,"action":"activate"}',
-                        request.registry_generation
-                    ),
-                    'UTF8'
-                )
+                v_payload
             );
             UPDATE sync_registry_activation_requests
             SET emitted_at = now()
@@ -1802,6 +1808,7 @@ DECLARE
     v_deleted BOOLEAN;
     v_version_rows INTEGER;
     v_message JSONB;
+    v_payload BYTEA;
 BEGIN
     IF TG_NARGS <> 5 THEN
         RAISE EXCEPTION 'capture fence trigger arguments are invalid'
@@ -1974,15 +1981,39 @@ BEGIN
             'new_capture_key', v_new_capture_key
         );
     END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit'
+            USING ERRCODE = '22001';
+    END IF;
     PERFORM pg_logical_emit_message(
         true,
         'synchro_fence',
-        convert_to(v_message::text, 'UTF8')
+        v_payload
     );
 
     RETURN COALESCE(NEW, OLD);
 END;
 $$;
+
+CREATE TABLE IF NOT EXISTS sync_slot_operations (
+    operation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slot_name NAME NOT NULL,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN (
+        'create_active', 'advance_active', 'advance_candidate'
+    )),
+    stream_generation TEXT NOT NULL,
+    expected_previous_lsn PG_LSN,
+    target_lsn PG_LSN,
+    state TEXT NOT NULL CHECK (state IN (
+        'pending', 'completed', 'reconciled', 'failed'
+    )),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON sync_slot_operations (slot_name, operation_kind, created_at)
+    WHERE state = 'pending';
 
 CREATE OR REPLACE FUNCTION synchro_capture_truncate_guard()
 RETURNS trigger
@@ -2154,7 +2185,7 @@ AS 'MODULE_PATHNAME', 'synchro_grant_user_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/health.rs:1171
+-- synchro-pg/src/health.rs:1253
 -- synchro_pg::health::synchro_health_detail
 CREATE  FUNCTION "synchro_health_detail"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2366,7 +2397,7 @@ AS 'MODULE_PATHNAME', 'synchro_push_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/health.rs:1164
+-- synchro-pg/src/health.rs:1246
 -- synchro_pg::health::synchro_readiness
 CREATE  FUNCTION "synchro_readiness"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2470,7 +2501,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:860
+-- synchro-pg/src/bgworker.rs:881
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2585,7 +2616,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2036
+-- synchro-pg/src/lib.rs:2067
 -- finalize
 
 DO $roles$
@@ -2799,7 +2830,8 @@ GRANT SELECT ON synchro.sync_logical_ids, synchro.sync_registry,
 GRANT SELECT, UPDATE ON synchro.sync_write_fences TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_wal_transactions,
     synchro.sync_wal_events, synchro.sync_wal_progress,
-    synchro.sync_wal_poison, synchro.sync_wal_worker_state TO synchro_worker;
+    synchro.sync_wal_poison, synchro.sync_wal_worker_state,
+    synchro.sync_slot_operations TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_captured_rows,
     synchro.sync_capture_dependency_rows, synchro.sync_bucket_edges TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_captured_projections TO synchro_worker;

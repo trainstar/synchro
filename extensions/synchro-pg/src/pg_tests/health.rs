@@ -93,7 +93,8 @@
         let limit_defaults_visible: bool = Spi::get_one(
             "SELECT current_setting('synchro.max_worker_heartbeat_age_seconds') = '30'
                     AND current_setting('synchro.max_wal_lag_bytes') = '67108864'
-                    AND current_setting('synchro.max_wal_lag_seconds') = '30'",
+                    AND current_setting('synchro.max_wal_lag_seconds') = '30'
+                    AND current_setting('synchro.max_retained_wal_mib') = '1024'",
         )
         .expect("load default health limit GUCs")
         .expect("default health limit comparison");
@@ -311,6 +312,7 @@
                 max_heartbeat_age_seconds: 30,
                 max_wal_lag_bytes: i32::MAX,
                 max_wal_lag_seconds: 30,
+                max_retained_wal_mib: 1024,
             },
         )
         .detail();
@@ -353,6 +355,7 @@
             max_heartbeat_age_seconds: 30,
             max_wal_lag_bytes: i32::MAX,
             max_wal_lag_seconds: 30,
+            max_retained_wal_mib: 1024,
         };
         Spi::run_with_args(
             "INSERT INTO synchro.sync_wal_poison (
@@ -601,6 +604,7 @@
                 max_heartbeat_age_seconds: 30,
                 max_wal_lag_bytes: i32::MAX,
                 max_wal_lag_seconds: 30,
+                max_retained_wal_mib: 1024,
             },
         )
         .detail()["checks"][check]

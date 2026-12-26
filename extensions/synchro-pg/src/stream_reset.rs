@@ -1318,6 +1318,9 @@ fn emit_projection_bootstrap_barrier(
         return Err("projection bootstrap baseline is not staged".to_string());
     }
     validate_active_reset_binding(client, &reset)?;
+    if bootstrap_id.len() > 4096 {
+        return Err("Synchro capture control exceeds limit".to_string());
+    }
     let marker = client
         .select(
             "SELECT pg_catalog.pg_logical_emit_message(

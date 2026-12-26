@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use synchro_core::change::ChangeOperation;
 
 /// pgoutput message types (the first byte of a logical message).
@@ -17,6 +20,10 @@ pub const TRUNCATE_MSG: u8 = b'T';
 
 pub(crate) const MAX_TRANSACTION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSACTION_RECORDS: usize = 10_000;
+const MAX_SPILLED_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SPILLED_TRANSACTION_RECORDS: usize = 1_000_000;
+
+static SPILL_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Tuple value tags used by pgoutput.
 pub const COL_NULL: u8 = b'n';
@@ -25,7 +32,7 @@ pub const COL_BINARY: u8 = b'b';
 pub const COL_UNCHANGED: u8 = b'u';
 
 /// A schema-qualified physical relation identity.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RelationKey {
     pub namespace: String,
     pub name: String,
@@ -43,7 +50,7 @@ impl RelationKey {
 }
 
 /// A tuple value. Bytes are retained exactly, including invalid UTF-8.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TupleValue {
     Null,
     Text(Vec<u8>),
@@ -69,7 +76,7 @@ pub struct ColumnInfo {
 }
 
 /// One decoded row-change event. Its ordinal is assigned before filtering.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalEvent {
     pub operation: ChangeOperation,
     pub relation: RelationKey,
@@ -79,14 +86,14 @@ pub struct WalEvent {
 }
 
 /// A registered TRUNCATE record. Truncate is intentionally not a row operation.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalTruncate {
     pub relation: RelationKey,
     pub event_ordinal: u64,
 }
 
 /// One transactional logical message retained in its source order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalLogicalMessage {
     pub prefix: String,
     pub content: Vec<u8>,
@@ -110,7 +117,229 @@ pub struct WalTransaction {
     pub messages: Vec<WalLogicalMessage>,
 }
 
-#[derive(Clone)]
+type DecodedTransactionRecords = (Vec<WalEvent>, Vec<WalTruncate>, Vec<WalLogicalMessage>);
+
+#[derive(Serialize, Deserialize)]
+enum SpillRecord {
+    Event(WalEvent),
+    Truncate(WalTruncate),
+    Message(WalLogicalMessage),
+}
+
+struct SpillLog {
+    writer: BufWriter<File>,
+    record_count: usize,
+}
+
+impl SpillLog {
+    fn create() -> Result<Self, DecodeError> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = SPILL_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("synchro-wal-spill-{pid}-{seq}.bin"));
+            match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    // Unlink immediately on Unix so OS reclaims storage even on crash.
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(Self {
+                        writer: BufWriter::new(file),
+                        record_count: 0,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(DecodeError::SpillIo(format!(
+                        "creating WAL spill file: {error}"
+                    )))
+                }
+            }
+        }
+        Err(DecodeError::SpillIo(
+            "exhausted unique WAL spill file names".to_string(),
+        ))
+    }
+
+    fn append(&mut self, record: &SpillRecord) -> Result<(), DecodeError> {
+        let payload = serde_json::to_vec(record)
+            .map_err(|error| DecodeError::SpillIo(format!("encoding WAL spill record: {error}")))?;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| DecodeError::SpillIo("WAL spill record exceeds u32".to_string()))?;
+        self.writer
+            .write_all(&len.to_be_bytes())
+            .and_then(|()| self.writer.write_all(&payload))
+            .map_err(|error| DecodeError::SpillIo(format!("writing WAL spill file: {error}")))?;
+        self.record_count += 1;
+        Ok(())
+    }
+
+    fn try_clone(&mut self) -> Result<Self, DecodeError> {
+        self.writer
+            .flush()
+            .map_err(|error| DecodeError::SpillIo(format!("flushing WAL spill file: {error}")))?;
+        let mut cloned = Self::create()?;
+        let src = self.writer.get_mut();
+        let end_pos = src.stream_position().map_err(|error| {
+            DecodeError::SpillIo(format!("positioning WAL spill file: {error}"))
+        })?;
+        src.seek(SeekFrom::Start(0))
+            .map_err(|error| DecodeError::SpillIo(format!("rewinding WAL spill file: {error}")))?;
+        std::io::copy(src, &mut cloned.writer)
+            .map_err(|error| DecodeError::SpillIo(format!("cloning WAL spill file: {error}")))?;
+        src.seek(SeekFrom::Start(end_pos)).map_err(|error| {
+            DecodeError::SpillIo(format!("restoring WAL spill position: {error}"))
+        })?;
+        cloned.record_count = self.record_count;
+        Ok(cloned)
+    }
+
+    fn read_all(mut self) -> Result<DecodedTransactionRecords, DecodeError> {
+        self.writer
+            .flush()
+            .map_err(|error| DecodeError::SpillIo(format!("flushing WAL spill file: {error}")))?;
+        let mut file = self
+            .writer
+            .into_inner()
+            .map_err(|error| DecodeError::SpillIo(format!("finishing WAL spill file: {error}")))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| DecodeError::SpillIo(format!("rewinding WAL spill file: {error}")))?;
+        let mut reader = BufReader::new(file);
+        let mut events = Vec::new();
+        let mut truncates = Vec::new();
+        let mut messages = Vec::new();
+        let mut len_buf = [0u8; 4];
+        for _ in 0..self.record_count {
+            reader.read_exact(&mut len_buf).map_err(|error| {
+                DecodeError::SpillIo(format!("reading WAL spill frame: {error}"))
+            })?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).map_err(|error| {
+                DecodeError::SpillIo(format!("reading WAL spill payload: {error}"))
+            })?;
+            match serde_json::from_slice::<SpillRecord>(&buf).map_err(|error| {
+                DecodeError::SpillIo(format!("decoding WAL spill payload: {error}"))
+            })? {
+                SpillRecord::Event(event) => events.push(event),
+                SpillRecord::Truncate(truncate) => truncates.push(truncate),
+                SpillRecord::Message(message) => messages.push(message),
+            }
+        }
+        Ok((events, truncates, messages))
+    }
+}
+
+enum TransactionStorage {
+    InMemory {
+        events: Vec<WalEvent>,
+        truncates: Vec<WalTruncate>,
+        messages: Vec<WalLogicalMessage>,
+    },
+    Spilled(SpillLog),
+}
+
+impl TransactionStorage {
+    fn new() -> Self {
+        Self::InMemory {
+            events: Vec::new(),
+            truncates: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    fn spill_if_in_memory(&mut self) -> Result<(), DecodeError> {
+        if matches!(self, Self::Spilled(_)) {
+            return Ok(());
+        }
+        let Self::InMemory {
+            events,
+            truncates,
+            messages,
+        } = std::mem::replace(self, Self::new())
+        else {
+            unreachable!()
+        };
+        let mut spill = SpillLog::create()?;
+        for event in events {
+            spill.append(&SpillRecord::Event(event))?;
+        }
+        for truncate in truncates {
+            spill.append(&SpillRecord::Truncate(truncate))?;
+        }
+        for message in messages {
+            spill.append(&SpillRecord::Message(message))?;
+        }
+        *self = Self::Spilled(spill);
+        Ok(())
+    }
+
+    fn push_event(&mut self, event: WalEvent) -> Result<(), DecodeError> {
+        match self {
+            Self::InMemory { events, .. } => {
+                events.push(event);
+                Ok(())
+            }
+            Self::Spilled(spill) => spill.append(&SpillRecord::Event(event)),
+        }
+    }
+
+    fn push_truncate(&mut self, truncate: WalTruncate) -> Result<(), DecodeError> {
+        match self {
+            Self::InMemory { truncates, .. } => {
+                truncates.push(truncate);
+                Ok(())
+            }
+            Self::Spilled(spill) => spill.append(&SpillRecord::Truncate(truncate)),
+        }
+    }
+
+    fn push_message(&mut self, message: WalLogicalMessage) -> Result<(), DecodeError> {
+        match self {
+            Self::InMemory { messages, .. } => {
+                messages.push(message);
+                Ok(())
+            }
+            Self::Spilled(spill) => spill.append(&SpillRecord::Message(message)),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_spilled(&self) -> bool {
+        matches!(self, Self::Spilled(_))
+    }
+
+    fn try_clone(&mut self) -> Result<Self, DecodeError> {
+        match self {
+            Self::InMemory {
+                events,
+                truncates,
+                messages,
+            } => Ok(Self::InMemory {
+                events: events.clone(),
+                truncates: truncates.clone(),
+                messages: messages.clone(),
+            }),
+            Self::Spilled(spill) => Ok(Self::Spilled(spill.try_clone()?)),
+        }
+    }
+
+    fn into_vecs(self) -> Result<DecodedTransactionRecords, DecodeError> {
+        match self {
+            Self::InMemory {
+                events,
+                truncates,
+                messages,
+            } => Ok((events, truncates, messages)),
+            Self::Spilled(spill) => spill.read_all(),
+        }
+    }
+}
+
 struct PendingTransaction {
     xid: u32,
     final_lsn: u64,
@@ -118,17 +347,32 @@ struct PendingTransaction {
     next_ordinal: u64,
     buffered_bytes: usize,
     buffered_records: usize,
-    events: Vec<WalEvent>,
-    truncates: Vec<WalTruncate>,
-    messages: Vec<WalLogicalMessage>,
+    storage: TransactionStorage,
+}
+
+impl PendingTransaction {
+    fn try_clone(&mut self) -> Result<Self, DecodeError> {
+        Ok(Self {
+            xid: self.xid,
+            final_lsn: self.final_lsn,
+            commit_timestamp: self.commit_timestamp,
+            next_ordinal: self.next_ordinal,
+            buffered_bytes: self.buffered_bytes,
+            buffered_records: self.buffered_records,
+            storage: self.storage.try_clone()?,
+        })
+    }
 }
 
 /// Stateful strict decoder for pgoutput protocol version 1.
-#[derive(Clone)]
 pub struct WalDecoder {
     relations: HashMap<u32, RelationInfo>,
     transaction: Option<PendingTransaction>,
     failed: bool,
+    spill_threshold_bytes: usize,
+    spill_threshold_records: usize,
+    max_spilled_bytes: usize,
+    max_spilled_records: usize,
 }
 
 impl Default for WalDecoder {
@@ -143,7 +387,52 @@ impl WalDecoder {
             relations: HashMap::new(),
             transaction: None,
             failed: false,
+            spill_threshold_bytes: MAX_TRANSACTION_BYTES,
+            spill_threshold_records: MAX_TRANSACTION_RECORDS,
+            max_spilled_bytes: MAX_SPILLED_TRANSACTION_BYTES,
+            max_spilled_records: MAX_SPILLED_TRANSACTION_RECORDS,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_spill_limits(
+        spill_threshold_bytes: usize,
+        spill_threshold_records: usize,
+        max_spilled_bytes: usize,
+        max_spilled_records: usize,
+    ) -> Self {
+        Self {
+            relations: HashMap::new(),
+            transaction: None,
+            failed: false,
+            spill_threshold_bytes,
+            spill_threshold_records,
+            max_spilled_bytes,
+            max_spilled_records,
+        }
+    }
+
+    pub(crate) fn try_clone(&mut self) -> Result<Self, DecodeError> {
+        let transaction = match self.transaction.as_mut() {
+            Some(tx) => Some(tx.try_clone()?),
+            None => None,
+        };
+        Ok(Self {
+            relations: self.relations.clone(),
+            transaction,
+            failed: self.failed,
+            spill_threshold_bytes: self.spill_threshold_bytes,
+            spill_threshold_records: self.spill_threshold_records,
+            max_spilled_bytes: self.max_spilled_bytes,
+            max_spilled_records: self.max_spilled_records,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending_spilled(&self) -> bool {
+        self.transaction
+            .as_ref()
+            .is_some_and(|tx| tx.storage.is_spilled())
     }
 
     /// Preload relation metadata from the catalog.
@@ -196,6 +485,10 @@ impl WalDecoder {
         if wal_data.first() == Some(&COMMIT_MSG) {
             return Ok(());
         }
+        let max_bytes = self.max_spilled_bytes;
+        let max_records = self.max_spilled_records;
+        let spill_bytes = self.spill_threshold_bytes;
+        let spill_records = self.spill_threshold_records;
         let Some(transaction) = self.transaction.as_mut() else {
             return Ok(());
         };
@@ -203,8 +496,8 @@ impl WalDecoder {
             .buffered_bytes
             .checked_add(wal_data.len())
             .ok_or(DecodeError::TransactionTooLarge {
-                max_bytes: MAX_TRANSACTION_BYTES,
-                max_records: MAX_TRANSACTION_RECORDS,
+                max_bytes,
+                max_records,
             })?;
         let retained_records = match wal_data {
             [TRUNCATE_MSG, count @ ..] if count.len() >= 4 => {
@@ -216,14 +509,17 @@ impl WalDecoder {
             .buffered_records
             .checked_add(retained_records)
             .ok_or(DecodeError::TransactionTooLarge {
-                max_bytes: MAX_TRANSACTION_BYTES,
-                max_records: MAX_TRANSACTION_RECORDS,
+                max_bytes,
+                max_records,
             })?;
-        if buffered_bytes > MAX_TRANSACTION_BYTES || buffered_records > MAX_TRANSACTION_RECORDS {
+        if buffered_bytes > max_bytes || buffered_records > max_records {
             return Err(DecodeError::TransactionTooLarge {
-                max_bytes: MAX_TRANSACTION_BYTES,
-                max_records: MAX_TRANSACTION_RECORDS,
+                max_bytes,
+                max_records,
             });
+        }
+        if buffered_bytes > spill_bytes || buffered_records > spill_records {
+            transaction.storage.spill_if_in_memory()?;
         }
         transaction.buffered_bytes = buffered_bytes;
         transaction.buffered_records = buffered_records;
@@ -298,9 +594,7 @@ impl WalDecoder {
             next_ordinal: 0,
             buffered_bytes: data.len() + 1,
             buffered_records: 0,
-            events: Vec::new(),
-            truncates: Vec::new(),
-            messages: Vec::new(),
+            storage: TransactionStorage::new(),
         });
         Ok(())
     }
@@ -335,15 +629,16 @@ impl WalDecoder {
                 "BEGIN and COMMIT timestamps differ".to_string(),
             ));
         }
+        let (events, truncates, messages) = pending.storage.into_vecs()?;
         Ok(vec![WalTransaction {
             xid: pending.xid,
             final_lsn: pending.final_lsn,
             commit_lsn,
             end_lsn,
             commit_timestamp,
-            events: pending.events,
-            truncates: pending.truncates,
-            messages: pending.messages,
+            events,
+            truncates,
+            messages,
         }])
     }
 
@@ -478,10 +773,10 @@ impl WalDecoder {
         })?;
         for rel in relations {
             let event_ordinal = next_event_ordinal(transaction)?;
-            transaction.truncates.push(WalTruncate {
+            transaction.storage.push_truncate(WalTruncate {
                 relation: RelationKey::new(&rel.namespace, &rel.relation_name, rel.relation_oid),
                 event_ordinal,
-            });
+            })?;
         }
         Ok(())
     }
@@ -507,12 +802,12 @@ impl WalDecoder {
             DecodeError::InvalidMessage("logical message encountered without BEGIN".to_string())
         })?;
         let event_boundary = transaction.next_ordinal;
-        transaction.messages.push(WalLogicalMessage {
+        transaction.storage.push_message(WalLogicalMessage {
             prefix,
             content,
             message_lsn,
             event_boundary,
-        });
+        })?;
         Ok(())
     }
 
@@ -542,13 +837,13 @@ impl WalDecoder {
             DecodeError::InvalidMessage("row message encountered without BEGIN".to_string())
         })?;
         let ordinal = next_event_ordinal(transaction)?;
-        transaction.events.push(WalEvent {
+        transaction.storage.push_event(WalEvent {
             operation,
             relation: RelationKey::new(&rel.namespace, &rel.relation_name, rel.relation_oid),
             event_ordinal: ordinal,
             before,
             after,
-        });
+        })?;
         Ok(())
     }
 
@@ -715,6 +1010,7 @@ pub enum DecodeError {
         max_bytes: usize,
         max_records: usize,
     },
+    SpillIo(String),
 }
 
 impl std::fmt::Display for DecodeError {
@@ -729,6 +1025,7 @@ impl std::fmt::Display for DecodeError {
                 f,
                 "WAL transaction exceeds the {max_bytes}-byte or {max_records}-record decode limit"
             ),
+            Self::SpillIo(message) => write!(f, "WAL spill storage error: {message}"),
         }
     }
 }
@@ -948,8 +1245,45 @@ mod tests {
     }
 
     #[test]
+    fn spills_oversized_transactions_above_in_memory_threshold_and_decodes_on_commit() {
+        let mut decoder = WalDecoder::with_spill_limits(
+            1024,
+            5,
+            MAX_SPILLED_TRANSACTION_BYTES,
+            MAX_SPILLED_TRANSACTION_RECORDS,
+        );
+        decoder.feed(&relation(7, "public", "items", b'd')).unwrap();
+        decoder.feed(&begin(10, 20, 1)).unwrap();
+        let message = dml(
+            INSERT_MSG,
+            7,
+            None,
+            Some(&[
+                TupleValue::Text(b"a".to_vec()),
+                TupleValue::Text(vec![b'x'; 256]),
+            ]),
+        );
+        for _ in 0..12 {
+            decoder.feed(&message).unwrap();
+        }
+        assert!(decoder.is_pending_spilled());
+
+        // Cloning a spilled decoder must produce an independent copy.
+        let mut cloned = decoder.try_clone().unwrap();
+        let txs = cloned.feed(&commit(20, 30, 1)).unwrap();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].events.len(), 12);
+
+        let orig_txs = decoder.feed(&commit(20, 30, 1)).unwrap();
+        assert_eq!(orig_txs.len(), 1);
+        assert_eq!(orig_txs[0].events.len(), 12);
+    }
+
+    #[test]
     fn rejects_transaction_larger_than_decode_limit() {
-        let mut decoder = decoder(7, "public", "items");
+        let max_bytes = 2048;
+        let max_records = 100;
+        let mut decoder = WalDecoder::with_spill_limits(512, 10, max_bytes, max_records);
         decoder.feed(&relation(7, "public", "items", b'd')).unwrap();
         decoder.feed(&begin(1, 2, 1)).unwrap();
         let message = dml(
@@ -958,29 +1292,33 @@ mod tests {
             None,
             Some(&[
                 TupleValue::Text(b"a".to_vec()),
-                TupleValue::Text(vec![b'x'; 1024 * 1024]),
+                TupleValue::Text(vec![b'x'; 512]),
             ]),
         );
-        let accepted = MAX_TRANSACTION_BYTES / message.len();
+        let accepted = (max_bytes - 22) / message.len();
         for _ in 0..accepted {
             decoder.feed(&message).unwrap();
         }
 
-        assert!(accepted * message.len() <= MAX_TRANSACTION_BYTES);
-        assert!((accepted + 1) * message.len() > MAX_TRANSACTION_BYTES);
         assert!(matches!(
             decoder.feed(&message),
             Err(DecodeError::TransactionTooLarge {
-                max_bytes: MAX_TRANSACTION_BYTES,
-                max_records: MAX_TRANSACTION_RECORDS,
-            })
+                max_bytes: mb,
+                max_records: mr,
+            }) if mb == max_bytes && mr == max_records
         ));
         assert!(decoder.feed(&commit(2, 3, 1)).is_err());
     }
 
     #[test]
     fn rejects_transaction_with_too_many_records() {
-        let mut decoder = decoder(7, "public", "items");
+        let max_records = 25;
+        let mut decoder = WalDecoder::with_spill_limits(
+            MAX_TRANSACTION_BYTES,
+            5,
+            MAX_SPILLED_TRANSACTION_BYTES,
+            max_records,
+        );
         decoder.feed(&relation(7, "public", "items", b'd')).unwrap();
         decoder.feed(&begin(1, 2, 1)).unwrap();
         let message = dml(
@@ -989,16 +1327,17 @@ mod tests {
             None,
             Some(&[TupleValue::Text(b"a".to_vec()), TupleValue::Null]),
         );
-        for _ in 0..MAX_TRANSACTION_RECORDS {
+        for _ in 0..max_records {
             decoder.feed(&message).unwrap();
         }
+        assert!(decoder.is_pending_spilled());
 
         assert!(matches!(
             decoder.feed(&message),
             Err(DecodeError::TransactionTooLarge {
-                max_bytes: MAX_TRANSACTION_BYTES,
-                max_records: MAX_TRANSACTION_RECORDS,
-            })
+                max_bytes: MAX_SPILLED_TRANSACTION_BYTES,
+                max_records: mr,
+            }) if mr == max_records
         ));
         assert!(decoder.feed(&commit(2, 3, 1)).is_err());
     }
@@ -1008,15 +1347,15 @@ mod tests {
         let mut decoder = decoder(7, "public", "items");
         decoder.feed(&begin(1, 2, 1)).unwrap();
         let mut truncate = vec![TRUNCATE_MSG];
-        truncate.extend_from_slice(&((MAX_TRANSACTION_RECORDS + 1) as u32).to_be_bytes());
+        truncate.extend_from_slice(&((MAX_SPILLED_TRANSACTION_RECORDS + 1) as u32).to_be_bytes());
         truncate.push(0);
-        truncate.resize(6 + (MAX_TRANSACTION_RECORDS + 1) * 4, 0);
+        truncate.resize(6 + 16, 0);
 
         assert!(matches!(
             decoder.feed(&truncate),
             Err(DecodeError::TransactionTooLarge {
-                max_bytes: MAX_TRANSACTION_BYTES,
-                max_records: MAX_TRANSACTION_RECORDS,
+                max_bytes: MAX_SPILLED_TRANSACTION_BYTES,
+                max_records: MAX_SPILLED_TRANSACTION_RECORDS,
             })
         ));
     }

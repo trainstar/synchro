@@ -3233,6 +3233,9 @@ fn emit_registry_activation(client: &mut SpiClient<'_>, generation: i64) -> Resu
         pgrx::error!("registry generation is invalid");
     }
     let payload = format!(r#"{{"generation":{generation},"action":"activate"}}"#);
+    if payload.len() > 4096 {
+        pgrx::error!("Synchro capture control exceeds limit");
+    }
     client.select(
         "SELECT pg_catalog.pg_logical_emit_message(
              true,
