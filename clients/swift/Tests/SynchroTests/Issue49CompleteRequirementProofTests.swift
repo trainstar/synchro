@@ -1110,7 +1110,10 @@ final class Issue49CompleteRequirementProofTests: XCTestCase {
                     value: PullResponse(
                         changes: [],
                         scopeSetVersion: 0,
-                        scopeCursors: [targetScope: "post-rebuild-cursor"],
+                        scopeCursors: [
+                            targetScope: "post-rebuild-cursor",
+                            otherScope: "stable-cursor",
+                        ],
                         scopeUpdates: ScopeAssignmentDelta(add: [], remove: []),
                         rebuild: [],
                         hasMore: false,
