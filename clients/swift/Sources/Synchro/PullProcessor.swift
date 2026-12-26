@@ -1445,7 +1445,7 @@ final class PullProcessor: @unchecked Sendable {
         }
     }
 
-    private func computeScopeChecksum(
+    func computeScopeChecksum(
         db: GRDB.Database,
         scopeID: String,
         schemaHash: String,
