@@ -15,6 +15,7 @@ mod materialize;
 mod portable_seed;
 mod pull;
 mod push;
+mod read_snapshot;
 mod rebuild;
 mod rebuild_token;
 mod registry;

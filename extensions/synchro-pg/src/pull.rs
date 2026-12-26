@@ -19,7 +19,7 @@ use crate::cursor_token::{
 use crate::registry::qualified_relation_name;
 use crate::registry::TableRegistration;
 use crate::spi_helpers::decode_digest;
-use crate::stream_position::{load_materialized_boundary, StreamBoundary, StreamPosition};
+use crate::stream_position::{StreamBoundary, StreamPosition};
 
 /// Pull scoped changes for a client using per-scope cursors.
 #[pg_extern(name = "synchro_pull")]
@@ -67,22 +67,9 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             &[p_user_id.into()],
         );
 
+        crate::registry::acquire_registry_read_lock(client)
+            .unwrap_or_else(|error| pgrx::error!("locking active registry: {}", error));
         acquire_client_identity_lock(client, p_user_id, &request.client_id);
-        // The worker commits edges and this boundary together.
-        // The lock keeps terminal checksums at the selected boundary.
-        client
-            .update("LOCK TABLE sync_wal_progress IN SHARE MODE", None, &[])
-            .unwrap_or_else(|error| pgrx::error!("locking materialization boundary: {}", error));
-        let boundary = match load_materialized_boundary(client) {
-            Ok(boundary) => boundary,
-            Err(error) => {
-                return protocol_error_response(
-                    ProtocolErrorCode::SyncIntegrityFailure,
-                    error,
-                    false,
-                )
-            }
-        };
 
         let client_state =
             match crate::client::load_client_connect_state(client, p_user_id, &request.client_id) {
@@ -97,14 +84,6 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
         if let Err(error) = validate_schema_ref(client, &request.schema) {
             return error;
         }
-        if client_has_pending_fence(client, p_user_id, &request.client_id) {
-            return protocol_error_response(
-                ProtocolErrorCode::CapturePending,
-                "accepted writes are pending capture",
-                true,
-            );
-        }
-
         if request.scope_set_version > client_state.scope_set_version {
             return protocol_error_response(
                 ProtocolErrorCode::InvalidRequest,
@@ -141,10 +120,39 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
         if let Err(error) = lock_scope_states(client, &active_scopes) {
             return protocol_error_response(ProtocolErrorCode::SyncIntegrityFailure, error, false);
         }
+
+        // Pin one MVCC snapshot after acquiring registry, client, and scope
+        // locks so boundary, fence checks, candidates, and terminal checksums
+        // observe one atomic materialized state without locking sync_wal_progress.
+        let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
+        let boundary = match crate::stream_position::load_materialized_boundary_snapshot(&snapshot)
+        {
+            Ok(boundary) => boundary,
+            Err(error) => {
+                snapshot.release();
+                return protocol_error_response(
+                    ProtocolErrorCode::SyncIntegrityFailure,
+                    error,
+                    false,
+                );
+            }
+        };
+        if client_has_pending_fence_snapshot(&snapshot, p_user_id, &request.client_id) {
+            snapshot.release();
+            return protocol_error_response(
+                ProtocolErrorCode::CapturePending,
+                "accepted writes are pending capture",
+                true,
+            );
+        }
+
         let (scope_positions, parsed_stale_scopes) =
             match parse_scope_positions(client, p_user_id, &request, &active_scopes, &boundary) {
                 Ok(cursors) => cursors,
-                Err(err_json) => return err_json,
+                Err(err_json) => {
+                    snapshot.release();
+                    return err_json;
+                }
             };
         let mut stale_scopes = scope_updates
             .add
@@ -165,6 +173,19 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             .collect();
 
         if current_scopes.is_empty() {
+            let (checksums, cache_fills) =
+                match final_scope_checksums_snapshot(client, &snapshot, &server_scopes, false) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        snapshot.release();
+                        return protocol_error_response(
+                            ProtocolErrorCode::SyncIntegrityFailure,
+                            error,
+                            false,
+                        );
+                    }
+                };
+            snapshot.release();
             let response = PullResponse {
                 changes: Vec::new(),
                 scope_set_version,
@@ -172,21 +193,14 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
                 scope_updates,
                 rebuild: stale_scopes,
                 has_more: false,
-                checksums: match final_scope_checksums(client, &server_scopes, false) {
-                    Ok(checksums) => checksums,
-                    Err(error) => {
-                        return protocol_error_response(
-                            ProtocolErrorCode::SyncIntegrityFailure,
-                            error,
-                            false,
-                        )
-                    }
-                },
+                checksums,
             };
 
             if let Err(err) = response.validate_for_active_scopes(&active_scopes_before_update) {
                 pgrx::error!("invalid pull response: {}", err);
             }
+
+            flush_scope_digest_cache_fills(client, &cache_fills);
 
             if server_scopes != client_state.bucket_subs {
                 crate::client::persist_pull_scope_transition(
@@ -211,7 +225,7 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
                 .get(scope_id)
                 .expect("current scope has a parsed position");
             let candidates = match query_scope_candidates(
-                client,
+                &snapshot,
                 &registry,
                 scope_id,
                 position,
@@ -220,11 +234,12 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             ) {
                 Ok(candidates) => candidates,
                 Err(error) => {
+                    snapshot.release();
                     return protocol_error_response(
                         ProtocolErrorCode::SyncIntegrityFailure,
                         error,
                         false,
-                    )
+                    );
                 }
             };
             streams.insert(scope_id.clone(), candidates);
@@ -244,6 +259,7 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
         let changes = match build_contract_changes(client, &registry, &entries) {
             Ok(changes) => changes,
             Err(message) => {
+                snapshot.release();
                 return protocol_error_response(
                     ProtocolErrorCode::SyncIntegrityFailure,
                     message,
@@ -288,6 +304,20 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             }
         }
 
+        let (checksums, cache_fills) =
+            match final_scope_checksums_snapshot(client, &snapshot, &server_scopes, has_more) {
+                Ok(result) => result,
+                Err(error) => {
+                    snapshot.release();
+                    return protocol_error_response(
+                        ProtocolErrorCode::SyncIntegrityFailure,
+                        error,
+                        false,
+                    );
+                }
+            };
+        snapshot.release();
+
         let response = PullResponse {
             changes,
             scope_set_version,
@@ -295,21 +325,14 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             scope_updates,
             rebuild: stale_scopes,
             has_more,
-            checksums: match final_scope_checksums(client, &server_scopes, has_more) {
-                Ok(checksums) => checksums,
-                Err(error) => {
-                    return protocol_error_response(
-                        ProtocolErrorCode::SyncIntegrityFailure,
-                        error,
-                        false,
-                    )
-                }
-            },
+            checksums,
         };
 
         if let Err(err) = response.validate_for_active_scopes(&active_scopes_before_update) {
             pgrx::error!("invalid pull response: {}", err);
         }
+
+        flush_scope_digest_cache_fills(client, &cache_fills);
 
         if let Err(error) = acknowledge_scope_positions(
             client,
@@ -337,6 +360,35 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
     })
 }
 
+pub(crate) fn client_has_pending_fence_snapshot(
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+    user_id: &str,
+    client_id: &str,
+) -> bool {
+    snapshot
+        .select(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM sync_write_fences
+                 WHERE user_id = $1
+                   AND client_id = $2
+                   AND mutation_id IS NOT NULL
+                   AND coverage = 'pending'
+             ) AS pending",
+            &[user_id.into(), client_id.into()],
+        )
+        .unwrap_or_else(|error| pgrx::error!("checking pending write fences: {}", error))
+        .first()
+        .and_then(|row| {
+            row.get_by_name::<bool, &str>("pending")
+                .unwrap_or_else(|error| {
+                    pgrx::error!("reading pending write-fence state: {}", error)
+                })
+        })
+        .unwrap_or(true)
+}
+
+#[allow(dead_code)]
 pub(crate) fn client_has_pending_fence(
     client: &SpiClient<'_>,
     user_id: &str,
@@ -576,16 +628,22 @@ fn acknowledge_scope_positions(
     Ok(())
 }
 
-fn final_scope_checksums(
-    client: &mut SpiClient<'_>,
+type ScopeChecksumsWithFills = (
+    Option<std::collections::BTreeMap<String, ChecksumObject>>,
+    Vec<serde_json::Value>,
+);
+
+fn final_scope_checksums_snapshot(
+    client: &SpiClient<'_>,
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
     scope_ids: &[String],
     has_more: bool,
-) -> Result<Option<std::collections::BTreeMap<String, ChecksumObject>>, String> {
+) -> Result<ScopeChecksumsWithFills, String> {
     if has_more {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
 
-    let checksums = compute_bucket_checksums(client, scope_ids)?;
+    let (checksums, fills) = compute_bucket_checksums_snapshot(client, snapshot, scope_ids)?;
     let mut response = std::collections::BTreeMap::new();
     for scope_id in scope_ids {
         let checksum = checksums
@@ -595,7 +653,7 @@ fn final_scope_checksums(
         response.insert(scope_id.clone(), checksum);
     }
 
-    Ok(Some(response))
+    Ok((Some(response), fills))
 }
 
 pub(crate) fn canonicalize_synced_row_data(
@@ -777,7 +835,7 @@ fn load_registry_inner(client: &SpiClient<'_>) -> Vec<TableRegistration> {
 }
 
 fn query_scope_candidates(
-    client: &SpiClient<'_>,
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
     registry: &[TableRegistration],
     scope_id: &str,
     after: &StreamPosition,
@@ -786,7 +844,7 @@ fn query_scope_candidates(
 ) -> Result<Vec<PullCandidate>, String> {
     let after_lsn = after.commit_lsn().unwrap_or_else(|| "0/0".to_string());
     let boundary_lsn = boundary.position.commit_lsn();
-    let malformed = client
+    let malformed = snapshot
         .select(
             "SELECT EXISTS (
                  SELECT 1
@@ -860,7 +918,6 @@ fn query_scope_candidates(
                                        )))
                           ))
                ) AS malformed",
-            None,
             &[
                 scope_id.into(),
                 boundary.stream_generation.as_str().into(),
@@ -870,8 +927,12 @@ fn query_scope_candidates(
         )
         .map_err(|error| format!("validating scope changelog: {error}"))?
         .first()
-        .get_by_name::<bool, &str>("malformed")
-        .map_err(|error| format!("reading scope changelog validity: {error}"))?
+        .and_then(|row| {
+            row.get_by_name::<bool, &str>("malformed")
+                .map_err(|error| format!("reading scope changelog validity: {error}"))
+                .transpose()
+        })
+        .transpose()?
         .unwrap_or(true);
     if malformed {
         return Err("scope changelog contains a malformed stream position".to_string());
@@ -883,7 +944,7 @@ fn query_scope_candidates(
     let after_effect = after.effect_ordinal().unwrap_or(0);
     let boundary_lsn =
         boundary_lsn.ok_or_else(|| "materialization boundary has no commit LSN".to_string())?;
-    let tup_table = client
+    let tup_table = snapshot
         .select(
             "WITH eligible AS (
                  SELECT c.bucket_id, c.table_name, c.record_id, c.operation,
@@ -926,7 +987,6 @@ fn query_scope_candidates(
              SELECT * FROM retained
              ORDER BY commit_lsn::pg_lsn, event_ordinal, effect_ordinal
              LIMIT $8",
-            None,
             &[
                 scope_id.into(),
                 boundary.stream_generation.as_str().into(),
@@ -941,7 +1001,7 @@ fn query_scope_candidates(
         .map_err(|error| format!("querying scope changelog: {error}"))?;
 
     let mut entries = Vec::new();
-    for row in tup_table {
+    for row in &tup_table {
         let bucket_id: String = match row.get_by_name::<String, &str>("bucket_id") {
             Ok(Some(v)) if !v.is_empty() => v,
             _ => return Err("changelog bucket is malformed".to_string()),
@@ -1428,6 +1488,198 @@ pub(crate) fn synced_row_projection_sql(table_reg: &TableRegistration, row_alias
     format!("({})", objects.join(" || "))
 }
 
+fn compute_bucket_checksums_snapshot(
+    client: &SpiClient<'_>,
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+    bucket_ids: &[String],
+) -> Result<
+    (
+        std::collections::HashMap<String, ChecksumObject>,
+        Vec<serde_json::Value>,
+    ),
+    String,
+> {
+    if bucket_ids.is_empty() {
+        return Ok((std::collections::HashMap::new(), Vec::new()));
+    }
+    let registry = load_registry_inner(client);
+    let (schema_version, schema_hash) = get_latest_schema(client);
+    if schema_version <= 0 || schema_hash.is_empty() {
+        return Err("current immutable schema is missing".to_string());
+    }
+    let schema_hash = SchemaHash::from_lower_hex(&schema_hash)
+        .map_err(|error| format!("current immutable schema hash is invalid: {error}"))?;
+    let pending: std::collections::BTreeSet<String> = bucket_ids.iter().cloned().collect();
+    let mut checksums = std::collections::HashMap::with_capacity(pending.len());
+
+    let pending_ids = pending.iter().cloned().collect::<Vec<_>>();
+    let cache_rows = snapshot
+        .select(
+            "SELECT scope_id, edge_change_xid::text AS edge_change_xid, schema_hash, digest
+             FROM synchro.sync_scope_digest_cache
+             WHERE scope_id = ANY($1)",
+            &[pending_ids.into()],
+        )
+        .map_err(|_| "loading scope digest cache failed".to_string())?;
+    let mut cache_by_scope = std::collections::HashMap::with_capacity(cache_rows.len());
+    for row in &cache_rows {
+        let scope_id = row
+            .get_by_name::<String, &str>("scope_id")
+            .map_err(|_| "scope digest cache scope is malformed".to_string())?
+            .ok_or_else(|| "scope digest cache scope is null".to_string())?;
+        let edge_change_xid = row
+            .get_by_name::<String, &str>("edge_change_xid")
+            .map_err(|_| "scope digest cache change identity is malformed".to_string())?
+            .ok_or_else(|| "scope digest cache change identity is null".to_string())?;
+        let cached_schema_hash = row
+            .get_by_name::<Vec<u8>, &str>("schema_hash")
+            .map_err(|_| "scope digest cache schema hash is malformed".to_string())?;
+        let cached_digest = row
+            .get_by_name::<Vec<u8>, &str>("digest")
+            .map_err(|_| "scope digest cache value is malformed".to_string())?;
+        cache_by_scope.insert(
+            scope_id,
+            (edge_change_xid, cached_schema_hash, cached_digest),
+        );
+    }
+
+    let mut misses = std::collections::BTreeMap::new();
+    for scope_id in &pending {
+        match cache_by_scope.get(scope_id) {
+            Some((_, Some(cached_schema_hash), Some(cached_digest)))
+                if cached_schema_hash.as_slice() == schema_hash.as_bytes() =>
+            {
+                let digest = decode_digest(
+                    cached_digest.clone(),
+                    "cached scope digest must contain exactly 32 octets",
+                )?;
+                checksums.insert(scope_id.clone(), ChecksumObject::new(digest));
+            }
+            Some((edge_change_xid, _, _)) => {
+                misses.insert(scope_id.clone(), Some(edge_change_xid.clone()));
+            }
+            None => {
+                misses.insert(scope_id.clone(), None);
+            }
+        }
+    }
+    if misses.is_empty() {
+        return Ok((checksums, Vec::new()));
+    }
+
+    let miss_ids = misses.keys().cloned().collect::<Vec<_>>();
+    let edge_rows = snapshot
+        .select(
+            "SELECT bucket_id, relation_id::text AS relation_id, table_name, record_id, checksum
+             FROM synchro.sync_bucket_edges
+             WHERE bucket_id = ANY($1)
+             ORDER BY bucket_id, table_name, record_id",
+            &[miss_ids.into()],
+        )
+        .map_err(|_| "loading scope edges failed".to_string())?;
+    let mut entries_by_scope: std::collections::BTreeMap<String, Vec<ScopeDigestEntry>> = misses
+        .keys()
+        .cloned()
+        .map(|scope_id| (scope_id, Vec::new()))
+        .collect();
+    for row in &edge_rows {
+        let scope_id = row
+            .get_by_name::<String, &str>("bucket_id")
+            .map_err(|_| "scope edge bucket is malformed".to_string())?
+            .ok_or_else(|| "scope edge bucket is null".to_string())?;
+        let table_name = row
+            .get_by_name::<String, &str>("table_name")
+            .map_err(|_| "scope edge table is malformed".to_string())?
+            .ok_or_else(|| "scope edge table is null".to_string())?;
+        let relation_id = row
+            .get_by_name::<String, &str>("relation_id")
+            .map_err(|_| "scope edge relation identity is malformed".to_string())?
+            .ok_or_else(|| "scope edge relation identity is null".to_string())?;
+        let record_id = row
+            .get_by_name::<String, &str>("record_id")
+            .map_err(|_| "scope edge record identity is malformed".to_string())?
+            .ok_or_else(|| "scope edge record identity is null".to_string())?;
+        let digest = decode_digest(
+            row.get_by_name::<Vec<u8>, &str>("checksum")
+                .map_err(|_| "scope edge row digest is malformed".to_string())?
+                .ok_or_else(|| "scope edge row digest is null".to_string())?,
+            "scope edge row digest must contain exactly 32 octets",
+        )?;
+        let table = registry
+            .iter()
+            .find(|table| table.relation_id == relation_id && table.table_name == table_name)
+            .ok_or_else(|| {
+                format!(
+                    "scope edge relation {relation_id:?} and table {table_name:?} are not registered together"
+                )
+            })?;
+        let primary_key_json = row_primary_key_json(table, &record_id)?;
+        let canonical_table = canonical_table(table)?;
+        let identity = row_identity(
+            &canonical_table,
+            &serde_json::to_string(&primary_key_json)
+                .map_err(|error| format!("encoding scope row identity: {error}"))?,
+        )
+        .map_err(|error| format!("computing scope row identity: {error}"))?;
+        entries_by_scope
+            .get_mut(&scope_id)
+            .ok_or_else(|| format!("scope edge belongs to an unknown scope {scope_id:?}"))?
+            .push(ScopeDigestEntry::new(identity, digest));
+    }
+
+    let mut fills = Vec::new();
+    for (scope_id, entries) in entries_by_scope {
+        let digest = synchro_core::checksum::scope_digest(schema_hash, &scope_id, &entries)
+            .map_err(|error| format!("computing scope {scope_id:?} digest: {error}"))?;
+        if let Some(Some(edge_change_xid)) = misses.get(&scope_id) {
+            fills.push(serde_json::json!({
+                "scope_id": scope_id.as_str(),
+                "edge_change_xid": edge_change_xid.as_str(),
+                "schema_hash": schema_hash.to_lower_hex(),
+                "digest": digest.to_lower_hex(),
+            }));
+        }
+        checksums.insert(scope_id, ChecksumObject::new(digest));
+    }
+
+    Ok((checksums, fills))
+}
+
+fn flush_scope_digest_cache_fills(client: &mut SpiClient<'_>, fills: &[serde_json::Value]) {
+    if fills.is_empty() {
+        return;
+    }
+    // Best-effort conditional publication: lock only matching, uncontended
+    // cache rows via SKIP LOCKED so concurrent WAL invalidations are never
+    // blocked and newer invalidations are never overwritten.
+    let _ = client.update(
+        "WITH input AS (
+             SELECT scope_id, edge_change_xid::xid8 AS edge_change_xid,
+                    decode(schema_hash, 'hex') AS schema_hash,
+                    decode(digest, 'hex') AS digest
+             FROM jsonb_to_recordset($1::jsonb) AS fill(
+                 scope_id text, edge_change_xid text, schema_hash text, digest text
+             )
+         ), locked AS (
+             SELECT cache.scope_id, input.schema_hash, input.digest
+             FROM synchro.sync_scope_digest_cache AS cache
+             JOIN input
+               ON cache.scope_id = input.scope_id
+              AND cache.edge_change_xid = input.edge_change_xid
+             WHERE cache.digest IS NULL
+             FOR UPDATE OF cache SKIP LOCKED
+         )
+         UPDATE synchro.sync_scope_digest_cache AS cache
+         SET schema_hash = locked.schema_hash,
+             digest = locked.digest
+         FROM locked
+         WHERE cache.scope_id = locked.scope_id",
+        None,
+        &[pgrx::JsonB(serde_json::Value::Array(fills.to_vec())).into()],
+    );
+}
+
+#[allow(dead_code)]
 pub(crate) fn compute_bucket_checksums(
     client: &mut SpiClient<'_>,
     bucket_ids: &[String],

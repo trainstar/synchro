@@ -167,6 +167,49 @@ pub(crate) struct StreamBoundary {
     pub(crate) position: StreamPosition,
 }
 
+pub(crate) fn load_materialized_boundary_snapshot(
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+) -> Result<StreamBoundary, String> {
+    let rows = snapshot
+        .select(
+            "SELECT rs.stream_generation AS runtime_generation,
+                    p.stream_generation AS progress_generation,
+                    p.materialized_commit_lsn::text AS commit_lsn
+             FROM sync_runtime_state rs
+             JOIN sync_wal_progress p ON p.singleton = rs.singleton
+             WHERE rs.singleton = true",
+            &[],
+        )
+        .map_err(|error| format!("loading materialization boundary: {error}"))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| "materialization boundary is missing".to_string())?;
+    let runtime_generation = row
+        .get_by_name::<String, &str>("runtime_generation")
+        .map_err(|error| format!("reading runtime stream generation: {error}"))?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "runtime stream generation is missing".to_string())?;
+    let progress_generation = row
+        .get_by_name::<String, &str>("progress_generation")
+        .map_err(|error| format!("reading progress stream generation: {error}"))?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "progress stream generation is missing".to_string())?;
+    if progress_generation != runtime_generation {
+        return Err("materialization boundary has the wrong stream generation".to_string());
+    }
+    let commit_lsn = row
+        .get_by_name::<String, &str>("commit_lsn")
+        .map_err(|error| format!("reading materialized commit LSN: {error}"))?;
+    let position = match commit_lsn {
+        Some(commit_lsn) => StreamPosition::transaction_end(&commit_lsn)?,
+        None => StreamPosition::GenerationStart,
+    };
+    Ok(StreamBoundary {
+        stream_generation: runtime_generation,
+        position,
+    })
+}
+
 pub(crate) fn load_materialized_boundary(client: &SpiClient<'_>) -> Result<StreamBoundary, String> {
     let rows = client
         .select(

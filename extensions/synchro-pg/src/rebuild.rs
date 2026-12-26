@@ -23,8 +23,8 @@ use crate::rebuild_token::{
     RebuildContinuationInput,
 };
 use crate::registry::{load_registry_from_client, TableRegistration};
-use crate::spi_helpers::{current_utc_timestamp, decode_digest, required_record_id, required_text};
-use crate::stream_position::{load_materialized_boundary, StreamBoundary, StreamPosition};
+use crate::spi_helpers::{current_utc_timestamp, decode_digest, required_text};
+use crate::stream_position::{StreamBoundary, StreamPosition};
 
 const SESSION_COLUMNS: &str = "
     session_id::text AS session_id,
@@ -120,10 +120,9 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
             None,
             &[p_user_id.into()],
         );
+        crate::registry::acquire_registry_read_lock(client)
+            .unwrap_or_else(|error| pgrx::error!("locking active registry: {error}"));
         acquire_client_identity_lock(client, p_user_id, &request.client_id);
-        client
-            .update("LOCK TABLE sync_wal_progress IN SHARE MODE", None, &[])
-            .unwrap_or_else(|error| pgrx::error!("locking rebuild boundary: {error}"));
         lock_rebuild_identity(client, p_user_id, &request.client_id, &request.rebuild_id);
 
         let connected = match load_client_connect_state(client, p_user_id, &request.client_id) {
@@ -149,6 +148,15 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
         let authoritative_scopes = crate::client::load_authoritative_scopes(client, p_user_id);
         let scope_authorized = client_state.bucket_subs.contains(&request.scope)
             && authoritative_scopes.contains(&request.scope);
+
+        if scope_authorized {
+            if let Err(error) =
+                crate::pull::lock_scope_states(client, std::slice::from_ref(&request.scope))
+            {
+                pgrx::warning!("rebuild locking scope state failed: {}", error);
+                return integrity_failure_response();
+            }
+        }
 
         let continuation = match request.cursor.as_deref() {
             Some(cursor) => match parse_rebuild_continuation(client, cursor) {
@@ -197,25 +205,43 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
             if !scope_authorized {
                 return rebuild_restart_response(&request.scope);
             }
-            let boundary = match load_materialized_boundary(client) {
-                Ok(boundary) => boundary,
-                Err(_) => return integrity_failure_response(),
-            };
+            let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
+            let boundary =
+                match crate::stream_position::load_materialized_boundary_snapshot(&snapshot) {
+                    Ok(boundary) => boundary,
+                    Err(_) => {
+                        snapshot.release();
+                        return integrity_failure_response();
+                    }
+                };
             let scope_binding = match load_scope_binding(client, &request.scope) {
                 Ok(Some(binding)) => binding,
-                Ok(None) => return rebuild_restart_response(&request.scope),
-                Err(_) => return integrity_failure_response(),
+                Ok(None) => {
+                    snapshot.release();
+                    return rebuild_restart_response(&request.scope);
+                }
+                Err(_) => {
+                    snapshot.release();
+                    return integrity_failure_response();
+                }
             };
             if !session_is_current(&session, &request, &client_state, &scope_binding, &boundary) {
+                snapshot.release();
                 return rebuild_restart_response(&request.scope);
             }
-            if crate::pull::client_has_pending_fence(client, p_user_id, &request.client_id) {
+            if crate::pull::client_has_pending_fence_snapshot(
+                &snapshot,
+                p_user_id,
+                &request.client_id,
+            ) {
+                snapshot.release();
                 return protocol_error_response(
                     ProtocolErrorCode::CapturePending,
                     "accepted writes are pending capture",
                     true,
                 );
             }
+            snapshot.release();
             let row_ordinal = continuation
                 .as_ref()
                 .map(|continuation| continuation.next_row_ordinal)
@@ -236,39 +262,61 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
         if continuation.is_some() || !scope_authorized {
             return invalid_request_response();
         }
-        if crate::pull::client_has_pending_fence(client, p_user_id, &request.client_id) {
+        let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
+        if crate::pull::client_has_pending_fence_snapshot(&snapshot, p_user_id, &request.client_id)
+        {
+            snapshot.release();
             return protocol_error_response(
                 ProtocolErrorCode::CapturePending,
                 "accepted writes are pending capture",
                 true,
             );
         }
-        let boundary = match load_materialized_boundary(client) {
+        let boundary = match crate::stream_position::load_materialized_boundary_snapshot(&snapshot)
+        {
             Ok(boundary) => boundary,
-            Err(_) => return integrity_failure_with_log("loading boundary"),
+            Err(_) => {
+                snapshot.release();
+                return integrity_failure_with_log("loading boundary");
+            }
         };
         let scope_binding = match load_scope_binding(client, &request.scope) {
             Ok(Some(binding)) => binding,
-            Ok(None) => return integrity_failure_response(),
-            Err(_) => return integrity_failure_with_log("loading scope state"),
+            Ok(None) => {
+                snapshot.release();
+                return integrity_failure_response();
+            }
+            Err(_) => {
+                snapshot.release();
+                return integrity_failure_with_log("loading scope state");
+            }
         };
         if scope_binding.stream_generation != boundary.stream_generation {
+            snapshot.release();
             return integrity_failure_response();
         }
         let registry = match load_registry_from_client(client) {
             Ok(registry) => registry,
-            Err(_) => return integrity_failure_with_log("loading registry"),
+            Err(_) => {
+                snapshot.release();
+                return integrity_failure_with_log("loading registry");
+            }
         };
         let (staged_records, checksum) = match stage_records(
             client,
+            &snapshot,
             &registry,
             &request.scope,
             &request.schema.hash,
             &boundary,
         ) {
             Ok(staged) => staged,
-            Err(_) => return integrity_failure_with_log("staging snapshot"),
+            Err(_) => {
+                snapshot.release();
+                return integrity_failure_with_log("staging snapshot");
+            }
         };
+        snapshot.release();
         let session = match create_session(
             client,
             p_user_id,
@@ -547,12 +595,13 @@ fn session_is_current(
 
 fn stage_records(
     client: &SpiClient<'_>,
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
     registry: &[TableRegistration],
     scope_id: &str,
     schema_hash: &str,
     boundary: &StreamBoundary,
 ) -> Result<(Vec<StagedRecord>, ChecksumObject), String> {
-    let rows = client
+    let rows = snapshot
         .select(
             "SELECT edge.relation_id::text AS relation_id,
                     edge.table_name,
@@ -578,17 +627,27 @@ fn stage_records(
                 ON source_reset.reset_id = captured.source_reset_id
              WHERE edge.bucket_id = $1
              ORDER BY edge.relation_id, edge.record_id",
-            None,
             &[scope_id.into()],
         )
         .map_err(|error| format!("loading rebuild source projections: {error}"))?;
 
     let mut staged = Vec::with_capacity(rows.len());
     let mut schema_hashes_by_generation = std::collections::HashMap::<i64, SchemaHash>::new();
-    for row in rows {
-        let relation_id = required_text(&row, "relation_id", "rebuild ")?;
-        let table_name = required_text(&row, "table_name", "rebuild ")?;
-        let record_id = required_record_id(&row)?;
+    for row in &rows {
+        let relation_id = row
+            .get_by_name::<String, &str>("relation_id")
+            .map_err(|error| format!("reading rebuild relation_id: {error}"))?
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "rebuild relation_id is missing".to_string())?;
+        let table_name = row
+            .get_by_name::<String, &str>("table_name")
+            .map_err(|error| format!("reading rebuild table_name: {error}"))?
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "rebuild table_name is missing".to_string())?;
+        let record_id = row
+            .get_by_name::<String, &str>("record_id")
+            .map_err(|error| format!("reading rebuild record_id: {error}"))?
+            .ok_or_else(|| "rebuild record_id is missing".to_string())?;
         let table = registry
             .iter()
             .find(|table| table.relation_id == relation_id)
@@ -631,8 +690,8 @@ fn stage_records(
         if deleted {
             return Err("rebuild edge references a captured tombstone".to_string());
         }
-        let source_stream_generation = required_text(&row, "source_stream_generation", "rebuild ")?;
-        let captured_generation = required_positive_i64(&row, "registry_generation")?;
+        let source_stream_generation = snapshot_required_text(&row, "source_stream_generation")?;
+        let captured_generation = snapshot_required_positive_i64(&row, "registry_generation")?;
         if source_stream_generation != boundary.stream_generation
             || captured_generation != table.registry_generation
         {
@@ -642,9 +701,8 @@ fn stage_records(
             .get_by_name::<String, &str>("source_reset_id")
             .map_err(|error| format!("reading rebuild reset provenance: {error}"))?;
         if source_reset_id.is_some() {
-            let reset_stream_generation =
-                required_text(&row, "reset_stream_generation", "rebuild ")?;
-            let reset_lifecycle = required_text(&row, "reset_lifecycle", "rebuild ")?;
+            let reset_stream_generation = snapshot_required_text(&row, "reset_stream_generation")?;
+            let reset_lifecycle = snapshot_required_text(&row, "reset_lifecycle")?;
             let source_commit_lsn = row
                 .get_by_name::<String, &str>("source_commit_lsn")
                 .map_err(|error| format!("reading rebuild source LSN: {error}"))?;
@@ -659,7 +717,7 @@ fn stage_records(
                 return Err("rebuild reset baseline binding is invalid".to_string());
             }
         } else {
-            let source_commit_lsn = required_text(&row, "source_commit_lsn", "rebuild ")?;
+            let source_commit_lsn = snapshot_required_text(&row, "source_commit_lsn")?;
             row.get_by_name::<i64, &str>("source_event_ordinal")
                 .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?
                 .filter(|ordinal| *ordinal >= 0)
@@ -1047,6 +1105,26 @@ fn store_page(
         )
         .map_err(|error| format!("storing rebuild page replay: {error}"))?;
     Ok(())
+}
+
+fn snapshot_required_text(
+    row: &crate::read_snapshot::SnapshotRow<'_>,
+    name: &str,
+) -> Result<String, String> {
+    row.get_by_name::<String, &str>(name)
+        .map_err(|error| format!("reading rebuild {name}: {error}"))?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("rebuild {name} is missing"))
+}
+
+fn snapshot_required_positive_i64(
+    row: &crate::read_snapshot::SnapshotRow<'_>,
+    name: &str,
+) -> Result<i64, String> {
+    row.get_by_name::<i64, &str>(name)
+        .map_err(|error| format!("reading rebuild {name}: {error}"))?
+        .filter(|value| *value > 0)
+        .ok_or_else(|| format!("rebuild {name} is invalid"))
 }
 
 fn required_positive_i64(row: &SpiHeapTupleData<'_>, name: &str) -> Result<i64, String> {
