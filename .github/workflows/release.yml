@@ -241,7 +241,7 @@ jobs:
 
       - name: Retain accepted package cells
         if: steps.package.outputs.recovered_cells == 'true'
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: recovered-package-evidence
           path: ${{ runner.temp }}/recovered-cells
@@ -302,20 +302,20 @@ jobs:
           git rev-parse HEAD > dist/release-provisioner-darwin-arm64/source.commit
           shasum -a 256 "$darwin_provisioner" | cut -d ' ' -f 1 > dist/release-provisioner-darwin-arm64/synchro-local-postgres.sha256
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-server-components
           path: dist/release-components/server
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-provisioner
           path: dist/release-provisioner/synchro-local-postgres
           if-no-files-found: error
           retention-days: 90
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-provisioner-darwin-arm64
           path: |
@@ -371,7 +371,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
         run: make release-stage-maven-unsigned VERSION="$RELEASE_VERSION"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-maven-unsigned
           path: dist/release-components/packages/maven-unsigned
@@ -399,7 +399,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.candidate.outputs.version }}
         run: make release-stage-npm VERSION="$RELEASE_VERSION"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-npm-components
           path: dist/release-components/packages/npm-staged
@@ -420,7 +420,7 @@ jobs:
           ref: ${{ needs.candidate.outputs.source_commit }}
 
       - name: Download unsigned Maven repository
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-maven-unsigned
           path: dist/release-components/packages/maven-unsigned
@@ -463,7 +463,7 @@ jobs:
             --version "$RELEASE_VERSION"
           rm -rf "$work"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-maven-signed
           path: dist/release-components/packages/maven
@@ -488,21 +488,21 @@ jobs:
 
       - name: Download server components
         if: needs.candidate.outputs.mode == 'normal'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-server-components
           path: dist/release-components/server
 
       - name: Download signed Maven component
         if: needs.candidate.outputs.mode == 'normal'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-maven-signed
           path: dist/release-components/maven-signed
 
       - name: Download npm component
         if: needs.candidate.outputs.mode == 'normal'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-npm-components
           path: dist/release-components/npm-staged
@@ -550,7 +550,7 @@ jobs:
 
       - name: Restore sealed candidate
         if: needs.candidate.outputs.mode == 'recovery'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact_id }}
           run-id: ${{ needs.candidate.outputs.artifact_run_id }}
@@ -580,7 +580,7 @@ jobs:
 
       - name: Generate SPDX JSON SBOM
         if: needs.candidate.outputs.mode == 'normal'
-        uses: anchore/sbom-action@28d71544de8eaf1b958d335707167c5f783590ad # v0.22.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         env:
           SYFT_FILE_METADATA_SELECTION: all
         with:
@@ -611,7 +611,7 @@ jobs:
       - name: Upload sealed release
         if: needs.candidate.outputs.mode == 'normal'
         id: upload
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sealed-release
           path: dist/releases/${{ needs.candidate.outputs.release_dir_name }}
@@ -634,7 +634,7 @@ jobs:
 
       - name: Persist sealed artifact receipt
         if: needs.candidate.outputs.mode == 'normal'
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: publication-sealed-candidate
           path: ${{ runner.temp }}/sealed-release-receipt.json
@@ -675,7 +675,7 @@ jobs:
           cache: false
 
       - name: Download sealed release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.seal.outputs.artifact_id }}
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -683,7 +683,7 @@ jobs:
           path: dist/releases/${{ needs.candidate.outputs.release_dir_name }}
 
       - name: Download provisioner
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-provisioner
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -710,7 +710,7 @@ jobs:
             RELEASE_EVIDENCE_DIR=dist/package-evidence \
             SUPPORT_CELL_ID=SUP-PG-LINUX-X64-001
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-evidence-server
           path: dist/package-evidence
@@ -781,7 +781,7 @@ jobs:
           node-version: '22'
 
       - name: Download sealed release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.seal.outputs.artifact_id }}
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -789,7 +789,7 @@ jobs:
           path: dist/releases/${{ needs.candidate.outputs.release_dir_name }}
 
       - name: Download provisioner
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-provisioner
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -900,7 +900,7 @@ jobs:
             dist/release-provisioner/synchro-local-postgres lifecycle --state-dir "$work/state" destroy "$SYNCHRO_CONFORMANCE_ATTACH_RUN_ID" >/dev/null 2>&1 || true
           fi
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: package-evidence-${{ matrix.cell }}
@@ -986,7 +986,7 @@ jobs:
           echo "SYNCHRO_DISPATCH_ADAPTER_PYTHONPATH=$runtime" >> "$GITHUB_ENV"
 
       - name: Download sealed release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.seal.outputs.artifact_id }}
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -994,7 +994,7 @@ jobs:
           path: dist/releases/${{ needs.candidate.outputs.release_dir_name }}
 
       - name: Download Darwin provisioner
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-provisioner-darwin-arm64
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -1140,7 +1140,7 @@ jobs:
           xcrun simctl shutdown "$IOS_SIMULATOR_UDID" >/dev/null 2>&1 || true
           xcrun simctl delete "$IOS_SIMULATOR_UDID" >/dev/null 2>&1 || true
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: package-evidence-${{ matrix.cell }}
@@ -1170,7 +1170,7 @@ jobs:
           ref: ${{ needs.candidate.outputs.source_commit }}
 
       - name: Download sealed release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.seal.outputs.artifact_id }}
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -1178,7 +1178,7 @@ jobs:
           path: dist/releases/${{ needs.candidate.outputs.release_dir_name }}
 
       - name: Download package evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: package-evidence-*
           path: dist/package-evidence
@@ -1186,7 +1186,7 @@ jobs:
 
       - name: Download retained accepted cells
         if: needs.candidate.outputs.recovered_cells == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: recovered-package-evidence
           path: dist/package-evidence
@@ -1207,7 +1207,7 @@ jobs:
               --release-dir "dist/releases/${{ needs.candidate.outputs.release_dir_name }}" --evidence-dir dist/package-evidence
           fi
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-gate-evidence
           path: dist/package-evidence
@@ -1264,7 +1264,7 @@ jobs:
           node-version: '22'
 
       - name: Download exact sealed release
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.seal.outputs.artifact_id }}
           run-id: ${{ needs.seal.outputs.artifact_run_id }}
@@ -1272,7 +1272,7 @@ jobs:
           path: dist/releases/${{ needs.candidate.outputs.release_dir_name }}
 
       - name: Download exact package gate evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package-gate-evidence
           path: dist/package-evidence
@@ -1468,7 +1468,7 @@ jobs:
             '{release_id:$release_id,tag:$tag,source_commit:$commit,operation:$operation}' > "$RUNNER_TEMP/github-operation.json"
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: publication-github
           path: ${{ runner.temp }}/github-operation.json
@@ -1596,7 +1596,7 @@ jobs:
           echo "deployment_id=$deployment_id" >> "$GITHUB_OUTPUT"
           echo "deployment_state=$deployment_state" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: publication-maven
           path: ${{ runner.temp }}/maven-operation.json
@@ -1714,7 +1714,7 @@ jobs:
           jq -n --arg package "$package" --arg version "$version" --arg sha256 "$(shasum -a 256 "$tarball" | cut -d ' ' -f 1)" --arg state "$npm_state" \
             '{package:$package,version:$version,sha256:$sha256,registry_state:$state,provenance:"verified"}' > "$RUNNER_TEMP/npm-operation.json"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: publication-npm
           path: ${{ runner.temp }}/npm-operation.json
