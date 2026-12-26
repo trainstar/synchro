@@ -1053,9 +1053,9 @@ class PushProcessorTests {
         assertEquals("rejected_terminal", database.queryOne("SELECT lifecycle_state FROM _synchro_pending_changes WHERE mutation_id = ?", arrayOf(mutationID))?.get("lifecycle_state"))
         val rejected = database.readTransaction { SynchroMeta.listRejectedMutations(it).single() }
         assertTrue(rejected.mutationJSON!!.contains(mutationID))
-        assertTrue(rejected.mutationJSON!!.contains("title"))
+        assertTrue(rejected.mutationJSON.contains("title"))
         assertTrue(rejected.rejectionJSON!!.contains("schema_incompatible"))
-        assertTrue(rejected.rejectionJSON!!.contains("incompatible_field_ids"))
+        assertTrue(rejected.rejectionJSON.contains("incompatible_field_ids"))
 
         processor.applyRejected(listOf(rejection), listOf(localTable))
         assertEquals("rejected_terminal", database.queryOne(

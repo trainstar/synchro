@@ -13,6 +13,8 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+internal const val MAX_ATOMIC_GROUP_MUTATIONS = 1_000
+
 /** A sealed request needs a new binding after reconnect. */
 internal class PushRenewalRequiredException : Exception("sealed push batch requires renewal")
 
@@ -1132,9 +1134,9 @@ internal class PushProcessor(
                 if (row != null) {
                     applyAuthoritativeProjection(db, projection!!)
                 } else if (hasAuthoritativeAbsence) {
-                    applyAuthoritativeAbsence(db, current!!, recordID, source.pkLogicalType)
+                    applyAuthoritativeAbsence(db, current, recordID, source.pkLogicalType)
                 }
-                applyLocalPatches(db, current!!, recordID, source.pkLogicalType, patches!!)
+                applyLocalPatches(db, current, recordID, source.pkLogicalType, patches)
                 SynchroMeta.upsertRowVersion(db, current.tableName, recordID, outcome.serverVersion, outcome.rowChecksum)
             } else {
                 if (hasAuthoritativeAbsence && current != null) {
@@ -1215,9 +1217,9 @@ internal class PushProcessor(
                 if (row != null) {
                     applyAuthoritativeProjection(db, projection!!)
                 } else if (hasAuthoritativeAbsence) {
-                    applyAuthoritativeAbsence(db, current!!, recordID, source.pkLogicalType)
+                    applyAuthoritativeAbsence(db, current, recordID, source.pkLogicalType)
                 }
-                applyLocalPatches(db, current!!, recordID, source.pkLogicalType, patches!!)
+                applyLocalPatches(db, current, recordID, source.pkLogicalType, patches)
                 outcome.serverVersion?.let { version ->
                     SynchroMeta.upsertRowVersion(db, current.tableName, recordID, version, outcome.rowChecksum)
                 }
@@ -2092,8 +2094,6 @@ internal class PushProcessor(
     }
 
     private companion object {
-        const val MAX_ATOMIC_GROUP_MUTATIONS = 1_000
-
         /** The server version bound is 64 octets, so this reserves the largest unknown base. */
         val UNKNOWN_BASE_VERSION = "0".repeat(64)
         val RESERVED_SCHEMA_HASH = "0".repeat(64)

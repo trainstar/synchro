@@ -2344,8 +2344,9 @@ fn load_source_rows(
     } else {
         "false".to_string()
     };
+    let key_text = crate::registry::key_output_sql(&format!("source.{primary_key}"));
     let query = format!(
-        "SELECT source.{primary_key}::text AS record_id,
+        "SELECT {key_text} AS record_id,
                 ({})::text AS row_data,
                 {deleted} AS deleted
          FROM {relation} source
@@ -2400,8 +2401,9 @@ fn load_capture_dependency_source_rows(
         return Err("capture dependency projection has no fields".to_string());
     }
     let primary_key = crate::pull::pg_quote_ident(&registration.pk_column);
+    let key_text = crate::registry::key_output_sql(&format!("source.{primary_key}"));
     let query = format!(
-        "SELECT source.{primary_key}::text AS record_id, {}
+        "SELECT {key_text} AS record_id, {}
          FROM {relation} source
          WHERE ($1::text IS NULL OR source.{primary_key} > $1::{})
          ORDER BY source.{primary_key} LIMIT $2",

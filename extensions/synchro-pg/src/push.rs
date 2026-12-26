@@ -2528,7 +2528,8 @@ fn canonicalize_record_id(
         return None;
     }
 
-    let sql = format!("SELECT ($1::{})::text AS record_id", table_reg.pk_type);
+    let key_text = crate::registry::key_output_sql(&format!("$1::{}", table_reg.pk_type));
+    let sql = format!("SELECT {key_text} AS record_id");
     let canonical = client
         .select(&sql, None, &[record_id.into()])
         .unwrap_or_else(|_| pgrx::error!("canonicalizing push row identity failed"))

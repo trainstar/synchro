@@ -2,6 +2,8 @@ import Foundation
 @preconcurrency import GRDB
 
 final class PushProcessor: @unchecked Sendable {
+    static let maxAtomicGroupMutations = 1_000
+
     private struct SealedPushBatch {
         let request: PushRequest
         let requestJSON: String
@@ -123,7 +125,7 @@ final class PushProcessor: @unchecked Sendable {
     /// request is therefore always within the push limits.
     func validateAtomicGroup(_ db: GRDB.Database, groupID: String, clientID: String) throws {
         let group = try changeTracker.normalizeAtomicGroup(db, groupID: groupID)
-        guard group.count <= 1000 else {
+        guard group.count <= Self.maxAtomicGroupMutations else {
             throw SynchroError.atomicGroupInvalid(reason: .tooManyMutations)
         }
         let worstCaseSchema = SchemaRef(

@@ -165,7 +165,7 @@ final class SynchroClientTests: XCTestCase {
                 ON _synchro_rejected_mutations (table_name, record_id)
                 """)
             try db.execute(
-                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 arguments: [
                     "synchro_v9_mutation_ledger",
                     "synchro_v10_rebuild_page_receipts",
@@ -180,6 +180,7 @@ final class SynchroClientTests: XCTestCase {
                     "synchro_v18_key_only_insert_capture",
                     "synchro_v19_blocked_mutation_resolution",
                     "synchro_v20_integrity_verification_and_retry",
+                    "synchro_v21_primary_key_storage_validation",
                 ]
             )
         }

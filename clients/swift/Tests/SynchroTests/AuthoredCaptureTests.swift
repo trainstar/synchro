@@ -28,12 +28,12 @@ final class AuthoredCaptureTests: XCTestCase {
         ]
     )
 
-    private func makeEnvironment() throws -> SynchroDatabase {
+    private func makeEnvironment(table customTable: LocalSchemaTable? = nil) throws -> SynchroDatabase {
         let path = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("synchro_authored_\(UUID().uuidString).sqlite")
         let db = try SynchroDatabase(path: path)
         let manager = SchemaManager(database: db)
-        let table = authoredTable
+        let table = customTable ?? authoredTable
         try db.writeTransaction { connection in
             try manager.createSyncedTablesInTransaction(connection, tables: [table], installTriggers: true)
             try SynchroMeta.setInt64(connection, key: .schemaVersion, value: 1)
@@ -142,6 +142,51 @@ final class AuthoredCaptureTests: XCTestCase {
             "INSERT INTO authored_rows (id, body, updated_at) VALUES (?, ?, ?)",
             params: ["row-1", "before", "2026-01-01T00:00:00.000000Z"]
         )
+    }
+
+    func testTextPrimaryKeyCannotCollideWithBlobOrNullDuringCapture() throws {
+        let db = try makeEnvironment()
+        defer { closeAndRemove(db) }
+        let sql = "INSERT INTO authored_rows (id, body, updated_at) VALUES (?, 'valid', '2026-01-01T00:00:00.000000Z')"
+        _ = try db.execute(sql, params: ["a"])
+        XCTAssertThrowsError(try db.execute(sql, params: [Data([0x61])]))
+        XCTAssertThrowsError(try db.execute(sql, params: [nil]))
+        try db.readTransaction { connection in
+            XCTAssertEqual(try String.fetchAll(connection, sql: "SELECT typeof(id) FROM authored_rows"), ["text"])
+            XCTAssertEqual(try String.fetchAll(connection, sql: "SELECT record_id FROM _synchro_pending_changes"), ["a"])
+        }
+        try assertLedger(db, expectedOperations: ["insert"], expectedFields: [["field-body"]])
+
+        // An earlier SDK could have stored this key before trigger validation.
+        try db.writeSyncLockedTransaction { connection in
+            try connection.execute(sql: sql, arguments: [Data([0x61])])
+        }
+        XCTAssertThrowsError(try db.execute("UPDATE authored_rows SET body = 'bad' WHERE id = ?", params: [Data([0x61])]))
+        XCTAssertThrowsError(try db.execute("DELETE FROM authored_rows WHERE id = ?", params: [Data([0x61])]))
+        try assertLedger(db, expectedOperations: ["insert"], expectedFields: [["field-body"]])
+    }
+
+    func testIntegerPrimaryKeyCaptureEnforcesPortableRange() throws {
+        let table = LocalSchemaTable(
+            tableName: "items", updatedAtColumn: "", deletedAtColumn: "", primaryKey: ["id"],
+            columns: [
+                LocalSchemaColumn(name: "id", logicalType: "int", nullable: false, isPrimaryKey: true),
+                LocalSchemaColumn(name: "body"),
+            ]
+        )
+        let db = try makeEnvironment(table: table)
+        defer { closeAndRemove(db) }
+        let sql = "INSERT INTO items (id, body) VALUES (?, 'value')"
+        for id in [Int64(Int32.min), Int64(Int32.max)] {
+            _ = try db.execute(sql, params: [id])
+        }
+        XCTAssertThrowsError(try db.execute(sql, params: [Int64(Int32.min) - 1]))
+        XCTAssertThrowsError(try db.execute(sql, params: [Int64(Int32.max) + 1]))
+        try db.readTransaction { connection in
+            let ids = try String.fetchAll(connection, sql: "SELECT record_id FROM _synchro_pending_changes ORDER BY local_order")
+            XCTAssertEqual(ids, ["-2147483648", "2147483647"])
+            XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT COUNT(*) FROM items"), 2)
+        }
     }
 
     func testOmittedDefaultRemainsAbsentFromTheCapturedInsert() throws {

@@ -118,6 +118,57 @@ class Phase2CTests {
     }
 
     @Test
+    fun routineCompactionTakesOneCompleteLargeAtomicGroup() {
+        val db = SynchroDatabase.open(context, testDbPath("large_group"))
+        try {
+            installMinimalSchema(db)
+            val old = "2025-01-01T00:00:00.000000Z"
+            val now = java.time.Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()
+            db.writeTransaction { raw ->
+                val hash = SynchroMeta.get(raw, MetaKey.SCHEMA_HASH)!!
+                for (i in 0..300) {
+                    raw.execSQL(
+                        """
+                        INSERT INTO _synchro_pending_changes
+                            (mutation_id, table_id, table_name, record_id, pk_field_id, pk_logical_type,
+                             operation, authored_schema_version, authored_schema_hash, client_version,
+                             lifecycle_state, source_kind, atomic_group_id, created_at, updated_at)
+                        VALUES (?, 't1', 'orders', ?, 'f_id', 'string', 'insert', 1, ?, ?,
+                                'accepted', 'capture', ?, ?, ?)
+                        """.trimIndent(),
+                        arrayOf("m$i", "r$i", hash, old, if (i == 0) null else "group", old, old),
+                    )
+                }
+            }
+            val result = db.writeTransaction { LedgerCompactor.compactEligibleHistory(it, nowMs = now) }
+            assertEquals(300, result.compactedMutations)
+            assertEquals(listOf("m0"), db.query("SELECT mutation_id FROM _synchro_pending_changes").map { it["mutation_id"] })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun uppercaseUpdateNotifiesPendingMutationObserver() {
+        val db = SynchroDatabase.open(context, testDbPath("uppercase_update"))
+        try {
+            installMinimalSchema(db)
+            db.applicationExecute("INSERT INTO orders (id, user_id, updated_at) VALUES ('o1', 'u1', '2026-01-01T00:00:00.000000Z')")
+            val notifications = AtomicInteger()
+            val observer = db.onChange(listOf("_synchro_pending_changes")) { notifications.incrementAndGet() }
+            try {
+                db.applicationExecute("UPDATE ORDERS SET ship_address = 'new address' WHERE id = 'o1'")
+                assertEquals(1, notifications.get())
+                assertEquals(2, db.query("SELECT mutation_id FROM _synchro_pending_changes").size)
+            } finally {
+                observer.cancel()
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun ledgerCompactorPrunesOldCompletedHistoryWhilePreservingDependenciesAndAtomicGroups() {
         val db = SynchroDatabase.open(context, testDbPath("p2c_compact"))
         try {

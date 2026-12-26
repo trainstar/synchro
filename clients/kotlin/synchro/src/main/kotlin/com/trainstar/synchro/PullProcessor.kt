@@ -141,6 +141,7 @@ internal class PullProcessor(
         resolvedRequestJSON: String?,
         expectedScopeGenerations: Map<String, Long>? = null,
     ) {
+        checksums?.values?.forEach { it.validate() }
         val checksumMap = checksums ?: emptyMap()
         if (changes.isEmpty() && scopeCursors.isEmpty() && checksumMap.isEmpty() &&
             scopeUpdates.add.isEmpty() && scopeUpdates.remove.isEmpty() && scopeSetVersion == null &&
@@ -149,6 +150,9 @@ internal class PullProcessor(
         val tablesByID = syncedTables.associateBy { it.tableID }
         val tablesByName = syncedTables.associateBy { it.tableName }
         val validatedChanges = changes.map { change ->
+            if (change.scope in rebuildScopes) {
+                throw ContractException("rebuild scope received an incremental change")
+            }
             val schema = tablesByID[change.table]
                 ?: throw SynchroError.InvalidResponse("unknown logical table ${change.table}")
             if (change.op != Operation.UPSERT && change.op != Operation.DELETE) {
@@ -272,9 +276,9 @@ internal class PullProcessor(
                     invalidatedVerifiedScopes += scopeId
                     continue
                 }
-                val nextCursor = scopeCursors[scopeId] ?: existingScope.cursor
+                val nextCursor = scopeCursors[scopeId]
+                    ?: throw ContractException("incremental scope is missing a cursor")
                 val serverChecksum = checksumMap[scopeId]
-                serverChecksum?.validate()
                 if (serverChecksum == null && existingScope.localChecksum.isEmpty()) {
                     SynchroMeta.upsertScope(db, scopeId, nextCursor, null, existingScope.generation, "")
                     SynchroMeta.deleteScopeVerification(db, scopeId)

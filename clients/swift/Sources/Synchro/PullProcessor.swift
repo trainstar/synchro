@@ -102,6 +102,11 @@ final class PullProcessor: @unchecked Sendable {
         completedPullRequestJSON: String? = nil,
         expectedScopeGenerations: [String: Int64]? = nil
     ) throws {
+        if let checksums {
+            for checksum in checksums.values {
+                try checksum.validate()
+            }
+        }
         let checksumMap = checksums ?? [:]
         guard !changes.isEmpty || !scopeCursors.isEmpty || !checksumMap.isEmpty ||
               !scopeUpdates.add.isEmpty || !scopeUpdates.remove.isEmpty || scopeSetVersion != nil ||
@@ -115,6 +120,9 @@ final class PullProcessor: @unchecked Sendable {
         let tablesByID = Dictionary(uniqueKeysWithValues: syncedTables.map { (ByteExactStringKey($0.tableID), $0) })
         let tablesByName = Dictionary(uniqueKeysWithValues: syncedTables.map { ($0.tableName, $0) })
         let validatedChanges = try changes.map { change -> ValidatedPullChange in
+            guard !rebuildScopes.contains(change.scope) else {
+                throw ContractViolation.invalidPullScope("rebuild scope received an incremental change")
+            }
             guard let schema = tablesByID[ByteExactStringKey(change.table)] else {
                 throw SynchroError.invalidResponse(message: "unknown logical table \(change.table)")
             }
@@ -279,9 +287,10 @@ final class PullProcessor: @unchecked Sendable {
                     invalidatedVerifiedScopes.append(scopeID)
                     continue
                 }
-                let nextCursor = scopeCursors[scopeID] ?? existingScope.cursor
+                guard let nextCursor = scopeCursors[scopeID] else {
+                    throw ContractViolation.invalidPullScope("incremental scope is missing a cursor")
+                }
                 let serverChecksum = checksumMap[scopeID]
-                try serverChecksum?.validate()
                 if serverChecksum == nil && existingScope.localChecksum.isEmpty {
                     try SynchroMeta.upsertScope(
                         db,

@@ -830,7 +830,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         val encoded = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
             ?: throw SynchroError.InvalidResponse("verified local schema metadata is missing")
         val tables = try {
-            Json { ignoreUnknownKeys = true }.decodeFromString<List<LocalSchemaTable>>(encoded)
+            storedSchemaJson.decodeFromString<List<LocalSchemaTable>>(encoded)
         } catch (_: IllegalArgumentException) {
             throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
         }
@@ -872,7 +872,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         val encoded = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
             ?: throw SynchroError.InvalidResponse("verified local schema metadata is missing")
         val tables = try {
-            Json { ignoreUnknownKeys = true }.decodeFromString<List<LocalSchemaTable>>(encoded)
+            storedSchemaJson.decodeFromString<List<LocalSchemaTable>>(encoded)
         } catch (_: IllegalArgumentException) {
             throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
         }
@@ -1602,7 +1602,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         requireSimpleApplicationIdentifier(tableName, "table name")
         val synced = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)?.let { encoded ->
             try {
-                Json { ignoreUnknownKeys = false }.decodeFromString<List<LocalSchemaTable>>(encoded)
+                Json.decodeFromString<List<LocalSchemaTable>>(encoded)
             } catch (_: Exception) {
                 throw SynchroError.InvalidResponse("stored local schema metadata is invalid")
             }
@@ -1677,7 +1677,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         if (tables.isEmpty()) return tables
         val placeholders = SQLiteHelpers.placeholders(tables.size)
         val capturesMutation = db.rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ($placeholders) AND name LIKE '_synchro_cdc_%' LIMIT 1",
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name COLLATE NOCASE IN ($placeholders) AND name LIKE '_synchro_cdc_%' LIMIT 1",
             tables.toTypedArray(),
         ).use { it.moveToFirst() }
         return if (capturesMutation) tables + "_synchro_pending_changes" else tables
@@ -1815,7 +1815,7 @@ internal object ApplicationWriteGuard {
     internal fun loadSyncedTables(db: SQLiteDatabase): List<LocalSchemaTable> {
         val encoded = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA) ?: return emptyList()
         return try {
-            Json { ignoreUnknownKeys = false }.decodeFromString(encoded)
+            Json.decodeFromString(encoded)
         } catch (_: Exception) {
             throw SynchroError.InvalidResponse("stored local schema metadata is invalid")
         }
@@ -1839,9 +1839,8 @@ internal object ApplicationWriteGuard {
         }
 
     /**
-     * SQLite has no public authorizer on Android. Therefore every trigger in the
-     * database is either the exact generated capture trigger or an application
-     * write is rejected before SQLite executes it.
+     * Every table trigger must match a generated capture trigger. Application
+     * writes cannot target views, so their INSTEAD OF triggers are unreachable.
      *
      * Verified trigger inventories are cached by database path, SQLite schema
      * cookie, and verified Synchro schema hash so repeated writes do not rescan
@@ -1866,7 +1865,14 @@ internal object ApplicationWriteGuard {
         }
         val actual = linkedMapOf<String, ActualTrigger>()
         db.rawQuery(
-            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+            """
+            SELECT name, tbl_name, sql FROM sqlite_master AS t
+            WHERE t.type = 'trigger' AND NOT EXISTS (
+                SELECT 1 FROM sqlite_master AS v
+                WHERE v.type = 'view' AND v.name = t.tbl_name COLLATE NOCASE
+            )
+            ORDER BY name
+            """.trimIndent(),
             null,
         ).use { cursor ->
             while (cursor.moveToNext()) {

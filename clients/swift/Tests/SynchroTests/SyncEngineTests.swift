@@ -1058,7 +1058,6 @@ final class SyncEngineTests: XCTestCase {
             serverVersion: "sv_1"
         )
         let scopeChecksum = try authoritativeScopeChecksum([scopeRecord])
-        let scopeID = scopeID
         let connectBody = try syncEngineJSONData(connectJSON)
         let initialRebuildBody = try syncEngineJSONData(rebuildJSON(
             records: [scopeRecord.json],
@@ -1071,15 +1070,7 @@ final class SyncEngineTests: XCTestCase {
             checksum: scopeChecksum
         ))
         let initialPullBody = try syncEngineJSONData(scopePullJSON(cursor: "scope_cursor_2", checksum: scopeChecksum))
-        let checksumOnlyPullBody = try syncEngineJSONData([
-            "changes": [] as [Any],
-            "scope_set_version": 1,
-            "scope_cursors": [:] as [String: String],
-            "scope_updates": ["add": [] as [Any], "remove": [] as [Any]],
-            "rebuild": [] as [Any],
-            "has_more": false,
-            "checksums": [scopeID: try checksumJSONObject(scopeChecksum)],
-        ])
+        let terminalPullBody = try syncEngineJSONData(scopePullJSON(cursor: "scope_cursor_3", checksum: scopeChecksum))
 
         MockURLProtocol.requestHandler = { request in
             let path = request.url!.path
@@ -1096,7 +1087,7 @@ final class SyncEngineTests: XCTestCase {
                     value += 1
                     return value
                 }
-                return syncEngineResponse(request, body: count == 1 ? initialPullBody : checksumOnlyPullBody)
+                return syncEngineResponse(request, body: count == 1 ? initialPullBody : terminalPullBody)
             }
             return try syncEngineResponse(request, statusCode: 500, body: syncEngineJSONData(["error": "unexpected"]))
         }
@@ -2909,6 +2900,116 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertNil(try engine.getBlockingFailure())
     }
 
+    func testExplicitRetryAfterAuthenticationFailureReplaysSealedPushAndReplacesLiveStream() async throws {
+        defer { MockURLProtocol.requestHandler = nil }
+        let firstStream = expectation(description: "live authentication started")
+        let cancelled = expectation(description: "blocking error cancelled live authentication")
+        let replacement = expectation(description: "retry installed a new live stream")
+        let token = OSAllocatedUnfairLock(initialState: "expired")
+        let nextAuthIsLive = OSAllocatedUnfairLock(initialState: false)
+        let connects = OSAllocatedUnfairLock(initialState: 0)
+        let pushes = OSAllocatedUnfairLock(initialState: [Data]())
+        let acceptedIDs = OSAllocatedUnfairLock(initialState: [String]())
+        let schema = ordersLocalSchemaTable(includeNotes: false)
+        let initial = try syncEngineJSONData(connectJSON)
+        let resumed = try syncEngineJSONData(connectResumeJSON)
+        let rebuild = try syncEngineJSONData(rebuildJSON(finalCursor: "initial"))
+        let pull = try syncEnginePullData(scopeID: scopeID, cursor: "next")
+        let unauthorized = try syncEngineJSONData([
+            "error": ["code": "auth_required", "message": "expired", "retryable": false] as [String: Any],
+        ])
+        MockURLProtocol.requestHandler = { request in
+            switch request.url?.lastPathComponent {
+            case "connect":
+                let count = connects.withLock { value in
+                    value += 1
+                    return value
+                }
+                return syncEngineResponse(request, body: count == 1 ? initial : resumed)
+            case "rebuild":
+                return syncEngineResponse(request, body: rebuild)
+            case "pull":
+                // The stream asks for its own token after the startup pull.
+                nextAuthIsLive.withLock { $0 = true }
+                return syncEngineResponse(request, body: pull)
+            case "push":
+                let data = try XCTUnwrap(request.bodyData())
+                pushes.withLock { $0.append(data) }
+                guard request.value(forHTTPHeaderField: "Authorization") == "Bearer refreshed" else {
+                    return syncEngineResponse(request, statusCode: 401, body: unauthorized)
+                }
+                var replay = request
+                replay.httpBody = data
+                return try syncEngineAcceptingPushResponse(replay, schema: schema, pushedRecordIDs: acceptedIDs)
+            default:
+                throw URLError(.badURL)
+            }
+        }
+        let (engine, db) = try makeIntegrationEnv(
+            pushDebounce: 3_600,
+            serverCapabilities: ["live_events_v1"],
+            authProvider: {
+                let current = token.withLock { $0 }
+                let live = nextAuthIsLive.withLock { value in
+                    defer { value = false }
+                    return value
+                }
+                if live {
+                    if current == "expired" {
+                        firstStream.fulfill()
+                    } else {
+                        replacement.fulfill()
+                    }
+                    do {
+                        try await Task.sleep(nanoseconds: 30_000_000_000)
+                    } catch {
+                        if current == "expired" { cancelled.fulfill() }
+                        throw error
+                    }
+                }
+                return current
+            }
+        )
+        addTeardownBlock {
+            await engine.stop()
+            try db.close()
+        }
+        try await engine.start()
+        await fulfillment(of: [firstStream], timeout: 5)
+        _ = try db.execute(
+            "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES (?, ?, ?, ?)",
+            params: ["w1", "queued", "u1", "2026-01-01T10:00:00.000000Z"]
+        )
+        do {
+            try await engine.syncNow()
+            XCTFail("Expected authentication failure")
+        } catch SynchroError.protocolError(401, .authRequired, _) {}
+        await fulfillment(of: [cancelled], timeout: 5)
+        let failure = try XCTUnwrap(engine.getBlockingFailure())
+        XCTAssertEqual(failure.code, .authenticationRequired)
+        XCTAssertFalse(failure.retryable)
+        XCTAssertEqual(failure.recoveryAction, .none)
+        do {
+            try await engine.start()
+            XCTFail("Ordinary start must respect the durable failure")
+        } catch let SynchroError.blocked(blocked) {
+            XCTAssertEqual(blocked.code, .authenticationRequired)
+        }
+        XCTAssertEqual(connects.withLock { $0 }, 1)
+        let tracker = ChangeTracker(database: db)
+        XCTAssertTrue(try tracker.hasPendingChanges())
+        token.withLock { $0 = "refreshed" }
+        try await engine.retryAfterError()
+        await fulfillment(of: [replacement], timeout: 5)
+        let bodies = pushes.withLock { $0 }
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies.first, bodies.last)
+        XCTAssertEqual(acceptedIDs.withLock { $0 }, ["w1"])
+        XCTAssertFalse(try tracker.hasPendingChanges())
+        XCTAssertNil(try engine.getBlockingFailure())
+        XCTAssertEqual(engine.getSyncStatus(), .ready)
+    }
+
     func testRetryablePushFailurePreservesQueueAcrossRestart() async throws {
         let dbPath = tempDBPath()
         let clientID = "retryable-push-restart-device"
@@ -4468,6 +4569,7 @@ final class SyncEngineTests: XCTestCase {
         pushDebounce: TimeInterval = 0.5,
         syncInterval: TimeInterval = 999,
         serverCapabilities: Set<String>? = nil,
+        authProvider: @escaping @Sendable () async throws -> String = { "token" },
         transportObservationCollector: TransportObservationCollector? = nil
     ) throws -> (SyncEngine, SynchroDatabase) {
         let sessionConfig = URLSessionConfiguration.ephemeral
@@ -4478,7 +4580,7 @@ final class SyncEngineTests: XCTestCase {
         let config = SynchroConfig(
             dbPath: path,
             serverURL: URL(string: "http://test.local")!,
-            authProvider: { "token" },
+            authProvider: authProvider,
             clientID: clientID,
             appVersion: "1.0.0",
             syncInterval: syncInterval,

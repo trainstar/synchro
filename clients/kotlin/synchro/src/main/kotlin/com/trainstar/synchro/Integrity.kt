@@ -165,7 +165,7 @@ internal object Integrity {
     }
 
     fun encodedTypedValue(source: String, field: LocalSchemaColumn): ByteArray {
-        val value = Json { isLenient = false }.parseToJsonElement(source)
+        val value = Json.parseToJsonElement(source)
         if (value !is JsonNull && field.logicalType == "int" && !canonicalInteger(source)) invalid(field.fieldID)
         if (value !is JsonNull && field.logicalType == "float") {
             val primitive = value as? JsonPrimitive
@@ -272,7 +272,7 @@ internal object Integrity {
             "json" -> {
                 val source = primitive.takeIf { it.isString }?.content ?: invalid(field.fieldID)
                 validateSafeJSONIntegers(source)
-                val parsed = Json { isLenient = false }.parseToJsonElement(source)
+                val parsed = Json.parseToJsonElement(source)
                 val canonical = canonicalJSON(parsed)
                 if (canonical != source) invalid(field.fieldID)
                 blob(canonical.toByteArray())
@@ -683,7 +683,7 @@ internal object Integrity {
     // Provider resolution in MessageDigest.getInstance dominates a per-row
     // digest, and state inspection digests every retained row.
     private val sha256Digest = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
-    private fun sha256(value: ByteArray): ByteArray = sha256Digest.get().digest(value)
+    private fun sha256(value: ByteArray): ByteArray = checkNotNull(sha256Digest.get()).digest(value)
 
     // A Formatter allocation for each byte dominates hex encoding, and state
     // inspection encodes every retained row identity and checksum.

@@ -446,12 +446,19 @@ class IntegrationTests {
                 "UPDATE orders SET deleted_at = ?, updated_at = ? WHERE id = ?",
                 arrayOf("2026-01-04T00:00:00.000Z", "2026-01-04T00:00:00.000Z", orderID)
             )
+            // Check the local tombstone before a rowless pull can remove the projection.
+            assertEquals(
+                "2026-01-04T00:00:00.000Z",
+                clientA.queryOne("SELECT deleted_at FROM orders WHERE id = ?", arrayOf(orderID))?.get("deleted_at"),
+            )
             syncNowRetryingCapturePending(clientA)
-            val expectedDeletedAt = clientA.queryOne(
-                "SELECT deleted_at FROM orders WHERE id = ?",
-                arrayOf(orderID)
-            )?.get("deleted_at") as? String
-            assertNotNull(expectedDeletedAt)
+            assertEquals(
+                "accepted",
+                database(clientA).queryOne(
+                    "SELECT lifecycle_state FROM _synchro_pending_changes WHERE record_id = ? AND operation = 'delete'",
+                    arrayOf(orderID),
+                )?.get("lifecycle_state"),
+            )
             waitForCondition(timeoutMs = 30_000) {
                 syncNowRetryingCapturePending(clientB)
                 val row = clientB.queryOne("SELECT id FROM orders WHERE id = ?", arrayOf(orderID))
@@ -730,6 +737,8 @@ class IntegrationTests {
                 ledgerState(database, conflictingID) == "accepted"
             }
 
+            // Keep the original base version while the peer commits its edit.
+            clientA.stop()
             clientB.start()
             waitForCondition(timeoutMs = 30_000) {
                 clientB.syncNow()
@@ -745,6 +754,8 @@ class IntegrationTests {
                 transaction.execute("UPDATE customers SET name = ? WHERE id = ?", arrayOf("local", conflictingID))
                 insertCustomer(userID, groupedID, "grouped").let { transaction.execute(it.sql, it.params) }
             }
+            assertEquals("local", clientA.queryOne("SELECT name FROM customers WHERE id = ?", arrayOf(conflictingID))?.get("name"))
+            clientA.start()
             waitForCondition(timeoutMs = 30_000) {
                 clientA.syncNow()
                 clientA.pendingChangeCount() == 0

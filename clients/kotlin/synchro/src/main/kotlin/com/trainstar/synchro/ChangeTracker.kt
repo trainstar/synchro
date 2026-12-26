@@ -361,7 +361,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             if (cursor.moveToFirst()) cursor.getString(0) else null
         } ?: throw SynchroError.InvalidResponse("archived schema manifest is missing for mutation $mutationID")
         val tables = try {
-            kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            storedSchemaJson
                 .decodeFromString<List<LocalSchemaTable>>(manifestJSON)
         } catch (_: Exception) {
             throw SynchroError.InvalidResponse("archived schema manifest is invalid for mutation $mutationID")
@@ -497,7 +497,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             val encodedSchema = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
             val decodedTables = when {
                 encodedSchema != null -> try {
-                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                    storedSchemaJson
                         .decodeFromString<List<LocalSchemaTable>>(encodedSchema)
                 } catch (_: Exception) {
                     throw SynchroError.InvalidResponse("verified local schema metadata is invalid")

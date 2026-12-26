@@ -256,7 +256,7 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                         val quotedCol = SQLiteHelpers.quoteIdentifier(col.name)
                         // SQLite requires constant defaults for NOT NULL columns added with ALTER TABLE.
                         val hasDefault = !col.sqliteDefaultSQL.isNullOrEmpty()
-                        val isConstantDefault = hasDefault && !isNonConstantDefault(col.sqliteDefaultSQL!!)
+                        val isConstantDefault = hasDefault && !isNonConstantDefault(col.sqliteDefaultSQL)
                         val notNullClause = if (!col.nullable && !col.isPrimaryKey && isConstantDefault) " NOT NULL" else ""
                         val defaultClause = if (isConstantDefault) " DEFAULT ${col.sqliteDefaultSQL}" else ""
                         db.execSQL("ALTER TABLE $quotedTable ADD COLUMN $quotedCol $sqlType$notNullClause$defaultClause")

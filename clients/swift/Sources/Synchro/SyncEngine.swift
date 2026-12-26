@@ -21,6 +21,7 @@ private struct SyncEngineState: Sendable {
     var eventCallbacks: [UUID: @Sendable (SyncEvent) -> Void] = [:]
     var conflictCallbacks: [UUID: @Sendable (ConflictEvent) -> Void] = [:]
     var started = false
+    var clientGeneration: Int64 = 0
     var connectionReady = false
     var closed = false
     var stopping = false
@@ -188,7 +189,7 @@ final class SyncEngine: @unchecked Sendable {
     private var syncedTables: [LocalSchemaTable] = []
     private var schemaVersion: Int64 = 0
     private var schemaHash: String = ""
-    private var clientGeneration: Int64 = 0
+    private var clientGeneration: Int64 { state.withLock { $0.clientGeneration } }
     private var clientID: String { config.clientID }
     private let decoder = JSONDecoder.synchroDecoder()
 
@@ -432,8 +433,7 @@ final class SyncEngine: @unchecked Sendable {
 
     func retryAfterError() async throws {
         await waitForUnfinishedStop()
-        let failure = try requireBlockingFailure(recovery: .retry)
-        _ = failure
+        try requireBlockingFailure(allowing: .retry, .none)
         try database.writeTransaction { db in
             try SynchroMeta.clearBlockingFailure(db)
         }
@@ -448,7 +448,7 @@ final class SyncEngine: @unchecked Sendable {
         defer { endOperation() }
 
         do {
-            _ = try requireBlockingFailure(recovery: .schemaReset)
+            try requireBlockingFailure(allowing: .schemaReset)
             try database.writeTransaction { db in
                 try db.execute(sql: "DELETE FROM _synchro_backoff")
             }
@@ -1648,7 +1648,7 @@ final class SyncEngine: @unchecked Sendable {
                     try SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON: completedConnectRequestJSON)
                 }
             }
-            clientGeneration = response.clientGeneration
+            state.withLock { $0.clientGeneration = response.clientGeneration }
             let failure = SyncFailure(
                 operation: .schema,
                 code: .unsupportedSchema,
@@ -1826,27 +1826,34 @@ final class SyncEngine: @unchecked Sendable {
         if let expectedLifecycleGeneration {
             try ensureLifecycleActive(expectedLifecycleGeneration)
         }
-        if let expectedLifecycleGeneration {
-            try state.withLock { state in
+        let binding = try state.withLock { state -> (renewing: Bool, staleStream: LiveEventsClient?) in
+            let renewing = state.connectionReady
+            if let expectedLifecycleGeneration {
                 guard state.started,
                       !state.closed,
                       state.lifecycleGeneration == expectedLifecycleGeneration else {
                     throw CancellationError()
                 }
-                syncedTables = connectSchema.tables
-                schemaVersion = connectSchema.version
-                schemaHash = connectSchema.hash
-                clientGeneration = response.clientGeneration
                 state.connectionReady = true
             }
-        } else {
             syncedTables = connectSchema.tables
             schemaVersion = connectSchema.version
             schemaHash = connectSchema.hash
-            clientGeneration = response.clientGeneration
+            // The pull can renew the binding before the old stream reports expiry.
+            let staleStream = state.clientGeneration != response.clientGeneration ? liveEventsClient : nil
+            if staleStream != nil {
+                liveEventsClient = nil
+                state.liveStreamConnected = false
+            }
+            state.clientGeneration = response.clientGeneration
+            return (renewing, staleStream)
         }
+        binding.staleStream?.stopAsync()
         if let expectedLifecycleGeneration {
             try transition(to: .ready, lifecycleGeneration: expectedLifecycleGeneration)
+            if binding.renewing {
+                maybeStartLiveEvents(generation: expectedLifecycleGeneration)
+            }
         }
     }
 
@@ -2188,6 +2195,7 @@ final class SyncEngine: @unchecked Sendable {
             let terminated = state.withLock { state -> (
                 generation: Int64,
                 resources: LifecycleResources,
+                liveClient: LiveEventsClient?,
                 canEnterError: Bool
             ) in
                 let generation = state.lifecycleGeneration
@@ -2205,14 +2213,20 @@ final class SyncEngine: @unchecked Sendable {
                 pendingObserverGeneration = nil
                 state.started = false
                 state.connectionReady = false
+                let liveClient = liveEventsClient
+                liveEventsClient = nil
+                state.liveHintDirty = false
+                state.liveStreamConnected = false
                 state.lifecycleGeneration &+= 1
                 return (
                     generation,
                     resources,
+                    liveClient,
                     state.currentStatus != .error
                         && state.currentStatus.permitsTransition(to: .error)
                 )
             }
+            terminated.liveClient?.stopAsync()
             _ = cycleGate.invalidate(generation: terminated.generation)
             terminated.resources.syncTask?.cancel()
             terminated.resources.debounceTask?.cancel()
@@ -2524,15 +2538,12 @@ final class SyncEngine: @unchecked Sendable {
         }
     }
 
-    private func requireBlockingFailure(
-        recovery: SyncRecoveryAction
-    ) throws -> SyncFailure {
+    private func requireBlockingFailure(allowing actions: SyncRecoveryAction...) throws {
         guard getSyncStatus() == .error,
               let failure = try loadBlockingFailure(),
-              failure.recoveryAction == recovery else {
+              actions.contains(failure.recoveryAction) else {
             throw SynchroError.notStarted
         }
-        return failure
     }
 
     private func persistBlockingFailure(_ failure: SyncFailure) throws {

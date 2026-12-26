@@ -1,6 +1,9 @@
 package com.trainstar.synchro
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+internal val storedSchemaJson = Json { ignoreUnknownKeys = true }
 
 @Serializable
 data class LocalSchemaColumn(

@@ -530,6 +530,23 @@ func TestServeEventsSSEAndLiveCapabilities(t *testing.T) {
 	}
 }
 
+func TestAdmissionLongClientIDsHaveIndependentBudgets(t *testing.T) {
+	ac := NewAdmissionController(AdmissionConfig{ClientBurst: 1, ClientRatePerSecond: 0.01})
+	defer ac.Close()
+	prefix := strings.Repeat("x", 256)
+	for _, suffix := range []string{"a", "b"} {
+		clientID := prefix + suffix
+		release, _, _, _, ok := ac.Acquire(context.Background(), "user", clientID, false)
+		if !ok {
+			t.Fatal("first request for a distinct long client ID was rejected")
+		}
+		release()
+		if _, _, status, _, ok := ac.Acquire(context.Background(), "user", clientID, false); ok || status != http.StatusTooManyRequests {
+			t.Fatal("repeated long client ID did not exhaust its burst")
+		}
+	}
+}
+
 func TestAdmissionPerPrincipalIsolationAndReauthLeadWindow(t *testing.T) {
 	ac := NewAdmissionController(AdmissionConfig{
 		MaxActiveSync:                 32,
@@ -539,7 +556,9 @@ func TestAdmissionPerPrincipalIsolationAndReauthLeadWindow(t *testing.T) {
 		ClientBurst:                   2,
 		IdleLimiterTTL:                time.Minute,
 		MaxTrackedClients:             16,
-		MaxTrackedClientsPerPrincipal: 2,
+		MaxTrackedClientsPerPrincipal: 8,
+		PrincipalBurst:                2,
+		PrincipalRatePerSecond:        0.01,
 	})
 	defer ac.Close()
 
@@ -550,20 +569,17 @@ func TestAdmissionPerPrincipalIsolationAndReauthLeadWindow(t *testing.T) {
 	}
 	rel()
 
-	// Attacker rotates synthetic client IDs; per-principal cap + bucket must throttle attacker
-	// without evicting u-victim's limiter or starving u-victim.
-	throttledAttacker := false
-	for i := 0; i < 20; i++ {
-		cid := strings.Repeat("x", 300) + string(rune('a'+i%26))
+	// Rotate IDs below the tracking cap to isolate the principal rate budget.
+	for i, cid := range []string{"c-a1", "c-a2", "c-a3", "c-a4"} {
 		r, _, status, code, admitted := ac.Acquire(context.Background(), "u-attacker", cid, false)
-		if admitted {
+		if i < 2 {
+			if !admitted {
+				t.Fatal("attacker was rejected before exhausting the principal burst")
+			}
 			r()
-		} else if status == http.StatusTooManyRequests && code == "retry_later" {
-			throttledAttacker = true
+		} else if admitted || status != http.StatusTooManyRequests || code != "retry_later" {
+			t.Fatal("rotating client IDs bypassed the principal rate limit")
 		}
-	}
-	if !throttledAttacker {
-		t.Fatal("expected rotating-client attacker to be throttled by per-principal limiter")
 	}
 
 	// Victim still has remaining burst available.

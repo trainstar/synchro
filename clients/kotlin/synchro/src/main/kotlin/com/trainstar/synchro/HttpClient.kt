@@ -715,6 +715,7 @@ internal fun parseRetryAfter(value: String?): RetryAfter? {
 
 private val RETRY_AFTER_DELAY_PATTERN = Regex("(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?")
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 private suspend fun OkHttpClient.suspendEnqueue(request: Request): Response {
     return suspendCancellableCoroutine { continuation ->
         val call = newCall(request)

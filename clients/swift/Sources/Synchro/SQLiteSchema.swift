@@ -196,6 +196,22 @@ enum SQLiteSchema {
             : "0"
         let updateCaptureCondition = [updateHasWritableChange.isEmpty ? "0" : "(\(updateHasWritableChange))", updateIsDelete]
             .joined(separator: " OR ")
+        func primaryKeyGuard(_ row: String) -> String {
+            let value = "\(row).\(quotedPK)"
+            let invalid: String
+            switch safePKLogicalType {
+            case "int":
+                invalid = "typeof(\(value)) <> 'integer' OR \(value) NOT BETWEEN -2147483648 AND 2147483647"
+            case "int64":
+                invalid = "typeof(\(value)) <> 'integer'"
+            case "string":
+                invalid = "typeof(\(value)) <> 'text'"
+            default:
+                invalid = "1"
+            }
+            return "SELECT CASE WHEN \(value) IS NULL OR \(invalid) THEN RAISE(ABORT, 'synchro primary key storage is invalid') END;"
+        }
+
         func dependencyExpression(recordReference: String) -> String {
             """
             (SELECT mutation_id FROM _synchro_pending_changes
@@ -328,6 +344,7 @@ enum SQLiteSchema {
             BEGIN
                 \(schemaGuard)
                 \(insertContextGuard)
+                \(primaryKeyGuard("NEW"))
                 \(insertLedger(operation: "insert", captureCondition: "1", baseVersion: "NULL", recordReference: "NEW.\(quotedPK)") )
                 \(writableColumns.map { valueInsert($0, changed: intentHas($0.name)) }.joined())
             END
@@ -339,6 +356,8 @@ enum SQLiteSchema {
             AFTER UPDATE ON \(quoted)
             WHEN \(lockCheck)
             BEGIN
+                \(primaryKeyGuard("OLD"))
+                \(primaryKeyGuard("NEW"))
                 SELECT CASE WHEN NOT (NEW.\(quotedPK) IS OLD.\(quotedPK))
                     THEN RAISE(ABORT, 'synchro primary key changes are not supported') END;
                 \(schemaGuard)
@@ -360,6 +379,7 @@ enum SQLiteSchema {
                 WHEN \(lockCheck)
                 BEGIN
                     \(schemaGuard)
+                    \(primaryKeyGuard("OLD"))
                     \(insertLedger(
                         operation: "delete",
                         captureCondition: "1",
@@ -375,6 +395,7 @@ enum SQLiteSchema {
                 WHEN \(lockCheck)
                 BEGIN
                     \(schemaGuard)
+                    \(primaryKeyGuard("OLD"))
                     UPDATE \(quoted) SET \(quotedDeletedAt) = \(tsNow) WHERE \(quotedPK) = OLD.\(quotedPK);
                     SELECT RAISE(IGNORE);
                 END

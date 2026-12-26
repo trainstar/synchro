@@ -3,6 +3,7 @@ package synchroapi
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"math"
 	"net/http"
 	"sync"
@@ -22,8 +23,6 @@ type AdmissionConfig struct {
 	MaxTrackedClients             int
 	MaxTrackedClientsPerPrincipal int
 }
-
-const maxAdmissionClientIDBytes = 256
 
 func (cfg AdmissionConfig) withDefaults() AdmissionConfig {
 	if cfg.MaxActiveSync <= 0 {
@@ -69,8 +68,8 @@ func (cfg AdmissionConfig) withDefaults() AdmissionConfig {
 }
 
 type admissionClientKey struct {
-	userID   string
-	clientID string
+	userID       string
+	clientDigest [sha256.Size]byte
 }
 
 type admissionBucket struct {
@@ -127,10 +126,8 @@ func (a *AdmissionController) Acquire(
 	userID, clientID string,
 	isRebuild bool,
 ) (release func(), retryAfterSec int, status int, code string, ok bool) {
-	if len(clientID) > maxAdmissionClientIDBytes {
-		return nil, 1, http.StatusTooManyRequests, "retry_later", false
-	}
-
+	// Bound retained key size without restricting protocol client IDs.
+	key := admissionClientKey{userID: userID, clientDigest: sha256.Sum256([]byte(clientID))}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -181,11 +178,6 @@ func (a *AdmissionController) Acquire(
 	}
 	if pBucket.tokens < 1 {
 		return nil, retrySecondsForDeficit(1-pBucket.tokens, a.cfg.PrincipalRatePerSecond), http.StatusTooManyRequests, "retry_later", false
-	}
-
-	key := admissionClientKey{
-		userID:   userID,
-		clientID: clientID,
 	}
 
 	elem := a.clients[key]

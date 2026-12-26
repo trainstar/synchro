@@ -129,7 +129,7 @@ internal object LedgerCompactor {
                     ).use { cursor ->
                         if (cursor.moveToFirst()) cursor.getInt(0) else 0
                     }
-                    if (totalMembers <= 0 || totalMembers > maxMutations) {
+                    if (totalMembers <= 0 || totalMembers > MAX_ATOMIC_GROUP_MUTATIONS) {
                         continue
                     }
                     val groupEligible = mutableListOf<CandidateRow>()
@@ -254,7 +254,8 @@ internal object LedgerCompactor {
                         if (groupID != null) {
                             if (!trimmedGroups.add(groupID)) continue
                             val members = eligibleGroupMembers[groupID].orEmpty()
-                            if (members.isNotEmpty() && trimmed.size + members.size <= maxMutations) {
+                            // The first complete group may consume the run on its own.
+                            if (trimmed.isEmpty() || trimmed.size + members.size <= maxMutations) {
                                 members.forEach { trimmed += it.mutationID }
                             }
                         } else {

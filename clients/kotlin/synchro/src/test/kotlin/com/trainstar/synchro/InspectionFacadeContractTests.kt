@@ -58,7 +58,7 @@ class InspectionFacadeContractTests {
 
     @Test
     fun kotlinInspectionFacadeMatchesSharedContract() {
-        val contract = Json { ignoreUnknownKeys = false }.decodeFromString<FacadeContract>(
+        val contract = Json.decodeFromString<FacadeContract>(
             String(Files.readAllBytes(repositoryRoot().resolve("conformance/protocol/inspection-facade-v2.json"))),
         )
         assertEquals(2, contract.schemaVersion)
@@ -151,8 +151,8 @@ class InspectionFacadeContractTests {
     private fun repositoryRoot(): Path {
         var current: Path? = Paths.get("").toAbsolutePath().normalize()
         repeat(8) {
-            if (Files.exists(current!!.resolve("conformance/protocol/inspection-facade-v2.json"))) return current!!
-            current = current!!.parent
+            if (Files.exists(current!!.resolve("conformance/protocol/inspection-facade-v2.json"))) return current
+            current = current.parent
         }
         error("repository root was not found")
     }
