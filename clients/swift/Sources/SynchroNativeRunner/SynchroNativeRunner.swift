@@ -1011,7 +1011,8 @@ private final class Runner: @unchecked Sendable {
             clientID: clientID,
             platform: platform,
             appVersion: appVersion,
-            syncInterval: 3600,
+            // Scenarios own the pull sequence. A positive interval also enables live wakeups.
+            syncInterval: 0,
             pushDebounce: 3600,
             pullPageSize: command.pullPageSize ?? 100,
             pushBatchSize: command.pushBatchSize ?? 100,

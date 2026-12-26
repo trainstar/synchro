@@ -969,11 +969,13 @@ class SynchroModule(reactContext: ReactApplicationContext) :
             promise.reject("NOT_CONNECTED", "Client not initialized")
             return
         }
-        try {
-            c.onApplicationForeground()
-            promise.resolve(null)
-        } catch (e: Exception) {
-            rejectWithError(promise, e)
+        scope.launch {
+            try {
+                c.enterForeground()
+                promise.resolve(null)
+            } catch (e: Exception) {
+                rejectWithError(promise, e)
+            }
         }
     }
 

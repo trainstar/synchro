@@ -877,6 +877,13 @@ conformance-pg18-extension-artifact conformance-pg18-extension-test-artifact:
 		control="$$out$$sharedir/extension/synchro_pg.control"; \
 		sql="$$out$$sharedir/extension/synchro_pg--$(CURRENT_VERSION).sql"; \
 		test -f "$$library" && test -f "$$control" && test -f "$$sql" || { echo "pgrx package omitted a required extension file" >&2; exit 1; }; \
+		if [ "$$suffix" = dylib ]; then \
+			load_commands="$$(xcrun otool -l -arch arm64 "$$library")"; \
+			printf '%s\n' "$$load_commands" | awk ' \
+				$$1 == "cmd" { symtab = ($$2 == "LC_SYMTAB") } \
+				symtab && $$1 == "stroff" { count++; valid = (NF == 2 && $$2 ~ /^[0-9]+$$/ && $$2 % 8 == 0) } \
+				END { exit !(count == 1 && valid) }' || { echo "$$library requires an 8-byte aligned arm64 LC_SYMTAB stroff" >&2; exit 1; }; \
+		fi; \
 		perl -pi -e 's/[ \t]+$$//' "$$sql"; \
 		perl -0pi -e 's/\n+\z/\n/' "$$sql"; \
 		cmp -s extensions/synchro-pg/sql/synchro_pg--$(CURRENT_VERSION).sql "$$sql" || { echo "packaged PostgreSQL SQL differs from the tracked artifact. Run make generate-pg-sql" >&2; exit 1; }; \
@@ -2923,6 +2930,7 @@ synchrod-pg-test-start synchrod-pg-test-serve: local-postgres-provisioner build 
 	@test -n "$(ADAPTER_TEST_URL)" || { echo "ADAPTER_TEST_URL is required" >&2; exit 1; }
 	@set -eu; \
 	export MIN_CLIENT_VERSION="$(MIN_CLIENT_VERSION)" \
+		SYNCHRO_EXPOSE_METADATA_ROUTES=true \
 		DATABASE_URL="$(ADAPTER_TEST_URL)" \
 		JWT_SECRET="$(SYNCHRO_TEST_JWT_SECRET)" \
 		LISTEN_ADDR=":$(SYNCHROD_PG_PORT)" \

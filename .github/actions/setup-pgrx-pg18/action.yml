@@ -39,6 +39,10 @@ runs:
           exit 1
         fi
         echo "postgresql_version=$version" >> "$GITHUB_OUTPUT"
+        if [ "$RUNTIME_SOURCE" = brew ]; then
+          test "$(rustc --version | awk '{print $2}')" = "$RUST_TOOLCHAIN"
+          echo "cache_suffix=-rust$RUST_TOOLCHAIN" >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Install PostgreSQL extension build dependencies
       if: runner.os == 'Linux'
@@ -86,7 +90,7 @@ runs:
       if: inputs.cache-runtime == 'true' && (inputs.runtime-source == 'download' || inputs.runtime-source == 'brew')
       with:
         path: ~/.pgrx
-        key: pgrx-${{ runner.os }}-${{ runner.arch }}-${{ inputs.runtime-source }}-pg${{ steps.runtime.outputs.postgresql_version }}-pgrx${{ inputs.pgrx-version }}
+        key: pgrx-${{ runner.os }}-${{ runner.arch }}-${{ inputs.runtime-source }}-pg${{ steps.runtime.outputs.postgresql_version }}-pgrx${{ inputs.pgrx-version }}${{ steps.runtime.outputs.cache_suffix }}
 
     - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
       with:
@@ -94,7 +98,7 @@ runs:
           ~/.cargo/bin/cargo-pgrx
           ~/.cargo/.crates.toml
           ~/.cargo/.crates2.json
-        key: cargo-pgrx-${{ runner.os }}-${{ runner.arch }}-${{ inputs.runtime-source }}-pg${{ steps.runtime.outputs.postgresql_version }}-pgrx${{ inputs.pgrx-version }}
+        key: cargo-pgrx-${{ runner.os }}-${{ runner.arch }}-${{ inputs.runtime-source }}-pg${{ steps.runtime.outputs.postgresql_version }}-pgrx${{ inputs.pgrx-version }}${{ steps.runtime.outputs.cache_suffix }}
 
     - name: Install cargo-pgrx
       shell: bash

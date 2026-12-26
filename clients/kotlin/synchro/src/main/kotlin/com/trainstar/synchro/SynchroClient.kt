@@ -1074,6 +1074,9 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
 
     suspend fun syncNow() = syncEngine.syncNow()
 
+    /** Resumes automatic work and awaits the foreground cycle if the client is running. */
+    suspend fun enterForeground() = syncEngine.enterForeground()
+
     /** Hosts without activities can forward native foreground state explicitly. */
     fun onApplicationForeground() = syncEngine.onApplicationForeground()
 

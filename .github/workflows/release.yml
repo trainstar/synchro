@@ -919,6 +919,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.candidate.outputs.apple_matrix) }}
+    env:
+      RUST_TOOLCHAIN: '1.99.0'
     steps:
       - name: Checkout candidate
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -944,7 +946,17 @@ jobs:
         with:
           node-version: '22'
 
-      - uses: dtolnay/rust-toolchain@ffaa7fb73f2b6e3c49bc425913220fa3d71c3ee5 # 1.92.0
+      - name: Select required Xcode
+        env:
+          XCODE_VERSION: ${{ matrix.xcode }}
+        run: |
+          set -euo pipefail
+          test -d "/Applications/Xcode_$XCODE_VERSION.app" || { echo "Xcode $XCODE_VERSION is required" >&2; exit 1; }
+          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+          test "$(xcodebuild -version | sed -n '1s/^Xcode //p')" = "$XCODE_VERSION"
+          swift --version | grep -E 'Swift version 6[.]' >/dev/null
+
+      - uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
 
       - uses: ./.github/actions/setup-pgrx-pg18
         with:
@@ -1076,16 +1088,11 @@ jobs:
             exit "$startup_status"
           fi
 
-      - name: Select required Xcode and simulator
+      - name: Select required simulator
         env:
           IOS_VERSION: ${{ matrix.ios }}
-          XCODE_VERSION: ${{ matrix.xcode }}
         run: |
           set -euo pipefail
-          test -d "/Applications/Xcode_$XCODE_VERSION.app" || { echo "Xcode $XCODE_VERSION is required" >&2; exit 1; }
-          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
-          test "$(xcodebuild -version | sed -n '1s/^Xcode //p')" = "$XCODE_VERSION"
-          swift --version | grep -E 'Swift version 6[.]' >/dev/null
           if ! xcrun simctl list runtimes available -j | ruby -rjson -e 'wanted=ARGV.fetch(0); exit(JSON.parse(STDIN.read).fetch("runtimes").any? { |r| r["version"] == wanted } ? 0 : 1)' "$IOS_VERSION"; then
             if [ "$IOS_VERSION" = '17.0' ]; then
               umask 077
