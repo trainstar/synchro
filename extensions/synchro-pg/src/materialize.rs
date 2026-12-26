@@ -234,6 +234,11 @@ pub(crate) fn resolve_membership_batch(
         for scopes in memberships.values_mut() {
             scopes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
             scopes.dedup();
+            if registration.composition == synchro_core::contract::CompositionClass::SingleScope
+                && scopes.len() > 1
+            {
+                pgrx::error!("single_scope membership function returned multiple distinct scopes");
+            }
         }
         Ok(memberships)
     })

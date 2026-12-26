@@ -95,7 +95,11 @@ pub(crate) fn load_client_connect_state(
     let rows = client
         .select(
             "SELECT bucket_subs, scope_set_version, client_generation,
-                    is_active AND (generation_expires_at IS NULL OR generation_expires_at > now())
+                    is_active
+                    AND (generation_expires_at IS NULL
+                         OR generation_expires_at > pg_catalog.statement_timestamp())
+                    AND COALESCE(last_acknowledged_at, generation_created_at)
+                        > pg_catalog.statement_timestamp() - interval '30 days'
                         AS current
              FROM sync_clients
              WHERE user_id = $1 AND client_id = $2",
@@ -840,10 +844,11 @@ fn load_stored_client_state(
     let rows = client
         .select(
             "SELECT bucket_subs, scope_set_version, client_generation,
-                    generation_expires_at IS NOT NULL
+                    (generation_expires_at IS NOT NULL
+                     AND generation_expires_at <= pg_catalog.statement_timestamp())
                     OR NOT is_active
                     OR COALESCE(last_acknowledged_at, generation_created_at)
-                       <= now() - interval '30 days' AS generation_expired,
+                       <= pg_catalog.statement_timestamp() - interval '30 days' AS generation_expired,
                     connect_attempt_id::text AS connect_attempt_id,
                     connect_attempt_fingerprint
              FROM sync_clients

@@ -7493,6 +7493,8 @@ fn activate_generations(
     let Some(final_generation) = activations.last().copied() else {
         return Ok(active_generation);
     };
+    crate::registry::acquire_registry_write_lock(client)
+        .map_err(|_| failure("validation_failed", commit_lsn))?;
     crate::registry::remove_retired_capture_configuration(
         client,
         active_generation,

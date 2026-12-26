@@ -2973,6 +2973,15 @@ pub(crate) fn acquire_registry_write_lock(client: &SpiClient<'_>) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn acquire_registry_read_lock(client: &SpiClient<'_>) -> Result<(), spi::Error> {
+    client.select(
+        "SELECT pg_catalog.pg_advisory_xact_lock_shared($1::bigint)",
+        None,
+        &[REGISTRY_WRITE_LOCK_KEY.into()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn acquire_source_write_gate(client: &SpiClient<'_>) -> Result<(), spi::Error> {
     client.select(
         "SELECT pg_catalog.pg_advisory_xact_lock($1::bigint)",

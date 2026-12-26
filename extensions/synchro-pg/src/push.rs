@@ -4,6 +4,7 @@ use base64::Engine;
 use chrono::{SecondsFormat, Timelike, Utc};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
+use sha2::{Digest, Sha256};
 use synchro_core::checksum::{
     encode_typed_value, row_digest, row_identity, CanonicalRow, ChecksumObject, FieldSpec,
     PortableType, SchemaHash,
@@ -395,9 +396,13 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
             );
         }
 
-        crate::registry::acquire_registry_write_lock(client)
+        if !crate::schema::has_published_schema_manifest(client) {
+            // Cold-start publication requires the exclusive registry lock; run it
+            // before taking the shared lock so fresh pushes never upgrade locks.
+            crate::schema::ensure_schema_manifest(client);
+        }
+        crate::registry::acquire_registry_read_lock(client)
             .unwrap_or_else(|_| pgrx::error!("locking active registry failed"));
-        crate::schema::ensure_schema_manifest(client);
         let current_manifest = crate::schema::load_latest_schema_manifest(client);
         let current_schema = SchemaRef {
             version: current_manifest.schema_version,
@@ -456,6 +461,10 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
         };
 
         require_no_pending_deferred_trigger_events(client);
+        // Serialize fresh mutations targeting the same logical record identity in
+        // deterministic sorted order so disjoint pushes overlap while concurrent
+        // inserts and opposite-order overlapping batches never race or deadlock.
+        acquire_record_identity_locks(client, &request.mutations, &stored_mutations, &registry);
         // This claim and every later source write remain in the same SPI transaction.
         claim_batch_ledger(client, p_user_id, &request, &fingerprints)
             .unwrap_or_else(|_| pgrx::error!("claiming push batch ledger failed"));
@@ -657,6 +666,55 @@ enum GenerationGate {
     Operational,
 }
 
+fn record_identity_lock_key(relation_id: &str, row_identity: &[u8]) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"synchro:v3:push-record-lock:v1\0");
+    hasher.update((relation_id.len() as u64).to_be_bytes());
+    hasher.update(relation_id.as_bytes());
+    hasher.update((row_identity.len() as u64).to_be_bytes());
+    hasher.update(row_identity);
+    let digest = hasher.finalize();
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+fn acquire_record_identity_locks(
+    client: &SpiClient<'_>,
+    mutations: &[Mutation],
+    stored_mutations: &HashMap<String, StoredMutation>,
+    registry: &HashMap<String, TableRegistration>,
+) {
+    let mut keys = Vec::new();
+    for mutation in mutations {
+        if stored_mutations.contains_key(&mutation.mutation_id) {
+            continue;
+        }
+        let Some(table_reg) = registry.get(&mutation.table) else {
+            continue;
+        };
+        let Some(pk_value) = mutation.pk.get(&table_reg.primary_key_field_id) else {
+            continue;
+        };
+        if let Some(identity) = logical_row_identity(table_reg, pk_value) {
+            keys.push(record_identity_lock_key(&table_reg.relation_id, &identity));
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    client
+        .select(
+            "SELECT pg_catalog.pg_advisory_xact_lock(lock_key)
+             FROM unnest($1::bigint[]) AS lock_key",
+            None,
+            &[keys.into()],
+        )
+        .unwrap_or_else(|_| pgrx::error!("locking push record identities failed"));
+}
+
 fn check_client_generation(
     client: &SpiClient<'_>,
     user_id: &str,
@@ -667,7 +725,10 @@ fn check_client_generation(
         .select(
             "SELECT client_generation,
                     is_active,
-                    generation_expires_at IS NULL OR generation_expires_at > now() AS unexpired
+                    (generation_expires_at IS NULL
+                     OR generation_expires_at > pg_catalog.statement_timestamp())
+                    AND COALESCE(last_acknowledged_at, generation_created_at)
+                        > pg_catalog.statement_timestamp() - interval '30 days' AS unexpired
              FROM sync_clients
              WHERE user_id = $1 AND client_id = $2
              FOR UPDATE",

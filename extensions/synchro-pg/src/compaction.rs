@@ -144,15 +144,12 @@ fn deactivate_stale_clients(client: &mut SpiClient<'_>, threshold: &str, batch_s
                      generation_expires_at IS NOT NULL
                      AND generation_expires_at <= pg_catalog.statement_timestamp()
                  )
-                 OR GREATEST(
-                     generation_created_at,
-                     COALESCE(last_sync_at, '-infinity'::timestamptz),
-                     COALESCE(last_acknowledged_at, '-infinity'::timestamptz)
-                 ) < pg_catalog.statement_timestamp() - $1::interval
+                 OR COALESCE(last_acknowledged_at, generation_created_at)
+                    <= pg_catalog.statement_timestamp() - $1::interval
              )
              ORDER BY user_id, client_id
              LIMIT $2
-             FOR UPDATE
+             FOR UPDATE SKIP LOCKED
          )
          UPDATE sync_clients target
          SET is_active = false, updated_at = now()
