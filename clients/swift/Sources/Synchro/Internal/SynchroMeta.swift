@@ -774,6 +774,33 @@ enum SynchroMeta {
         )
     }
 
+    /// Retires a saved pull retry if any invalidated scope is present in its cursor map.
+    static func retirePullBackoffForInvalidatedScopes(
+        _ db: GRDB.Database,
+        scopeIDs: Set<String>
+    ) throws {
+        guard !scopeIDs.isEmpty,
+              let backoff = try getBackoffRecord(db),
+              backoff.resumeState == .pulling else {
+            return
+        }
+        let requestData = Data(backoff.workIdentity.utf8)
+        guard (try? Integrity.validateCanonicalWireJSON(requestData)) != nil,
+              let request = try? JSONDecoder.synchroDecoder().decode(
+                PullRequest.self,
+                from: requestData
+              ) else {
+            throw SynchroError.invalidResponse(message: "durable pull retry identity is invalid")
+        }
+        if request.scopes.keys.contains(where: { scopeIDs.contains($0) }) {
+            try clearMatchingBackoffRecord(
+                db,
+                resumeState: .pulling,
+                workIdentity: backoff.workIdentity
+            )
+        }
+    }
+
     static func getRebuildAttempt(_ db: GRDB.Database, scopeID: String) throws -> LocalRebuildAttempt? {
         let row = try Row.fetchOne(
             db,

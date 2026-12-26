@@ -748,7 +748,8 @@ class SyncEngineTests {
                 triggers.map { it.getValue("name") }.toSet(),
             )
             val guardSQL = triggers.single { it["name"] == "_synchro_cdc_pk_guard_orders" }["sql"] as String
-            assertTrue(guardSQL.contains("BEFORE UPDATE OF \"id\""))
+            assertTrue(guardSQL.contains("BEFORE UPDATE ON \"orders\""))
+            assertFalse(guardSQL.contains("BEFORE UPDATE OF"))
             assertTrue(guardSQL.contains("RAISE(ABORT, 'synced primary key cannot change')"))
         } finally {
             engine.stop()

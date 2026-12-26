@@ -63,6 +63,51 @@ internal object ProvenanceMaintenanceWork {
         if (Long.MAX_VALUE - left < right) Long.MAX_VALUE else left + right
 }
 
+private class TableChangeTransaction(
+    val database: SQLiteDatabase,
+) {
+    val tables = linkedSetOf<String>()
+    var failed = false
+}
+
+/** Tracks physical application tables modified inside sync write transactions. */
+internal object TableChangeWork {
+    private val transactions = ThreadLocal<ArrayDeque<TableChangeTransaction>>()
+
+    fun begin(database: SQLiteDatabase) {
+        val active = transactions.get() ?: ArrayDeque<TableChangeTransaction>().also(transactions::set)
+        active.addLast(TableChangeTransaction(database))
+    }
+
+    fun record(database: SQLiteDatabase, tableName: String) {
+        val transaction = transactions.get()?.lastOrNull { it.database === database } ?: return
+        transaction.tables += SQLiteHelpers.canonicalIdentifier(tableName)
+    }
+
+    fun end(database: SQLiteDatabase, committed: Boolean): Set<String> {
+        val active = transactions.get() ?: return emptySet()
+        val transaction = active.removeLastOrNull()
+            ?: throw IllegalStateException("table-change transaction is missing")
+        check(transaction.database === database) { "table-change transaction order is invalid" }
+        val succeeded = committed && !transaction.failed
+        val parent = active.lastOrNull { it.database === database }
+        val published = if (parent != null) {
+            if (succeeded) {
+                parent.tables.addAll(transaction.tables)
+            } else {
+                parent.failed = true
+            }
+            emptySet()
+        } else if (succeeded && transaction.tables.isNotEmpty()) {
+            transaction.tables.toSet()
+        } else {
+            emptySet()
+        }
+        if (active.isEmpty()) transactions.remove()
+        return published
+    }
+}
+
 /**
  * Owns the raw SQLite helper. The wrapper deliberately does not inherit
  * SQLiteOpenHelper, so published consumers cannot obtain a writable handle.
@@ -191,6 +236,10 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         }
         if (oldVersion < 15) {
             migratePendingAtomicGroup(db)
+        }
+        if (oldVersion < 16) {
+            migratePendingDiscardedResolution(db)
+            migrateCaptureTriggers(db)
         }
     }
 
@@ -554,6 +603,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                 sealed_ordinal INTEGER,
                 accepted_outcome_json TEXT,
                 rejected_outcome_json TEXT,
+                discarded_by_resolution_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 CHECK ((sealed_batch_id IS NULL AND sealed_ordinal IS NULL) OR
@@ -670,7 +720,6 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         createCaptureContextTables(db)
         val pendingExists = hasTable(db, "_synchro_pending_changes")
         if (pendingExists && !hasColumn(db, "_synchro_pending_changes", "mutation_id")) {
-            dropCaptureTriggers(db)
             db.execSQL("ALTER TABLE _synchro_pending_changes RENAME TO _synchro_pending_changes_v6")
             createMutationLedgerTables(db)
             db.execSQL(
@@ -690,7 +739,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                 """.trimIndent()
             )
             db.execSQL("DROP TABLE _synchro_pending_changes_v6")
-            restoreCaptureTriggers(db)
+            migrateCaptureTriggers(db)
         } else {
             createMutationLedgerTables(db)
         }
@@ -706,6 +755,20 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         names.forEach { name -> db.execSQL("DROP TRIGGER IF EXISTS ${SQLiteHelpers.quoteIdentifier(name)}") }
     }
 
+    private fun createSchemaArchiveTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS _synchro_schema_archives (
+                schema_version INTEGER NOT NULL,
+                schema_hash TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (schema_version, schema_hash)
+            )
+            """.trimIndent(),
+        )
+    }
+
     private fun restoreCaptureTriggers(db: SQLiteDatabase) {
         createCaptureContextTables(db)
         if (!hasTable(db, "_synchro_meta")) return
@@ -719,6 +782,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         } catch (_: IllegalArgumentException) {
             throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
         }
+        createSchemaArchiveTable(db)
         db.execSQL(
             """
             INSERT OR IGNORE INTO _synchro_schema_archives (schema_version, schema_hash, manifest_json, created_at)
@@ -733,8 +797,56 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
 
     private fun migrateCaptureTriggers(db: SQLiteDatabase) {
         createCaptureContextTables(db)
+        val existingTriggerTables = linkedSetOf<String>()
+        db.rawQuery(
+            "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_synchro_cdc_%'",
+            null,
+        ).use { cursor -> while (cursor.moveToNext()) existingTriggerTables += SQLiteHelpers.canonicalIdentifier(cursor.getString(0)) }
+
+        if (!hasTable(db, "_synchro_meta")) {
+            if (existingTriggerTables.isNotEmpty()) {
+                throw SynchroError.InvalidResponse("existing capture triggers require _synchro_meta during migration")
+            }
+            return
+        }
+        val schemaVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
+        val schemaHash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH).orEmpty()
+        if (schemaVersion <= 0 || schemaHash.isEmpty()) {
+            if (existingTriggerTables.isNotEmpty()) {
+                throw SynchroError.InvalidResponse("existing capture triggers require verified schema version and hash during migration")
+            }
+            return
+        }
+        val encoded = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
+            ?: throw SynchroError.InvalidResponse("verified local schema metadata is missing")
+        val tables = try {
+            Json { ignoreUnknownKeys = true }.decodeFromString<List<LocalSchemaTable>>(encoded)
+        } catch (_: IllegalArgumentException) {
+            throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
+        }
+        val manifestTables = tables.map { SQLiteHelpers.canonicalIdentifier(it.tableName) }.toSet()
+        if (!manifestTables.containsAll(existingTriggerTables)) {
+            throw SynchroError.InvalidResponse("local schema metadata does not cover all existing capture triggers")
+        }
+        createSchemaArchiveTable(db)
         dropCaptureTriggers(db)
-        restoreCaptureTriggers(db)
+        db.execSQL(
+            """
+            INSERT OR IGNORE INTO _synchro_schema_archives (schema_version, schema_hash, manifest_json, created_at)
+            VALUES (?, ?, ?, substr(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1, 23) || '000Z')
+            """.trimIndent(),
+            arrayOf<Any?>(schemaVersion, schemaHash, encoded),
+        )
+        tables.forEach { table ->
+            SQLiteSchema.generateCDCTriggers(table).forEach { trigger -> db.execSQL(trigger) }
+        }
+    }
+
+    private fun migratePendingDiscardedResolution(db: SQLiteDatabase) {
+        if (!hasTable(db, "_synchro_pending_changes")) return
+        if (!hasColumn(db, "_synchro_pending_changes", "discarded_by_resolution_id")) {
+            db.execSQL("ALTER TABLE _synchro_pending_changes ADD COLUMN discarded_by_resolution_id TEXT")
+        }
     }
 
     private fun createSealedPushBatchTable(db: SQLiteDatabase) {
@@ -833,7 +945,11 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         @JvmSynthetic
         internal fun open(context: Context, dbPath: String): SynchroDatabase = SynchroDatabase(context, dbPath)
 
-        internal const val DATABASE_VERSION: Int = 15
+        internal const val DATABASE_VERSION: Int = 16
+
+        internal fun recordTableChange(db: SQLiteDatabase, tableName: String) {
+            TableChangeWork.record(db, tableName)
+        }
 
         /** SQLite creates the UUID in the same application-write transaction as capture. */
         const val SQLITE_UUID: String =
@@ -1084,26 +1200,38 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
     }
 
     /** Serializes client-owned DDL and every application write around trigger validation. */
-    internal fun <T> writeTransaction(block: (SQLiteDatabase) -> T): T = writeOwnership.withLock {
-        val db = writableDatabase
-        db.beginTransaction()
-        ProvenanceMaintenanceWork.begin(db, provenanceMaintenanceCursor)
-        var committed = false
-        try {
-            val result = block(db)
-            db.setTransactionSuccessful()
-            committed = true
-            return result
-        } finally {
+    internal fun <T> writeTransaction(block: (SQLiteDatabase) -> T): T {
+        var changedTables = emptySet<String>()
+        val result = writeOwnership.withLock {
+            val db = writableDatabase
+            db.beginTransaction()
+            ProvenanceMaintenanceWork.begin(db, provenanceMaintenanceCursor)
+            TableChangeWork.begin(db)
+            var committed = false
             try {
-                db.endTransaction()
-            } catch (error: Throwable) {
-                committed = false
-                throw error
+                val value = block(db)
+                db.setTransactionSuccessful()
+                committed = true
+                value
             } finally {
-                ProvenanceMaintenanceWork.end(db, committed)
+                try {
+                    db.endTransaction()
+                } catch (error: Throwable) {
+                    committed = false
+                    throw error
+                } finally {
+                    try {
+                        ProvenanceMaintenanceWork.end(db, committed)
+                    } finally {
+                        changedTables = TableChangeWork.end(db, committed)
+                    }
+                }
             }
         }
+        if (changedTables.isNotEmpty()) {
+            changeNotifier.notifyTables(changedTables)
+        }
+        return result
     }
 
     internal fun <T> writeSyncLockedTransaction(block: (SQLiteDatabase) -> T): T {
@@ -1205,14 +1333,76 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         tables: List<String>,
         callback: (List<Row>) -> Unit
     ): Cancellable {
-        // Immediate re-query
-        val rows = query(sql, params)
-        callback(rows)
+        val stateLock = Any()
+        var delivering = true
+        var pendingRefresh = false
+        var cancelled = false
 
-        // Re-query on each notification
-        return changeNotifier.onChange(tables) {
-            val updatedRows = query(sql, params)
-            callback(updatedRows)
+        fun drainDeliveries() {
+            var released = false
+            try {
+                while (true) {
+                    val rows = query(sql, params)
+                    val stillActive = synchronized(stateLock) {
+                        if (cancelled) {
+                            delivering = false
+                            released = true
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    if (!stillActive) return
+                    callback(rows)
+                    val shouldContinue = synchronized(stateLock) {
+                        if (!cancelled && pendingRefresh) {
+                            pendingRefresh = false
+                            true
+                        } else {
+                            delivering = false
+                            released = true
+                            false
+                        }
+                    }
+                    if (!shouldContinue) return
+                }
+            } finally {
+                if (!released) {
+                    synchronized(stateLock) {
+                        delivering = false
+                    }
+                }
+            }
+        }
+
+        val subscription = changeNotifier.onChange(tables) {
+            val shouldDrain = synchronized(stateLock) {
+                if (cancelled) {
+                    false
+                } else if (delivering) {
+                    pendingRefresh = true
+                    false
+                } else {
+                    delivering = true
+                    true
+                }
+            }
+            if (shouldDrain) {
+                drainDeliveries()
+            }
+        }
+
+        try {
+            drainDeliveries()
+        } catch (error: Throwable) {
+            synchronized(stateLock) { cancelled = true }
+            subscription.cancel()
+            throw error
+        }
+
+        return Cancellable {
+            synchronized(stateLock) { cancelled = true }
+            subscription.cancel()
         }
     }
 
@@ -1583,11 +1773,12 @@ internal class ChangeNotifier {
     private val listeners = ConcurrentHashMap<String, CopyOnWriteArraySet<() -> Unit>>()
 
     fun onChange(tables: List<String>, callback: () -> Unit): Cancellable {
-        for (table in tables) {
+        val normalized = tables.map(SQLiteHelpers::canonicalIdentifier).distinct()
+        for (table in normalized) {
             listeners.getOrPut(table) { CopyOnWriteArraySet() }.add(callback)
         }
         return Cancellable {
-            for (table in tables) {
+            for (table in normalized) {
                 listeners[table]?.remove(callback)
             }
         }
@@ -1596,7 +1787,7 @@ internal class ChangeNotifier {
     fun notifyTables(tables: Set<String>) {
         val callbacks = mutableSetOf<() -> Unit>()
         for (table in tables) {
-            listeners[table]?.let { callbacks.addAll(it) }
+            listeners[SQLiteHelpers.canonicalIdentifier(table)]?.let { callbacks.addAll(it) }
         }
         for (cb in callbacks) {
             try {

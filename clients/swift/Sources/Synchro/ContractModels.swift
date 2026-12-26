@@ -648,29 +648,29 @@ public struct PushRequest: Codable, Sendable, Equatable {
             // field.  Preserve it for the server's schema_incompatible outcome.
             // Validate field membership locally only for the active authored schema.
             if mutation.authoredSchema == schema {
-                guard let table else {
+                guard let table, utf8BytesEqual(table.tableID, mutation.table) else {
                     throw ContractViolation.invalidMutationShape("unknown logical table \(mutation.table)")
                 }
                 guard mutation.pk.count == 1,
-                      mutation.pk.keys.first == table.primaryKeyFieldID,
-                      mutation.pk[table.primaryKeyFieldID] != nil else {
+                      let pkEntry = mutation.pk.first,
+                      utf8BytesEqual(pkEntry.key, table.primaryKeyFieldID) else {
                     throw ContractViolation.invalidMutationShape("invalid primary key for \(mutation.table)")
                 }
-                guard let primaryKey = table.columns.first(where: { $0.fieldID == table.primaryKeyFieldID }),
-                      validPrimaryKeyValue(mutation.pk[table.primaryKeyFieldID]!, logicalType: primaryKey.logicalType) else {
+                guard let primaryKey = table.columns.first(where: { utf8BytesEqual($0.fieldID, table.primaryKeyFieldID) }),
+                      validPrimaryKeyValue(pkEntry.value, logicalType: primaryKey.logicalType) else {
                     throw ContractViolation.invalidMutationShape("primary key has the wrong type")
                 }
                 do {
                     try Integrity.validateTypedValue(
-                        mutation.pk[table.primaryKeyFieldID]!,
+                        pkEntry.value,
                         field: primaryKey,
                         requirePresent: true
                     )
                 } catch {
                     throw ContractViolation.invalidMutationShape("mutation contains a noncanonical primary key")
                 }
-                let writableIDs = Set(table.columns.filter(\.writable).map(\.fieldID))
-                guard columns.keys.allSatisfy({ writableIDs.contains($0) }) else {
+                let writableIDs = Set(table.columns.filter(\.writable).map { ByteExactStringKey($0.fieldID) })
+                guard columns.keys.allSatisfy({ writableIDs.contains(ByteExactStringKey($0)) }) else {
                     throw ContractViolation.invalidMutationShape("mutation contains a non-writable or unknown field")
                 }
                 for (fieldID, value) in columns {
@@ -928,8 +928,8 @@ public struct PushResponse: Codable, Sendable, Equatable {
 
     private func validateOutcome(_ outcome: AcceptedMutation, request: Mutation?, schema: SchemaRef) throws {
         guard let request,
-               outcome.table == request.table,
-               outcome.pk == request.pk else {
+               utf8BytesEqual(outcome.table, request.table),
+               typedPrimaryKeysByteEqual(outcome.pk, request.pk) else {
             throw ContractViolation.pushOutcomeMismatch("accepted outcome does not match request")
         }
         try outcome.outcomeSchema.validate()
@@ -947,8 +947,8 @@ public struct PushResponse: Codable, Sendable, Equatable {
 
     private func validateOutcome(_ outcome: RejectedMutation, request: Mutation?, schema: SchemaRef) throws {
         guard let request,
-               outcome.table == request.table,
-               outcome.pk == request.pk else {
+               utf8BytesEqual(outcome.table, request.table),
+               typedPrimaryKeysByteEqual(outcome.pk, request.pk) else {
             throw ContractViolation.pushOutcomeMismatch("rejected outcome does not match request")
         }
         try outcome.outcomeSchema.validate()

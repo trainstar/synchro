@@ -531,6 +531,7 @@ public struct PendingMutationInspection: Sendable, Equatable {
     public let sealedBatchID: String?
     public let sealedOrdinal: Int?
     public let authoredFields: [AuthoredMutationField]
+    public let atomicGroupID: String?
 
     public init(
         mutationID: String,
@@ -550,7 +551,8 @@ public struct PendingMutationInspection: Sendable, Equatable {
         normalizedMutationID: String?,
         sealedBatchID: String?,
         sealedOrdinal: Int?,
-        authoredFields: [AuthoredMutationField]
+        authoredFields: [AuthoredMutationField],
+        atomicGroupID: String? = nil
     ) {
         self.mutationID = mutationID
         self.localOrder = localOrder
@@ -570,6 +572,7 @@ public struct PendingMutationInspection: Sendable, Equatable {
         self.sealedBatchID = sealedBatchID
         self.sealedOrdinal = sealedOrdinal
         self.authoredFields = authoredFields
+        self.atomicGroupID = atomicGroupID
     }
 }
 

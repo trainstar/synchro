@@ -74,6 +74,7 @@ export const mockNativeModule: Record<string, jest.Mock> = {
   resumeTransportPause: jest.fn().mockResolvedValue(undefined),
   getProcessIdentity: jest.fn().mockResolvedValue('ios-app:1234'),
   clearRejectedMutations: jest.fn().mockResolvedValue(undefined),
+  discardBlockedMutations: jest.fn().mockResolvedValue(undefined),
   resolveAuthRequest: jest.fn(),
   rejectAuthRequest: jest.fn(),
   addListener: jest.fn(),

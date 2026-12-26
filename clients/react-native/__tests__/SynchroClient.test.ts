@@ -1291,6 +1291,12 @@ describe('SynchroClient', () => {
 
       expect(mockNativeModule.clearRejectedMutations).toHaveBeenCalledTimes(1);
     });
+
+    it('passes blocked mutation discarding to native', async () => {
+      await makeClient().discardBlockedMutations(['mut-1', 'mut-2']);
+
+      expect(mockNativeModule.discardBlockedMutations).toHaveBeenCalledWith(['mut-1', 'mut-2']);
+    });
   });
 
   describe('native ownership', () => {

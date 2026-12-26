@@ -348,6 +348,12 @@
     [self.impl clearRejectedMutations:resolve reject:reject];
 }
 
+- (void)discardBlockedMutations:(NSArray *)expectedMutationIDs
+                        resolve:(RCTPromiseResolveBlock)resolve
+                         reject:(RCTPromiseRejectBlock)reject {
+    [self.impl discardBlockedMutations:expectedMutationIDs resolve:resolve reject:reject];
+}
+
 - (void)resolveAuthRequest:(NSString *)requestID
                      token:(NSString *)token {
     [self.impl resolveAuthRequest:requestID token:token];
@@ -508,6 +514,9 @@ RCT_EXTERN_METHOD(resumeTransportPause:(RCTPromiseResolveBlock)resolve
 RCT_EXTERN_METHOD(getProcessIdentity:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(clearRejectedMutations:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(discardBlockedMutations:(NSArray *)expectedMutationIDs
+                  resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(resolveAuthRequest:(NSString *)requestID
                   token:(NSString *)token)

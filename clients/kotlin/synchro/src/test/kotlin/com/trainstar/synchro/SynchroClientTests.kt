@@ -1064,4 +1064,133 @@ class SynchroClientTests {
             reopened.close()
         }
     }
+
+    @Test
+    fun testSyncCommitsNotifyWatchersAndObserversWithoutPendingChangesWakeup() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "sync_notify_${UUID.randomUUID()}.sqlite"
+        val db = SynchroDatabase.open(context, dbName)
+        try {
+            val table = LocalSchemaTable(
+                tableID = "table-orders",
+                relationID = "relation-orders",
+                tableName = "orders",
+                primaryKeyFieldID = "field-id",
+                primaryKey = listOf("id"),
+                updatedAtColumn = "updated_at",
+                deletedAtColumn = "deleted_at",
+                columns = listOf(
+                    LocalSchemaColumn("field-id", "id", "string", nullable = false, writable = false, isPrimaryKey = true),
+                    LocalSchemaColumn("field-title", "title", "string", nullable = true, writable = true, isPrimaryKey = false),
+                    LocalSchemaColumn("field-updated-at", "updated_at", "datetime", nullable = false, writable = false, isPrimaryKey = false),
+                    LocalSchemaColumn("field-deleted-at", "deleted_at", "datetime", nullable = true, writable = false, isPrimaryKey = false),
+                ),
+            )
+            installTestSchema(db, 1L, PROTOCOL_TEST_SCHEMA_HASH, listOf(table))
+            db.writeTransaction { conn ->
+                SynchroMeta.upsertScope(conn, "orders:u1", cursor = "c0", checksum = null)
+            }
+
+            val pendingNotifications = java.util.concurrent.atomic.AtomicInteger(0)
+            val pendingSub = db.onChange(listOf("_synchro_pending_changes")) {
+                pendingNotifications.incrementAndGet()
+            }
+            val watchSnapshots = mutableListOf<List<Row>>()
+            val watchSub = db.watch("SELECT id, title FROM orders ORDER BY id", null, listOf("ORDERS")) { rows ->
+                watchSnapshots += rows
+            }
+
+            // Initial snapshot delivered immediately (empty).
+            assertEquals(1, watchSnapshots.size)
+            assertTrue(watchSnapshots[0].isEmpty())
+
+            // Sync pull upsert must fire watch without any local application write.
+            val pullProcessor = PullProcessor(db)
+            val row = kotlinx.serialization.json.buildJsonObject {
+                put("field-id", kotlinx.serialization.json.JsonPrimitive("o1"))
+                put("field-title", kotlinx.serialization.json.JsonPrimitive("from-sync"))
+                put("field-updated-at", kotlinx.serialization.json.JsonPrimitive("2026-01-01T00:00:00.000000Z"))
+                put("field-deleted-at", kotlinx.serialization.json.JsonNull)
+            }
+            val pk = kotlinx.serialization.json.buildJsonObject {
+                put("field-id", kotlinx.serialization.json.JsonPrimitive("o1"))
+            }
+            val checksum = Integrity.rowDigest(PROTOCOL_TEST_SCHEMA_HASH, table, pk, row, "v1").checksum
+            pullProcessor.applyScopeChanges(
+                changes = listOf(
+                    ChangeRecord(
+                        scope = "orders:u1",
+                        table = table.tableID,
+                        op = Operation.UPSERT,
+                        pk = pk,
+                        row = row,
+                        rowChecksum = checksum,
+                        serverVersion = "v1",
+                    ),
+                ),
+                syncedTables = listOf(table),
+                scopeCursors = emptyMap(),
+                checksums = null,
+                schemaHash = PROTOCOL_TEST_SCHEMA_HASH,
+            )
+
+            assertEquals(2, watchSnapshots.size)
+            assertEquals("from-sync", watchSnapshots.last().single()["title"])
+            assertEquals(0, pendingNotifications.get())
+
+            // Failed sync transaction must NOT fire observers.
+            try {
+                db.writeSyncLockedTransaction { conn ->
+                    SynchroDatabase.recordTableChange(conn, "orders")
+                    throw IllegalStateException("rollback")
+                }
+            } catch (_: IllegalStateException) {
+            }
+            assertEquals(2, watchSnapshots.size)
+
+            // Scope removal must remove the orphaned row and notify observers.
+            pullProcessor.removeScope("orders:u1", listOf(table))
+            assertEquals(3, watchSnapshots.size)
+            assertTrue(watchSnapshots.last().isEmpty())
+            assertEquals(0, pendingNotifications.get())
+
+            // Cancellation must stop subsequent notifications.
+            watchSub.cancel()
+            pendingSub.cancel()
+            db.writeSyncLockedTransaction { conn ->
+                SynchroDatabase.recordTableChange(conn, "orders")
+            }
+            assertEquals(3, watchSnapshots.size)
+
+            // Reentrant write inside watch() callback must coalesce without deadlocking or recursing.
+            val reentrantSnapshots = mutableListOf<Int>()
+            var didWriteDuringInitial = false
+            var didWriteDuringRefresh = false
+            val reentrantSub = db.watch("SELECT id FROM orders", null, listOf("orders")) { rows ->
+                reentrantSnapshots += rows.size
+                if (!didWriteDuringInitial) {
+                    didWriteDuringInitial = true
+                    db.writeSyncLockedTransaction { conn ->
+                        conn.execSQL(
+                            "INSERT INTO orders (id, title, updated_at) VALUES ('r1', 'one', '2026-01-01T00:00:00.000000Z')",
+                        )
+                        SynchroDatabase.recordTableChange(conn, "orders")
+                    }
+                } else if (!didWriteDuringRefresh) {
+                    didWriteDuringRefresh = true
+                    db.writeSyncLockedTransaction { conn ->
+                        conn.execSQL(
+                            "INSERT INTO orders (id, title, updated_at) VALUES ('r2', 'two', '2026-01-01T00:00:00.000000Z')",
+                        )
+                        SynchroDatabase.recordTableChange(conn, "orders")
+                    }
+                }
+            }
+            assertEquals(listOf(0, 1, 2), reentrantSnapshots)
+            reentrantSub.cancel()
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
 }

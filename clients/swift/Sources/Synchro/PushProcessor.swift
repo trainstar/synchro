@@ -236,9 +236,9 @@ final class PushProcessor: @unchecked Sendable {
     private func validateCapturedMutation(_ change: PendingChange, schema: LocalSchemaTable) throws {
         guard let pkFieldID = change.pkFieldID,
               let pkType = change.pkLogicalType,
-              pkFieldID == schema.primaryKeyFieldID,
-              let pkField = schema.columns.first(where: { $0.fieldID == pkFieldID }),
-              pkField.logicalType == pkType else {
+              utf8BytesEqual(pkFieldID, schema.primaryKeyFieldID),
+              let pkField = schema.columns.first(where: { utf8BytesEqual($0.fieldID, pkFieldID) }),
+              utf8BytesEqual(pkField.logicalType, pkType) else {
             throw SynchroError.invalidResponse(message: "mutation ledger primary-key identity is invalid")
         }
         do {
@@ -501,7 +501,10 @@ final class PushProcessor: @unchecked Sendable {
                 cache: &historicalSchemas
             )
             try validateCapturedMutation(pending, schema: authoredTable)
-            guard try self.mutation(from: pending, schema: authoredTable) == mutation else {
+            let expectedMutation = try self.mutation(from: pending, schema: authoredTable)
+            guard expectedMutation == mutation,
+                  utf8BytesEqual(expectedMutation.table, mutation.table),
+                  typedPrimaryKeysByteEqual(expectedMutation.pk, mutation.pk) else {
                 throw SynchroError.invalidResponse(message: "stored push mutation payload is invalid")
             }
         }
@@ -531,7 +534,9 @@ final class PushProcessor: @unchecked Sendable {
             )
             try validateCapturedMutation(source, schema: authoredTable)
             let expected = try self.mutation(from: source, schema: authoredTable)
-            guard expected == mutation else {
+            guard expected == mutation,
+                  utf8BytesEqual(expected.table, mutation.table),
+                  typedPrimaryKeysByteEqual(expected.pk, mutation.pk) else {
                 throw SynchroError.invalidResponse(message: "renewed mutation changed its authored payload")
             }
         }
@@ -780,7 +785,8 @@ final class PushProcessor: @unchecked Sendable {
                 mutationID: outcome.mutationID,
                 sentPending: sentPending
             )
-            guard let outcomeTable = outcomeTableMap[outcome.table] else {
+            guard let outcomeTable = outcomeTableMap[outcome.table],
+                  utf8BytesEqual(outcomeTable.tableID, outcome.table) else {
                 throw SynchroError.invalidResponse(message: "unknown logical table \(outcome.table)")
             }
             let recordID = try validateOutcomeIdentity(
@@ -789,9 +795,15 @@ final class PushProcessor: @unchecked Sendable {
                 pk: outcome.pk,
                 fallbackSchema: outcomeTable
             )
-            let currentTable = source.flatMap {
-                self.currentTable(for: $0, tablesByID: currentTableMap)
-            } ?? currentTableMap[outcome.table]
+            let currentTable: LocalSchemaTable?
+            if let source {
+                currentTable = self.currentTable(for: source, tablesByID: currentTableMap)
+            } else if let candidate = currentTableMap[outcome.table],
+                      utf8BytesEqual(candidate.tableID, outcome.table) {
+                currentTable = candidate
+            } else {
+                currentTable = nil
+            }
             let later = try source.map { try changeTracker.laterUnresolved(db, after: $0) } ?? []
             let successors = try source.map {
                 try changeTracker.successors(db, predecessorID: $0.mutationID)
@@ -952,7 +964,8 @@ final class PushProcessor: @unchecked Sendable {
                 mutationID: outcome.mutationID,
                 sentPending: sentPending
             )
-            guard let outcomeTable = outcomeTableMap[outcome.table] else {
+            guard let outcomeTable = outcomeTableMap[outcome.table],
+                  utf8BytesEqual(outcomeTable.tableID, outcome.table) else {
                 throw SynchroError.invalidResponse(message: "unknown logical table \(outcome.table)")
             }
             let recordID = try validateOutcomeIdentity(
@@ -961,9 +974,15 @@ final class PushProcessor: @unchecked Sendable {
                 pk: outcome.pk,
                 fallbackSchema: outcomeTable
             )
-            let currentTable = source.flatMap {
-                self.currentTable(for: $0, tablesByID: currentTableMap)
-            } ?? currentTableMap[outcome.table]
+            let currentTable: LocalSchemaTable?
+            if let source {
+                currentTable = self.currentTable(for: source, tablesByID: currentTableMap)
+            } else if let candidate = currentTableMap[outcome.table],
+                      utf8BytesEqual(candidate.tableID, outcome.table) {
+                currentTable = candidate
+            } else {
+                currentTable = nil
+            }
             let later = try source.map { try changeTracker.laterUnresolved(db, after: $0) } ?? []
             let rejectedJSON: String
             if let exactJSON = outcomeJSONByID[outcome.mutationID] {
@@ -1147,7 +1166,7 @@ final class PushProcessor: @unchecked Sendable {
             if sealedSchema == schema, let sealedTables, sealedTables != cached {
                 throw SynchroError.invalidResponse(message: "historical schema binding is inconsistent")
             }
-            guard let table = cached.first(where: { $0.tableID == tableID }) else {
+            guard let table = cached.first(where: { utf8BytesEqual($0.tableID, tableID) }) else {
                 throw SynchroError.invalidResponse(message: "outcome schema lacks its logical table")
             }
             return table
@@ -1197,7 +1216,7 @@ final class PushProcessor: @unchecked Sendable {
         guard candidates.dropFirst().allSatisfy({ $0 == tables }) else {
             throw SynchroError.invalidResponse(message: "historical schema binding is inconsistent")
         }
-        guard let table = tables.first(where: { $0.tableID == tableID }) else {
+        guard let table = tables.first(where: { utf8BytesEqual($0.tableID, tableID) }) else {
             throw SynchroError.invalidResponse(message: "outcome schema lacks its logical table")
         }
         cache[key] = tables
@@ -1220,10 +1239,10 @@ final class PushProcessor: @unchecked Sendable {
         }
         if let expected, let stored {
             guard expected.localOrder == stored.localOrder,
-                  expected.tableID == stored.tableID,
-                  expected.pkFieldID == stored.pkFieldID,
-                  expected.pkLogicalType == stored.pkLogicalType,
-                  expected.recordID == stored.recordID else {
+                  utf8BytesEqual(expected.tableID, stored.tableID),
+                  utf8BytesEqual(expected.pkFieldID, stored.pkFieldID),
+                  utf8BytesEqual(expected.pkLogicalType, stored.pkLogicalType),
+                  utf8BytesEqual(expected.recordID, stored.recordID) else {
                 throw SynchroError.invalidResponse(message: "push outcome does not match sealed membership")
             }
         }
@@ -1239,16 +1258,16 @@ final class PushProcessor: @unchecked Sendable {
         guard let source else {
             return try recordID(from: pk, schema: fallbackSchema)
         }
-        guard source.tableID == tableID,
+        guard utf8BytesEqual(source.tableID, tableID),
               let pkFieldID = source.pkFieldID,
               let pkLogicalType = source.pkLogicalType,
               pk.count == 1,
-              pk.keys.first == pkFieldID,
-              let value = pk[pkFieldID] else {
+              let pkEntry = pk.first,
+              utf8BytesEqual(pkEntry.key, pkFieldID) else {
             throw SynchroError.invalidResponse(message: "push outcome does not match the local mutation identity")
         }
-        let result = try recordID(from: value, logicalType: pkLogicalType, tableName: source.tableName)
-        guard result == source.recordID else {
+        let result = try recordID(from: pkEntry.value, logicalType: pkLogicalType, tableName: source.tableName)
+        guard utf8BytesEqual(result, source.recordID) else {
             throw SynchroError.invalidResponse(message: "push outcome has a different typed primary key")
         }
         return result
@@ -1262,8 +1281,10 @@ final class PushProcessor: @unchecked Sendable {
               let pkFieldID = source.pkFieldID,
               let pkLogicalType = source.pkLogicalType,
               let table = tablesByID[tableID],
-              table.primaryKeyFieldID == pkFieldID,
-              table.columns.first(where: { $0.fieldID == pkFieldID })?.logicalType == pkLogicalType else {
+              utf8BytesEqual(table.tableID, tableID),
+              utf8BytesEqual(table.primaryKeyFieldID, pkFieldID),
+              let pkCol = table.columns.first(where: { utf8BytesEqual($0.fieldID, pkFieldID) }),
+              utf8BytesEqual(pkCol.logicalType, pkLogicalType) else {
             return nil
         }
         return table
@@ -1305,37 +1326,40 @@ final class PushProcessor: @unchecked Sendable {
         row: [String: AnyCodable]
     ) -> AuthoritativeProjection? {
         guard let current,
-              historical.tableID == current.tableID,
-              historical.primaryKeyFieldID == current.primaryKeyFieldID,
+              utf8BytesEqual(historical.tableID, current.tableID),
+              utf8BytesEqual(historical.primaryKeyFieldID, current.primaryKeyFieldID),
               pk.keys.count == 1,
-              pk.keys.first == historical.primaryKeyFieldID,
+              let pkKey = pk.keys.first,
+              utf8BytesEqual(pkKey, historical.primaryKeyFieldID),
               current.primaryKey.count == 1 else {
             return nil
         }
         if let source {
-            guard source.tableID == historical.tableID,
-                  source.pkFieldID == historical.primaryKeyFieldID else {
+            guard utf8BytesEqual(source.tableID, historical.tableID),
+                  utf8BytesEqual(source.pkFieldID, historical.primaryKeyFieldID) else {
                 return nil
             }
         }
-        guard let historicalPK = historical.columns.first(where: { $0.fieldID == historical.primaryKeyFieldID }),
-              let currentPK = current.columns.first(where: { $0.fieldID == current.primaryKeyFieldID }),
-              historicalPK.logicalType == currentPK.logicalType,
-              source?.pkLogicalType == nil || source?.pkLogicalType == currentPK.logicalType else {
+        guard let historicalPK = historical.columns.first(where: { utf8BytesEqual($0.fieldID, historical.primaryKeyFieldID) }),
+              let currentPK = current.columns.first(where: { utf8BytesEqual($0.fieldID, current.primaryKeyFieldID) }),
+              utf8BytesEqual(historicalPK.logicalType, currentPK.logicalType),
+              source?.pkLogicalType == nil || utf8BytesEqual(source?.pkLogicalType, currentPK.logicalType) else {
             return nil
         }
 
-        let historicalByID = Dictionary(uniqueKeysWithValues: historical.columns.map { ($0.fieldID, $0) })
+        let historicalByID = Dictionary(uniqueKeysWithValues: historical.columns.map { (ByteExactStringKey($0.fieldID), $0) })
+        let rowByID = Dictionary(uniqueKeysWithValues: row.map { (ByteExactStringKey($0.key), $0.value) })
         var values: [(column: LocalSchemaColumn, value: AnyCodable)] = []
         for column in current.columns {
-            guard let historicalColumn = historicalByID[column.fieldID] else { continue }
-            guard historicalColumn.logicalType == column.logicalType,
-                  let value = row[column.fieldID] else {
+            let fieldKey = ByteExactStringKey(column.fieldID)
+            guard let historicalColumn = historicalByID[fieldKey] else { continue }
+            guard utf8BytesEqual(historicalColumn.logicalType, column.logicalType),
+                  let value = rowByID[fieldKey] else {
                 return nil
             }
             values.append((column, value))
         }
-        guard values.contains(where: { $0.column.fieldID == current.primaryKeyFieldID }) else {
+        guard values.contains(where: { utf8BytesEqual($0.column.fieldID, current.primaryKeyFieldID) }) else {
             return nil
         }
         return AuthoritativeProjection(currentTable: current, values: values)
@@ -1348,22 +1372,24 @@ final class PushProcessor: @unchecked Sendable {
         later: [PendingChange]
     ) throws -> [LocalPatch]? {
         guard let source else { return later.isEmpty ? [] : nil }
-        let columnsByID = Dictionary(uniqueKeysWithValues: current.columns.map { ($0.fieldID, $0) })
+        let columnsByID = Dictionary(uniqueKeysWithValues: current.columns.map { (ByteExactStringKey($0.fieldID), $0) })
         var patches: [LocalPatch] = []
         for intent in later {
-            guard intent.tableID == source.tableID,
-                  intent.pkFieldID == source.pkFieldID,
-                  intent.pkLogicalType == source.pkLogicalType,
-                  intent.recordID == source.recordID else {
+            guard utf8BytesEqual(intent.tableID, source.tableID),
+                  utf8BytesEqual(intent.pkFieldID, source.pkFieldID),
+                  utf8BytesEqual(intent.pkLogicalType, source.pkLogicalType),
+                  utf8BytesEqual(intent.recordID, source.recordID) else {
                 return nil
             }
             switch intent.operation {
             case "insert", "update":
                 guard intent.operation == "insert" || !intent.fieldValuesByID.isEmpty else { return nil }
                 var values: [(column: LocalSchemaColumn, value: AnyCodable)] = []
-                for stored in intent.fieldValuesByID.values.sorted(by: { $0.fieldID < $1.fieldID }) {
-                    guard let column = columnsByID[stored.fieldID],
-                          column.logicalType == stored.logicalType else {
+                for stored in intent.fieldValuesByID.values.sorted(by: {
+                    Array($0.fieldID.utf8).lexicographicallyPrecedes(Array($1.fieldID.utf8))
+                }) {
+                    guard let column = columnsByID[ByteExactStringKey(stored.fieldID)],
+                          utf8BytesEqual(column.logicalType, stored.logicalType) else {
                         return nil
                     }
                     do {
@@ -1376,7 +1402,7 @@ final class PushProcessor: @unchecked Sendable {
                 patches.append(LocalPatch(operation: intent.operation, values: values, deletedAtValue: nil))
             case "delete":
                 guard let deletedAtFieldID = current.deletedAtFieldID,
-                      let deletedAtColumn = columnsByID[deletedAtFieldID] else {
+                      let deletedAtColumn = columnsByID[ByteExactStringKey(deletedAtFieldID)] else {
                     return nil
                 }
                 let deletedAtValue: DatabaseValue

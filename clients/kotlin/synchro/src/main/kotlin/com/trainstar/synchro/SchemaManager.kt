@@ -439,6 +439,7 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                     val table = operation.table
                         ?: throw SynchroError.InvalidResponse("schema migration create-table operation is invalid")
                     db.execSQL(SQLiteSchema.generateCreateTableSQL(table))
+                    SynchroDatabase.recordTableChange(db, table.tableName)
                 }
                 MigrationOperationKind.DROP_TABLE -> {
                     val table = operation.table
@@ -447,6 +448,7 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                         db.execSQL("DROP TRIGGER IF EXISTS ${SQLiteHelpers.quoteIdentifier(trigger)}")
                     }
                     db.execSQL("DROP TABLE IF EXISTS ${SQLiteHelpers.quoteIdentifier(table.tableName)}")
+                    SynchroDatabase.recordTableChange(db, table.tableName)
                 }
                 MigrationOperationKind.ADD_COLUMNS -> {
                     val table = operation.table
@@ -457,6 +459,7 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                             ?: throw SynchroError.InvalidResponse("schema migration references an unknown field")
                         addSyncedColumn(db, table, column)
                     }
+                    SynchroDatabase.recordTableChange(db, table.tableName)
                 }
                 MigrationOperationKind.RECREATE_TABLE -> {
                     val target = operation.table!!
@@ -481,6 +484,8 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                     db.execSQL("INSERT INTO ${SQLiteHelpers.quoteIdentifier(temporaryName)} ($into) SELECT $from FROM ${SQLiteHelpers.quoteIdentifier(source.tableName)}")
                     db.execSQL("DROP TABLE ${SQLiteHelpers.quoteIdentifier(source.tableName)}")
                     db.execSQL("ALTER TABLE ${SQLiteHelpers.quoteIdentifier(temporaryName)} RENAME TO ${SQLiteHelpers.quoteIdentifier(target.tableName)}")
+                    SynchroDatabase.recordTableChange(db, source.tableName)
+                    SynchroDatabase.recordTableChange(db, target.tableName)
                 }
                 MigrationOperationKind.DROP_INDEX -> {
                     val index = operation.index
@@ -527,6 +532,7 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                 db.execSQL("DROP TRIGGER IF EXISTS ${SQLiteHelpers.quoteIdentifier(trigger)}")
             }
             db.execSQL("DROP TABLE IF EXISTS $quotedTable")
+            SynchroDatabase.recordTableChange(db, table.tableName)
         }
         db.execSQL("DELETE FROM _synchro_row_versions")
         db.execSQL("DELETE FROM _synchro_rebuild_page_receipts")
@@ -540,6 +546,7 @@ internal class SchemaManager(private val database: SynchroDatabase) {
             table.indexes.forEach { index ->
                 db.execSQL(SQLiteSchema.generateCreateIndexSQL(table, index))
             }
+            SynchroDatabase.recordTableChange(db, table.tableName)
         }
     }
 

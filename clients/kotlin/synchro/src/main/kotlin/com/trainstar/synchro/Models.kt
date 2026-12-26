@@ -338,6 +338,7 @@ data class PendingMutationInspection(
     val sealedBatchID: String?,
     val sealedOrdinal: Int?,
     val authoredFields: List<AuthoredMutationField>,
+    val atomicGroupID: String? = null,
 )
 
 /**

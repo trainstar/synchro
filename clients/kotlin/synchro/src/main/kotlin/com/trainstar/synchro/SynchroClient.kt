@@ -269,6 +269,15 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
         database.writeTransaction { db -> SynchroMeta.clearRejectedMutations(db) }
     }
 
+    /**
+     * Atomically discards a complete connected chain of blocked local mutations,
+     * releases stale projection protection for affected terminal predecessors,
+     * and schedules authoritative scope refresh.
+     */
+    fun discardBlockedMutations(expectedMutationIDs: List<String>) {
+        changeTracker.discardBlockedMutations(expectedMutationIDs)
+    }
+
     /** Returns the durable schema reference without exposing reserved SQLite state. */
     internal fun inspectCurrentSchema(): SchemaRef? = database.readTransaction(::inspectCurrentSchema)
 

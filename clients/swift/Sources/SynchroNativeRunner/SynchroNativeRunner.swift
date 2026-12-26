@@ -1136,8 +1136,8 @@ private final class Runner: @unchecked Sendable {
             let recordID = try payload.primaryKey.recordID()
             retainedDelete = try client.inspectRetainedMutationRecords().contains {
                 !retainedMutationIDs.contains($0.mutationID)
-                    && $0.tableName == payload.tableName
-                    && $0.recordID == recordID
+                    && $0.tableName.utf8.elementsEqual(payload.tableName.utf8)
+                    && $0.recordID.utf8.elementsEqual(recordID.utf8)
                     && $0.operation == .delete
             }
         } else {

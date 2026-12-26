@@ -954,6 +954,14 @@ final class SynchroDatabase: @unchecked Sendable {
         migrator.registerMigration("synchro_v18_key_only_insert_capture") { db in
             try Self.regenerateCaptureTriggers(db)
         }
+        migrator.registerMigration("synchro_v19_blocked_mutation_resolution") { db in
+            if try db.tableExists("_synchro_pending_changes") {
+                let columns = Set(try db.columns(in: "_synchro_pending_changes").map(\.name))
+                if !columns.contains("discarded_by_resolution_id") {
+                    try db.execute(sql: "ALTER TABLE _synchro_pending_changes ADD COLUMN discarded_by_resolution_id TEXT")
+                }
+            }
+        }
         try migrator.migrate(dbPool)
     }
 
