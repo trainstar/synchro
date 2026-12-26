@@ -936,20 +936,23 @@ final class ChangeTracker: @unchecked Sendable {
                 throw SynchroError.invalidResponse(message: "expectedMutationIDs does not match the complete connected blocked chain")
             }
 
-            let schemaVersion = try SynchroMeta.getInt64(db, key: .schemaVersion)
-            let storedTablesByID: [ByteExactStringKey: LocalSchemaTable]
-            if let encoded = try SynchroMeta.get(db, key: .localSchema) {
-                let decoded: [LocalSchemaTable]
-                do {
-                    decoded = try JSONDecoder().decode([LocalSchemaTable].self, from: Data(encoded.utf8))
-                } catch {
-                    throw SynchroError.invalidResponse(message: "verified local schema metadata is invalid")
-                }
-                storedTablesByID = Dictionary(uniqueKeysWithValues: decoded.map { (ByteExactStringKey($0.tableID), $0) })
-            } else if schemaVersion > 0 {
+            guard let encoded = try SynchroMeta.get(db, key: .localSchema) else {
                 throw SynchroError.invalidResponse(message: "verified local schema metadata is missing")
-            } else {
-                storedTablesByID = [:]
+            }
+            let decodedTables: [LocalSchemaTable]
+            do {
+                decodedTables = try JSONDecoder().decode([LocalSchemaTable].self, from: Data(encoded.utf8))
+            } catch {
+                throw SynchroError.invalidResponse(message: "verified local schema metadata is invalid")
+            }
+            var storedTablesByID: [ByteExactStringKey: LocalSchemaTable] = [:]
+            var installedPhysicalTables = Set<String>()
+            for table in decodedTables {
+                let key = ByteExactStringKey(table.tableID)
+                guard storedTablesByID.updateValue(table, forKey: key) == nil else {
+                    throw SynchroError.invalidResponse(message: "installed schema contains duplicate logical table ID \(table.tableID)")
+                }
+                installedPhysicalTables.insert(table.tableName.lowercased())
             }
 
             struct AffectedRowInfo {
@@ -995,8 +998,10 @@ final class ChangeTracker: @unchecked Sendable {
                     let pkColumns = table.columns.filter { utf8BytesEqual($0.fieldID, info.pkFieldID) }
                     guard utf8BytesEqual(table.primaryKeyFieldID, info.pkFieldID),
                           pkColumns.count == 1,
+                          pkColumns[0].isPrimaryKey,
                           utf8BytesEqual(pkColumns[0].logicalType, info.pkLogicalType),
-                          table.primaryKey.count == 1 else {
+                          table.primaryKey.count == 1,
+                          utf8BytesEqual(pkColumns[0].name, table.primaryKey[0]) else {
                         throw SynchroError.invalidResponse(message: "installed schema primary key does not match blocked mutation identity")
                     }
                 }
@@ -1020,19 +1025,23 @@ final class ChangeTracker: @unchecked Sendable {
                 )
             }
 
-            for (identity, info) in affectedRows {
-                var tableNames = info.legacyTableNames
-                if let installed = resolvedTables[identity] ?? nil,
-                   !tableNames.contains(where: { utf8BytesEqual($0, installed.tableName) }) {
-                    tableNames.append(installed.tableName)
+            func safeTableNamesFor(_ info: AffectedRowInfo, installedTable: LocalSchemaTable?) -> [String] {
+                if let installedTable {
+                    return [installedTable.tableName]
                 }
-                for tableName in tableNames {
+                return info.legacyTableNames.filter { !installedPhysicalTables.contains($0.lowercased()) }
+            }
+
+            for (identity, info) in affectedRows {
+                let installedTable = resolvedTables[identity] ?? nil
+                for tableName in safeTableNamesFor(info, installedTable: installedTable) {
                     try db.execute(
                         sql: """
                             UPDATE _synchro_pending_changes
                             SET discarded_by_resolution_id = ?,
                                 updated_at = ?
-                            WHERE table_name = ?
+                            WHERE table_id = ?
+                              AND table_name = ?
                               AND record_id = ?
                               AND local_order < ?
                               AND lifecycle_state IN ('rejected', 'exceeds_push_limit')
@@ -1046,7 +1055,7 @@ final class ChangeTracker: @unchecked Sendable {
                                     )
                               )
                             """,
-                        arguments: [resolutionID, now, tableName, info.recordID, info.maxOrder]
+                        arguments: [resolutionID, now, info.tableID, tableName, info.recordID, info.maxOrder]
                     )
                 }
             }
@@ -1072,24 +1081,42 @@ final class ChangeTracker: @unchecked Sendable {
                 )
             }
 
+            func hasLaterAuthoritativeOutcome(tableName: String, recordID: String, afterOrder: Int64) throws -> Bool {
+                try Row.fetchOne(
+                    db,
+                    sql: """
+                        SELECT 1
+                        FROM _synchro_pending_changes AS replacement
+                        LEFT JOIN _synchro_rejected_mutations AS outcome ON outcome.mutation_id = replacement.mutation_id
+                        WHERE replacement.table_name = ?
+                          AND replacement.record_id = ?
+                          AND replacement.local_order > ?
+                          AND (replacement.lifecycle_state = 'accepted'
+                               OR (replacement.lifecycle_state = 'rejected' AND outcome.status = 'conflict'))
+                        LIMIT 1
+                        """,
+                    arguments: [tableName, recordID, afterOrder]
+                ) != nil
+            }
+
             var invalidatedScopes = Set<String>()
             for (identity, info) in affectedRows {
                 let installedTable = resolvedTables[identity] ?? nil
-                var lookupTableNames = info.legacyTableNames
-                if let installedTable,
-                   !lookupTableNames.contains(where: { utf8BytesEqual($0, installedTable.tableName) }) {
-                    lookupTableNames.append(installedTable.tableName)
-                }
-                for tableName in lookupTableNames {
+                if let installedTable {
+                    let physicalTable = installedTable.tableName
+                    if try hasLaterAuthoritativeOutcome(
+                        tableName: physicalTable,
+                        recordID: info.recordID,
+                        afterOrder: info.maxOrder
+                    ) {
+                        continue
+                    }
                     let scopes = try String.fetchAll(
                         db,
                         sql: "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
-                        arguments: [tableName, info.recordID]
+                        arguments: [physicalTable, info.recordID]
                     )
                     invalidatedScopes.formUnion(scopes)
-                }
-                if let installedTable {
-                    let physicalTable = installedTable.tableName
                     let pkCol = installedTable.primaryKey[0]
                     if try !PullProcessor.isProtectedApplicationRow(db: db, tableName: physicalTable, recordID: info.recordID) {
                         let quotedTable = SQLiteHelpers.quoteIdentifier(physicalTable)
@@ -1106,7 +1133,20 @@ final class ChangeTracker: @unchecked Sendable {
                         }
                     }
                 } else {
-                    for tableName in info.legacyTableNames {
+                    for tableName in safeTableNamesFor(info, installedTable: nil) {
+                        if try hasLaterAuthoritativeOutcome(
+                            tableName: tableName,
+                            recordID: info.recordID,
+                            afterOrder: info.maxOrder
+                        ) {
+                            continue
+                        }
+                        let scopes = try String.fetchAll(
+                            db,
+                            sql: "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
+                            arguments: [tableName, info.recordID]
+                        )
+                        invalidatedScopes.formUnion(scopes)
                         if try !PullProcessor.isProtectedApplicationRow(db: db, tableName: tableName, recordID: info.recordID),
                            try !SynchroMeta.hasScopeRows(db, tableName: tableName, recordID: info.recordID) {
                             try db.execute(

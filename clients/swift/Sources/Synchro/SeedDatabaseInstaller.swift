@@ -405,17 +405,17 @@ private enum SeedDatabaseValidator {
             throw SeedInstallationError.invalidState
         }
 
-        let rowsByScope = Dictionary(grouping: scopeRows, by: \.scopeID)
-        for (scopeID, scope) in scopes {
-            guard let receipt = receipts[scopeID],
-                  Int64(rowsByScope[scopeID, default: []].count) == receipt.cardinality,
+        let rowsByScope = Dictionary(grouping: scopeRows, by: { ByteExactStringKey($0.scopeID) })
+        for (scopeKey, scope) in scopes {
+            guard let receipt = receipts[scopeKey],
+                  Int64(rowsByScope[scopeKey, default: []].count) == receipt.cardinality,
                   scope.checksum == receipt.checksum,
                   scope.localChecksum == receipt.checksum else {
                 throw SeedInstallationError.invalidState
             }
             let computed = try PullProcessor.recomputeScopeChecksum(
                 db: db,
-                scopeID: scopeID,
+                scopeID: scope.scopeID,
                 schemaHash: schema.reference.hash,
                 tablesByName: tablesByName
             )
@@ -428,12 +428,12 @@ private enum SeedDatabaseValidator {
     private static func loadSeedReceipts(
         _ db: GRDB.Database,
         schema: SchemaRef
-    ) throws -> [String: SeedReceipt] {
+    ) throws -> [ByteExactStringKey: SeedReceipt] {
         let rows = try Row.fetchAll(
             db,
             sql: "SELECT scope_id, receipt, schema_version, schema_hash, cardinality, checksum FROM _synchro_seed_receipts"
         )
-        var receipts: [String: SeedReceipt] = [:]
+        var receipts: [ByteExactStringKey: SeedReceipt] = [:]
         for row in rows {
             guard let scopeID: String = row["scope_id"],
                   !scopeID.isEmpty,
@@ -449,6 +449,7 @@ private enum SeedDatabaseValidator {
                 throw SeedInstallationError.invalidState
             }
             let checksum = try decodeChecksum(checksumJSON)
+            let key = ByteExactStringKey(scopeID)
             guard receipts.updateValue(
                 SeedReceipt(
                     scopeID: scopeID,
@@ -456,7 +457,7 @@ private enum SeedDatabaseValidator {
                     cardinality: cardinality,
                     checksum: checksum
                 ),
-                forKey: scopeID
+                forKey: key
             ) == nil else {
                 throw SeedInstallationError.invalidState
             }
@@ -464,12 +465,12 @@ private enum SeedDatabaseValidator {
         return receipts
     }
 
-    private static func loadSeedScopes(_ db: GRDB.Database) throws -> [String: SeedScope] {
+    private static func loadSeedScopes(_ db: GRDB.Database) throws -> [ByteExactStringKey: SeedScope] {
         let rows = try Row.fetchAll(
             db,
             sql: "SELECT scope_id, cursor, checksum, generation, local_checksum FROM _synchro_scopes"
         )
-        var scopes: [String: SeedScope] = [:]
+        var scopes: [ByteExactStringKey: SeedScope] = [:]
         for row in rows {
             let cursor: String? = row["cursor"]
             guard let scopeID: String = row["scope_id"],
@@ -483,13 +484,14 @@ private enum SeedDatabaseValidator {
             }
             let checksum = try decodeChecksum(checksumJSON)
             let localChecksum = try decodeChecksum(localChecksumJSON)
+            let key = ByteExactStringKey(scopeID)
             guard scopes.updateValue(
                 SeedScope(
                     scopeID: scopeID,
                     checksum: checksum,
                     localChecksum: localChecksum
                 ),
-                forKey: scopeID
+                forKey: key
             ) == nil else {
                 throw SeedInstallationError.invalidState
             }
@@ -529,7 +531,7 @@ private enum SeedDatabaseValidator {
 
     private static func loadScopeRows(
         _ db: GRDB.Database,
-        scopes: [String: SeedScope],
+        scopes: [ByteExactStringKey: SeedScope],
         versions: [SeedRowKey: SeedRowVersion],
         tablesByName: [String: LocalSchemaTable]
     ) throws -> [SeedScopeRow] {
@@ -541,7 +543,7 @@ private enum SeedDatabaseValidator {
         var seen = Set<SeedScopeRowKey>()
         for row in rows {
             guard let scopeID: String = row["scope_id"],
-                  scopes[scopeID] != nil,
+                  scopes[ByteExactStringKey(scopeID)] != nil,
                   let tableName: String = row["table_name"],
                   tablesByName[tableName] != nil,
                   let recordID: String = row["record_id"],

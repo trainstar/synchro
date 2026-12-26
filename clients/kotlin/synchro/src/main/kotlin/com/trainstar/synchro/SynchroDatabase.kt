@@ -798,14 +798,14 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
 
     private fun migrateCaptureTriggers(db: SQLiteDatabase) {
         createCaptureContextTables(db)
-        val existingTriggers = mutableListOf<String>()
+        val existingTriggerTables = linkedSetOf<String>()
         db.rawQuery(
-            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_synchro_cdc_%'",
+            "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_synchro_cdc_%'",
             null,
-        ).use { cursor -> while (cursor.moveToNext()) existingTriggers += cursor.getString(0) }
+        ).use { cursor -> while (cursor.moveToNext()) existingTriggerTables += SQLiteHelpers.canonicalIdentifier(cursor.getString(0)) }
 
         if (!hasTable(db, "_synchro_meta")) {
-            if (existingTriggers.isNotEmpty()) {
+            if (existingTriggerTables.isNotEmpty()) {
                 throw SynchroError.InvalidResponse("existing capture triggers require _synchro_meta during migration")
             }
             return
@@ -813,7 +813,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         val schemaVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
         val schemaHash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH).orEmpty()
         if (schemaVersion <= 0 || schemaHash.isEmpty()) {
-            if (existingTriggers.isNotEmpty()) {
+            if (existingTriggerTables.isNotEmpty()) {
                 throw SynchroError.InvalidResponse("existing capture triggers require verified schema version and hash during migration")
             }
             return
@@ -824,6 +824,10 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
             Json { ignoreUnknownKeys = true }.decodeFromString<List<LocalSchemaTable>>(encoded)
         } catch (_: IllegalArgumentException) {
             throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
+        }
+        val manifestTables = tables.map { SQLiteHelpers.canonicalIdentifier(it.tableName) }.toSet()
+        if (!manifestTables.containsAll(existingTriggerTables)) {
+            throw SynchroError.InvalidResponse("local schema metadata does not cover all existing capture triggers")
         }
         createSchemaArchiveTable(db)
         dropCaptureTriggers(db)
@@ -1336,10 +1340,19 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         var cancelled = false
 
         fun drainDeliveries() {
+            var released = false
             try {
                 while (true) {
                     val rows = query(sql, params)
-                    val stillActive = synchronized(stateLock) { !cancelled }
+                    val stillActive = synchronized(stateLock) {
+                        if (cancelled) {
+                            delivering = false
+                            released = true
+                            false
+                        } else {
+                            true
+                        }
+                    }
                     if (!stillActive) return
                     callback(rows)
                     val shouldContinue = synchronized(stateLock) {
@@ -1348,14 +1361,17 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                             true
                         } else {
                             delivering = false
+                            released = true
                             false
                         }
                     }
                     if (!shouldContinue) return
                 }
             } finally {
-                synchronized(stateLock) {
-                    delivering = false
+                if (!released) {
+                    synchronized(stateLock) {
+                        delivering = false
+                    }
                 }
             }
         }

@@ -237,6 +237,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                         ) {
                             throw SynchroError.InvalidResponse("corrupt mutation ledger null value for field $fieldID")
                         }
+                        validateNullableFieldInRetainedSchema(db, mutationID, fieldID)
                         integerValue = null
                         realValue = null
                         textValue = null
@@ -338,6 +339,38 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             }
         }
         return values
+    }
+
+    private fun validateNullableFieldInRetainedSchema(
+        db: SQLiteDatabase,
+        mutationID: String,
+        fieldID: String,
+    ) {
+        val (tableID, version, hash) = db.rawQuery(
+            "SELECT table_id, authored_schema_version, authored_schema_hash FROM _synchro_pending_changes WHERE mutation_id = ?",
+            arrayOf(mutationID),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return
+            Triple(cursor.getString(0), cursor.getLong(1), cursor.getString(2))
+        }
+        if (version <= 0L || hash.isEmpty()) return
+        val manifestJSON = db.rawQuery(
+            "SELECT manifest_json FROM _synchro_schema_archives WHERE schema_version = ? AND schema_hash = ?",
+            arrayOf(version.toString(), hash),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: return
+        val tables = try {
+            kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                .decodeFromString<List<LocalSchemaTable>>(manifestJSON)
+        } catch (_: Exception) {
+            return
+        }
+        val table = tables.firstOrNull { it.tableID == tableID } ?: return
+        val column = table.columns.firstOrNull { it.fieldID == fieldID } ?: return
+        if (column.isPrimaryKey || !column.nullable) {
+            throw SynchroError.InvalidResponse("corrupt mutation ledger null value for required field $fieldID")
+        }
     }
 
     /**
@@ -462,16 +495,23 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
 
             val schemaVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
             val encodedSchema = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
-            val storedTablesByID = when {
+            val decodedTables = when {
                 encodedSchema != null -> try {
                     kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
                         .decodeFromString<List<LocalSchemaTable>>(encodedSchema)
-                        .associateBy { it.tableID }
                 } catch (_: Exception) {
                     throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
                 }
                 schemaVersion > 0L -> throw SynchroError.InvalidResponse("verified local schema metadata is missing")
-                else -> emptyMap()
+                else -> throw SynchroError.InvalidResponse("verified local schema metadata is missing")
+            }
+            val storedTablesByID = linkedMapOf<String, LocalSchemaTable>()
+            val installedPhysicalTables = linkedSetOf<String>()
+            for (table in decodedTables) {
+                if (storedTablesByID.put(table.tableID, table) != null) {
+                    throw SynchroError.InvalidResponse("installed schema contains duplicate logical table ID ${table.tableID}")
+                }
+                installedPhysicalTables += SQLiteHelpers.canonicalIdentifier(table.tableName)
             }
 
             data class AffectedRowInfo(
@@ -511,8 +551,10 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                     val pkColumn = table.columns.singleOrNull { it.fieldID == info.pkFieldID }
                     if (table.primaryKeyFieldID != info.pkFieldID ||
                         pkColumn == null ||
+                        !pkColumn.isPrimaryKey ||
                         pkColumn.logicalType != info.pkLogicalType ||
-                        table.primaryKey.size != 1
+                        table.primaryKey.size != 1 ||
+                        pkColumn.name != table.primaryKey.single()
                     ) {
                         throw SynchroError.InvalidResponse("installed schema primary key does not match blocked mutation identity")
                     }
@@ -537,18 +579,25 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 )
             }
 
-            for ((key, info) in affectedRows) {
-                val tableNames = linkedSetOf<String>().apply {
-                    addAll(info.legacyTableNames)
-                    resolvedTables[key]?.let { add(it.tableName) }
+            fun safeTableNamesFor(info: AffectedRowInfo, installedTable: LocalSchemaTable?): Set<String> =
+                if (installedTable != null) {
+                    linkedSetOf(installedTable.tableName)
+                } else {
+                    info.legacyTableNames.filterTo(linkedSetOf()) { legacyName ->
+                        SQLiteHelpers.canonicalIdentifier(legacyName) !in installedPhysicalTables
+                    }
                 }
-                for (tableName in tableNames) {
+
+            for ((key, info) in affectedRows) {
+                val installedTable = resolvedTables[key]
+                for (tableName in safeTableNamesFor(info, installedTable)) {
                     db.execSQL(
                         """
                         UPDATE _synchro_pending_changes
                         SET discarded_by_resolution_id = ?,
                             updated_at = ?
-                        WHERE table_name = ?
+                        WHERE table_id = ?
+                          AND table_name = ?
                           AND record_id = ?
                           AND local_order < ?
                           AND lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
@@ -562,7 +611,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                                 )
                           )
                         """.trimIndent(),
-                        arrayOf<Any>(resolutionID, now, tableName, info.recordID, info.maxOrder),
+                        arrayOf<Any>(resolutionID, now, info.tableID, tableName, info.recordID, info.maxOrder),
                     )
                 }
             }
@@ -588,25 +637,37 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 )
             }
 
+            fun hasLaterAuthoritativeOutcome(tableName: String, recordID: String, afterOrder: Long): Boolean =
+                db.rawQuery(
+                    """
+                    SELECT 1
+                    FROM _synchro_pending_changes
+                    WHERE table_name = ?
+                      AND record_id = ?
+                      AND local_order > ?
+                      AND lifecycle_state IN ('accepted', 'conflict')
+                    LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(tableName, recordID, afterOrder.toString()),
+                ).use { it.moveToFirst() }
+
             val invalidatedScopes = linkedSetOf<String>()
             for ((key, info) in affectedRows) {
                 val installedTable = resolvedTables[key]
-                val lookupTableNames = linkedSetOf<String>().apply {
-                    addAll(info.legacyTableNames)
-                    if (installedTable != null) add(installedTable.tableName)
-                }
-                for (tableName in lookupTableNames) {
+                val safeTables = safeTableNamesFor(info, installedTable)
+                if (installedTable != null) {
+                    val physicalTable = installedTable.tableName
+                    if (hasLaterAuthoritativeOutcome(physicalTable, info.recordID, info.maxOrder)) {
+                        continue
+                    }
                     db.rawQuery(
                         "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
-                        arrayOf(tableName, info.recordID),
+                        arrayOf(physicalTable, info.recordID),
                     ).use { cursor ->
                         while (cursor.moveToNext()) {
                             invalidatedScopes += cursor.getString(0)
                         }
                     }
-                }
-                if (installedTable != null) {
-                    val physicalTable = installedTable.tableName
                     val pkCol = installedTable.primaryKey.single()
                     if (!isApplicationRowProtected(db, physicalTable, info.recordID)) {
                         val quotedTable = SQLiteHelpers.quoteIdentifier(physicalTable)
@@ -630,7 +691,18 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                         }
                     }
                 } else {
-                    for (tableName in info.legacyTableNames) {
+                    for (tableName in safeTables) {
+                        if (hasLaterAuthoritativeOutcome(tableName, info.recordID, info.maxOrder)) {
+                            continue
+                        }
+                        db.rawQuery(
+                            "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
+                            arrayOf(tableName, info.recordID),
+                        ).use { cursor ->
+                            while (cursor.moveToNext()) {
+                                invalidatedScopes += cursor.getString(0)
+                            }
+                        }
                         if (!isApplicationRowProtected(db, tableName, info.recordID) &&
                             !SynchroMeta.hasScopeRows(db, tableName, info.recordID)
                         ) {

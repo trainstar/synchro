@@ -450,19 +450,22 @@ internal class SyncEngine(
             if (!currentCoroutineContext().isActive) return
             if (!scheduledWork.shouldRun) continue
             val backoff = scheduledWork.backoff
-            if (backoff != null) {
+            val effectiveBackoff = if (backoff != null) {
                 awaitBackoffDeadline(backoff)
                 if (!currentCoroutineContext().isActive) return
+                revalidateBackoffAfterSleep(backoff)
+            } else {
+                null
             }
             if (!isApplicationForeground()) continue
             try {
-                if (backoff == null) {
+                if (effectiveBackoff == null) {
                     runSyncCycleWithRetry()
                 } else {
                     runSyncCycleWithRetry(
-                        initialBackoff = backoff,
+                        initialBackoff = effectiveBackoff,
                         recoverStoredBackoff = false,
-                        requiredStoredBackoff = backoff,
+                        requiredStoredBackoff = effectiveBackoff,
                     )
                 }
             } catch (e: CancellationException) {
@@ -540,10 +543,11 @@ internal class SyncEngine(
                             gateResolved = true
                         }
                         awaitBackoffDeadline(recovered)
-                        if (recovered.resumeState == RetryOperation.CONNECTING) {
-                            replayConnectBackoff = recovered
-                        } else {
-                            replayCycleBackoff = recovered
+                        val active = revalidateBackoffAfterSleep(recovered)
+                        if (active?.resumeState == RetryOperation.CONNECTING) {
+                            replayConnectBackoff = active
+                        } else if (active != null) {
+                            replayCycleBackoff = active
                         }
                     }
                 }
@@ -592,11 +596,12 @@ internal class SyncEngine(
                     gateResolved = true
                 }
                 awaitBackoffDeadline(backoff)
-                if (backoff.resumeState == RetryOperation.CONNECTING) {
+                val active = revalidateBackoffAfterSleep(backoff)
+                if (active?.resumeState == RetryOperation.CONNECTING) {
                     connected = false
-                    replayConnectBackoff = backoff
-                } else {
-                    replayCycleBackoff = backoff
+                    replayConnectBackoff = active
+                } else if (active != null) {
+                    replayCycleBackoff = active
                 }
             } catch (e: Exception) {
                 handleSyncError(e)
@@ -628,7 +633,7 @@ internal class SyncEngine(
             if (requiredStoredBackoff != null && storedBackoff != requiredStoredBackoff) {
                 return@withLock
             }
-            val backoff = when {
+            var backoff = when {
                 initialBackoff != null -> storedBackoff
                 recoverStoredBackoff -> storedBackoff
                 else -> null
@@ -636,6 +641,7 @@ internal class SyncEngine(
             if (backoff != null && backoff != initialBackoff) {
                 awaitBackoffDeadline(backoff)
                 ensureLifecycleActive()
+                backoff = revalidateBackoffAfterSleep(backoff)
             }
             runSingleSyncCycleWithRetry(backoff, retryWakeupGeneration)
         }
@@ -681,7 +687,7 @@ internal class SyncEngine(
                 }
                 awaitBackoffDeadline(persistedBackoff)
                 ensureLifecycleActive()
-                backoff = persistedBackoff
+                backoff = revalidateBackoffAfterSleep(persistedBackoff)
             } catch (e: Exception) {
                 handleSyncError(e)
                 throw e
@@ -1096,11 +1102,13 @@ internal class SyncEngine(
     }
 
     private suspend fun reconcileRevokedScopeDuringRebuild(scopeId: String): Boolean {
-        val (currentScopeSetVersion, scopes) = database.readTransaction { db ->
-            SynchroMeta.getInt64(db, MetaKey.SCOPE_SET_VERSION) to
-                SynchroMeta.getAllScopes(db).associate { scope ->
-                    scope.scopeID to ScopeCursorRef(cursor = scope.cursor)
-                }
+        val (currentScopeSetVersion, scopes, scopeGenerations) = database.readTransaction { db ->
+            val all = SynchroMeta.getAllScopes(db)
+            Triple(
+                SynchroMeta.getInt64(db, MetaKey.SCOPE_SET_VERSION),
+                all.associate { scope -> scope.scopeID to ScopeCursorRef(cursor = scope.cursor) },
+                all.associate { scope -> scope.scopeID to scope.generation },
+            )
         }
         if (scopeId !in scopes) {
             return true
@@ -1126,6 +1134,7 @@ internal class SyncEngine(
             scopeSetVersion = response.scopeSetVersion,
             rebuildScopes = response.rebuild.toSet(),
             requestJSON = requestJSON,
+            expectedScopeGenerations = scopeGenerations,
         )
         return database.readTransaction { db ->
             SynchroMeta.getScope(db, scopeId) == null
@@ -1496,6 +1505,11 @@ internal class SyncEngine(
             }
             retryWakeups?.trySend(RetryWakeup(generation, backoff))
         }
+    }
+
+    private fun revalidateBackoffAfterSleep(record: DurableBackoffRecord): DurableBackoffRecord? {
+        val current = DurableBackoffStore.load(database)
+        return if (current == record) current else null
     }
 
     private suspend fun awaitBackoffDeadline(record: DurableBackoffRecord) {

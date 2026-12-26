@@ -411,7 +411,7 @@ final class PullProcessor: @unchecked Sendable {
         responseBody: Data,
         syncedTables: [LocalSchemaTable]
     ) throws -> LocalRebuildAttempt {
-        let tableMap = Dictionary(uniqueKeysWithValues: syncedTables.map { ($0.tableID, $0) })
+        let tableMap = Dictionary(uniqueKeysWithValues: syncedTables.map { (ByteExactStringKey($0.tableID), $0) })
         let tablesByName = Dictionary(uniqueKeysWithValues: syncedTables.map { ($0.tableName, $0) })
         try response.validate(for: request)
         if !response.hasMore {
@@ -455,8 +455,14 @@ final class PullProcessor: @unchecked Sendable {
                 return currentAttempt
             }
 
-            guard let currentAttempt = try SynchroMeta.getRebuildAttempt(db, scopeID: attempt.scopeID),
-                  currentAttempt == attempt else {
+            let currentAttempt = try SynchroMeta.getRebuildAttempt(db, scopeID: attempt.scopeID)
+            guard let currentAttempt, currentAttempt == attempt else {
+                if currentAttempt == nil,
+                   let scopeState = try SynchroMeta.getScope(db, scopeID: attempt.scopeID),
+                   scopeState.cursor == nil,
+                   scopeState.generation > attempt.generation {
+                    throw RebuildRestartRequiredError(scopeID: attempt.scopeID)
+                }
                 throw SynchroError.invalidResponse(message: "rebuild attempt is no longer active")
             }
 
@@ -469,7 +475,7 @@ final class PullProcessor: @unchecked Sendable {
             )] = []
             pageRecords.reserveCapacity(response.records.count)
             for record in response.records {
-                guard let schema = tableMap[record.table] else {
+                guard let schema = tableMap[ByteExactStringKey(record.table)] else {
                     throw SynchroError.invalidResponse(message: "unknown logical table \(record.table)")
                 }
                 let recordID = try scopeRecordID(pk: record.pk, schema: schema)

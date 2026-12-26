@@ -425,7 +425,14 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                 return@writeSyncLockedTransaction currentAttempt
             }
 
-            if (SynchroMeta.getRebuildAttempt(db, attempt.scopeID) != attempt) {
+            val currentAttempt = SynchroMeta.getRebuildAttempt(db, attempt.scopeID)
+            if (currentAttempt != attempt) {
+                val scopeState = SynchroMeta.getScope(db, attempt.scopeID)
+                if (currentAttempt == null && scopeState != null &&
+                    scopeState.cursor == null && scopeState.generation > attempt.generation
+                ) {
+                    throw RebuildRestartRequiredException(attempt.scopeID)
+                }
                 throw SynchroError.InvalidResponse("rebuild attempt is no longer active")
             }
 

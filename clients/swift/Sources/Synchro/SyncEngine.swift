@@ -466,17 +466,22 @@ final class SyncEngine: @unchecked Sendable {
                 if let backoff {
                     try await sleep(until: backoff.nextRetryAtMS)
                     try ensureLifecycleActive(generation)
-                    let resumeStatus = syncStatus(for: backoff.resumeState)
-                    let currentStatus = getSyncStatus()
-                    if currentStatus == .backoff {
-                        try transition(to: resumeStatus, lifecycleGeneration: generation)
-                    } else if currentStatus != resumeStatus {
-                        throw SynchroError.invalidStateTransition(from: currentStatus, to: resumeStatus)
+                    let currentBackoff = try loadPersistedBackoff()
+                    if currentBackoff == backoff {
+                        let resumeStatus = syncStatus(for: backoff.resumeState)
+                        let currentStatus = getSyncStatus()
+                        if currentStatus == .backoff {
+                            try transition(to: resumeStatus, lifecycleGeneration: generation)
+                        } else if currentStatus != resumeStatus {
+                            throw SynchroError.invalidStateTransition(from: currentStatus, to: resumeStatus)
+                        }
+                        try await runSerializedSyncCyclePersistingBackoff(
+                            resuming: backoff,
+                            lifecycleGeneration: generation
+                        )
+                    } else {
+                        try await runSerializedSyncCyclePersistingBackoff(lifecycleGeneration: generation)
                     }
-                    try await runSerializedSyncCyclePersistingBackoff(
-                        resuming: backoff,
-                        lifecycleGeneration: generation
-                    )
                     continue
                 }
 
@@ -545,10 +550,13 @@ final class SyncEngine: @unchecked Sendable {
                     gateResolved = true
                 }
                 try await sleep(until: recoveredBackoff.nextRetryAtMS)
-                if recoveredBackoff.resumeState == .connecting {
-                    replayConnectBackoff = recoveredBackoff
-                } else {
-                    replayCycleBackoff = recoveredBackoff
+                let currentRecovered = try loadPersistedBackoff()
+                if currentRecovered == recoveredBackoff {
+                    if recoveredBackoff.resumeState == .connecting {
+                        replayConnectBackoff = recoveredBackoff
+                    } else {
+                        replayCycleBackoff = recoveredBackoff
+                    }
                 }
             }
             try transition(to: .connecting, lifecycleGeneration: generation)
@@ -627,15 +635,23 @@ final class SyncEngine: @unchecked Sendable {
                         gateResolved = true
                     }
                     try await sleep(until: backoff.nextRetryAtMS)
-                    try transition(
-                        to: syncStatus(for: backoff.resumeState),
-                        lifecycleGeneration: generation
-                    )
-                    if backoff.resumeState == .connecting {
-                        connected = false
-                        replayConnectBackoff = backoff
+                    let currentBackoff = try loadPersistedBackoff()
+                    if currentBackoff == backoff {
+                        try transition(
+                            to: syncStatus(for: backoff.resumeState),
+                            lifecycleGeneration: generation
+                        )
+                        if backoff.resumeState == .connecting {
+                            connected = false
+                            replayConnectBackoff = backoff
+                        } else {
+                            replayCycleBackoff = backoff
+                        }
                     } else {
-                        replayCycleBackoff = backoff
+                        try transition(
+                            to: connected ? .pushing : .connecting,
+                            lifecycleGeneration: generation
+                        )
                     }
                 } catch {
                     if !Task.isCancelled {
@@ -1307,14 +1323,18 @@ final class SyncEngine: @unchecked Sendable {
     }
 
     private func reconcileRevokedScopeDuringRebuild(scopeID: String) async throws -> Bool {
-        let localState = try database.readTransaction { db in
-            (
+        let localState: (scopeSetVersion: Int64, scopes: [String: ScopeCursorRef], scopeGenerations: [String: Int64]) = try database.readTransaction { db in
+            let all = try SynchroMeta.getAllScopes(db)
+            var refs: [String: ScopeCursorRef] = [:]
+            var gens: [String: Int64] = [:]
+            for scope in all {
+                refs[scope.scopeID] = ScopeCursorRef(cursor: scope.cursor)
+                gens[scope.scopeID] = scope.generation
+            }
+            return (
                 scopeSetVersion: try SynchroMeta.getInt64(db, key: .scopeSetVersion),
-                scopes: Dictionary(
-                    uniqueKeysWithValues: try SynchroMeta.getAllScopes(db).map { scope in
-                        (scope.scopeID, ScopeCursorRef(cursor: scope.cursor))
-                    }
-                )
+                scopes: refs,
+                scopeGenerations: gens
             )
         }
         guard localState.scopes[scopeID] != nil else {
@@ -1344,7 +1364,8 @@ final class SyncEngine: @unchecked Sendable {
             scopeUpdates: response.scopeUpdates,
             scopeSetVersion: response.scopeSetVersion,
             rebuildScopes: Set(response.rebuild),
-            completedPullRequestJSON: requestJSON
+            completedPullRequestJSON: requestJSON,
+            expectedScopeGenerations: localState.scopeGenerations
         )
         return try database.readTransaction { db in
             try SynchroMeta.getScope(db, scopeID: scopeID) == nil

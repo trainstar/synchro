@@ -575,6 +575,36 @@ class AuthoredCaptureTests {
                     expectedScopeGenerations = preDiscardGenerations,
                 )
                 assertNull(db.readTransaction { SynchroMeta.getScope(it, "scope:main")?.cursor })
+
+                // Discarding an older exceeds_push_limit mutation after a newer accepted replacement
+                // must preserve the newer authoritative row and version metadata.
+                db.writeSyncLockedTransaction { conn ->
+                    conn.execSQL(
+                        "INSERT INTO authored_rows (id, body, updated_at) VALUES ('r-replaced', 'authoritative-v2', '2026-01-01T00:00:05.000000Z')",
+                    )
+                    SynchroMeta.upsertRowVersion(conn, "authored_rows", "r-replaced", "v2", null)
+                    conn.execSQL(
+                        """
+                        INSERT INTO _synchro_pending_changes (
+                            mutation_id, table_id, table_name, record_id, pk_field_id, pk_logical_type,
+                            operation, authored_schema_version, authored_schema_hash, base_version,
+                            client_version, lifecycle_state, source_kind, depends_on_mutation_id,
+                            atomic_group_id, created_at, updated_at
+                        ) VALUES
+                            ('m-old-over', 'table-authored-rows', 'authored_rows', 'r-replaced', 'field-id', 'string', 'update', 1, '$PROTOCOL_TEST_SCHEMA_HASH', 'v1', '2026-01-01T00:00:04.000000Z', 'exceeds_push_limit', 'capture', NULL, NULL, '2026-01-01T00:00:04.000000Z', '2026-01-01T00:00:04.000000Z'),
+                            ('m-new-acc', 'table-authored-rows', 'authored_rows', 'r-replaced', 'field-id', 'string', 'update', 1, '$PROTOCOL_TEST_SCHEMA_HASH', 'v1', '2026-01-01T00:00:05.000000Z', 'accepted', 'capture', NULL, NULL, '2026-01-01T00:00:05.000000Z', '2026-01-01T00:00:05.000000Z')
+                        """.trimIndent(),
+                    )
+                }
+                client.discardBlockedMutations(listOf("m-old-over"))
+                assertEquals(
+                    "authoritative-v2",
+                    client.queryOne("SELECT body FROM authored_rows WHERE id = 'r-replaced'")?.get("body"),
+                )
+                assertEquals(
+                    "v2",
+                    db.readTransaction { SynchroMeta.getRowVersion(it, "authored_rows", "r-replaced") },
+                )
             } finally {
                 db.close()
             }

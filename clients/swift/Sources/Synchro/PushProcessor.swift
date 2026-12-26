@@ -785,7 +785,8 @@ final class PushProcessor: @unchecked Sendable {
                 mutationID: outcome.mutationID,
                 sentPending: sentPending
             )
-            guard let outcomeTable = outcomeTableMap[outcome.table] else {
+            guard let outcomeTable = outcomeTableMap[outcome.table],
+                  utf8BytesEqual(outcomeTable.tableID, outcome.table) else {
                 throw SynchroError.invalidResponse(message: "unknown logical table \(outcome.table)")
             }
             let recordID = try validateOutcomeIdentity(
@@ -794,9 +795,15 @@ final class PushProcessor: @unchecked Sendable {
                 pk: outcome.pk,
                 fallbackSchema: outcomeTable
             )
-            let currentTable = source.flatMap {
-                self.currentTable(for: $0, tablesByID: currentTableMap)
-            } ?? currentTableMap[outcome.table]
+            let currentTable: LocalSchemaTable?
+            if let source {
+                currentTable = self.currentTable(for: source, tablesByID: currentTableMap)
+            } else if let candidate = currentTableMap[outcome.table],
+                      utf8BytesEqual(candidate.tableID, outcome.table) {
+                currentTable = candidate
+            } else {
+                currentTable = nil
+            }
             let later = try source.map { try changeTracker.laterUnresolved(db, after: $0) } ?? []
             let successors = try source.map {
                 try changeTracker.successors(db, predecessorID: $0.mutationID)
@@ -957,7 +964,8 @@ final class PushProcessor: @unchecked Sendable {
                 mutationID: outcome.mutationID,
                 sentPending: sentPending
             )
-            guard let outcomeTable = outcomeTableMap[outcome.table] else {
+            guard let outcomeTable = outcomeTableMap[outcome.table],
+                  utf8BytesEqual(outcomeTable.tableID, outcome.table) else {
                 throw SynchroError.invalidResponse(message: "unknown logical table \(outcome.table)")
             }
             let recordID = try validateOutcomeIdentity(
@@ -966,9 +974,15 @@ final class PushProcessor: @unchecked Sendable {
                 pk: outcome.pk,
                 fallbackSchema: outcomeTable
             )
-            let currentTable = source.flatMap {
-                self.currentTable(for: $0, tablesByID: currentTableMap)
-            } ?? currentTableMap[outcome.table]
+            let currentTable: LocalSchemaTable?
+            if let source {
+                currentTable = self.currentTable(for: source, tablesByID: currentTableMap)
+            } else if let candidate = currentTableMap[outcome.table],
+                      utf8BytesEqual(candidate.tableID, outcome.table) {
+                currentTable = candidate
+            } else {
+                currentTable = nil
+            }
             let later = try source.map { try changeTracker.laterUnresolved(db, after: $0) } ?? []
             let rejectedJSON: String
             if let exactJSON = outcomeJSONByID[outcome.mutationID] {
@@ -1152,7 +1166,7 @@ final class PushProcessor: @unchecked Sendable {
             if sealedSchema == schema, let sealedTables, sealedTables != cached {
                 throw SynchroError.invalidResponse(message: "historical schema binding is inconsistent")
             }
-            guard let table = cached.first(where: { $0.tableID == tableID }) else {
+            guard let table = cached.first(where: { utf8BytesEqual($0.tableID, tableID) }) else {
                 throw SynchroError.invalidResponse(message: "outcome schema lacks its logical table")
             }
             return table
@@ -1202,7 +1216,7 @@ final class PushProcessor: @unchecked Sendable {
         guard candidates.dropFirst().allSatisfy({ $0 == tables }) else {
             throw SynchroError.invalidResponse(message: "historical schema binding is inconsistent")
         }
-        guard let table = tables.first(where: { $0.tableID == tableID }) else {
+        guard let table = tables.first(where: { utf8BytesEqual($0.tableID, tableID) }) else {
             throw SynchroError.invalidResponse(message: "outcome schema lacks its logical table")
         }
         cache[key] = tables
@@ -1333,17 +1347,19 @@ final class PushProcessor: @unchecked Sendable {
             return nil
         }
 
-        let historicalByID = Dictionary(uniqueKeysWithValues: historical.columns.map { ($0.fieldID, $0) })
+        let historicalByID = Dictionary(uniqueKeysWithValues: historical.columns.map { (ByteExactStringKey($0.fieldID), $0) })
+        let rowByID = Dictionary(uniqueKeysWithValues: row.map { (ByteExactStringKey($0.key), $0.value) })
         var values: [(column: LocalSchemaColumn, value: AnyCodable)] = []
         for column in current.columns {
-            guard let historicalColumn = historicalByID[column.fieldID] else { continue }
-            guard historicalColumn.logicalType == column.logicalType,
-                  let value = row[column.fieldID] else {
+            let fieldKey = ByteExactStringKey(column.fieldID)
+            guard let historicalColumn = historicalByID[fieldKey] else { continue }
+            guard utf8BytesEqual(historicalColumn.logicalType, column.logicalType),
+                  let value = rowByID[fieldKey] else {
                 return nil
             }
             values.append((column, value))
         }
-        guard values.contains(where: { $0.column.fieldID == current.primaryKeyFieldID }) else {
+        guard values.contains(where: { utf8BytesEqual($0.column.fieldID, current.primaryKeyFieldID) }) else {
             return nil
         }
         return AuthoritativeProjection(currentTable: current, values: values)
