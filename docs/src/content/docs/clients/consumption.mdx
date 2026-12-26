@@ -159,6 +159,23 @@ func openNotesClient(
 }
 ```
 
+### Swift AsyncSequence observation
+
+Use `watchStream` and `statusStream` to consume reactive query snapshots and sync status updates with Swift structured concurrency (`.bufferingNewest(1)`):
+
+```swift
+for await rows in client.watchStream(
+    "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
+    tables: ["notes"]
+) {
+    // Render updated note rows.
+}
+
+for await status in client.statusStream() {
+    // React to sync status transitions.
+}
+```
+
 The application obtains `accessToken` from its identity provider. Do not put a
 JWT in source code. Pass `http://127.0.0.1:8091` as `serverURL` only for the
 local tutorial adapter. When the application exits, call
@@ -314,6 +331,23 @@ return before the application calls `start`, `stop`, `retry`, `resetSchema`,
 To stop or close from a callback, launch the call on another coroutine and let
 the callback return.
 
+### Kotlin Flow observation
+
+`kotlinx-coroutines-core` is exposed as an `api` dependency of `fit.trainstar:synchro`. Use `watchFlow` and `statusFlow` to observe local SQLite queries and sync status as cold, conflated Kotlin `Flow`s:
+
+```kotlin
+client.watchFlow(
+    sql = "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
+    tables = listOf("notes"),
+).collect { rows ->
+    // Render updated note rows.
+}
+
+client.statusFlow().collect { status ->
+    // React to sync status transitions.
+}
+```
+
 ## React Native
 
 Install the published package after Synchro `0.4.0-rc.5` is available:
@@ -354,6 +388,24 @@ node node_modules/@trainstar/synchro-react-native/tooling-patches/apply.cjs bob
 This uses Bob's installed literal removal for its resolved outputs and
 TypeScript build-info paths. It rejects the project directory and paths outside
 the project before removal.
+
+### Expo development builds
+
+Synchro includes a native SQLite and sync engine module, so **Expo development builds** (`npx expo prebuild` / `eas build --profile development`) are supported and **Expo Go is not supported**.
+
+Add the `@trainstar/synchro-react-native` config plugin in `app.json` or `app.config.js`:
+
+```json
+{
+  "expo": {
+    "plugins": [
+      "@trainstar/synchro-react-native"
+    ]
+  }
+}
+```
+
+Then run `npx expo prebuild` to configure the iOS Podfile automatically (Android autolinks directly via Gradle).
 
 ### React Native iOS Podfile requirements
 
