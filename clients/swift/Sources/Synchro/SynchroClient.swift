@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @preconcurrency import GRDB
 
@@ -203,12 +204,13 @@ public final class SynchroClient: @unchecked Sendable {
                 Row.fetchOne(db, sql: "SELECT 1 FROM _synchro_seed_receipts LIMIT 1") != nil
 
             let configuredAccount = config.accountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let configuredAccountBinding = configuredAccount.map(accountBindingDigest)
             let existingAccount = try SynchroMeta.get(db, key: .accountID)
             let normalizedServer = canonicalServerIdentity(config.serverURL)
             let existingServer = try SynchroMeta.get(db, key: .serverIdentity)
 
-            if let configuredAccount {
-                if let existingAccount, existingAccount != configuredAccount {
+            if let configuredAccountBinding {
+                if let existingAccount, existingAccount != configuredAccountBinding {
                     throw SynchroError.invalidResponse(message: "database is bound to a different account")
                 }
                 if let existingServer, existingServer != normalizedServer {
@@ -224,7 +226,7 @@ public final class SynchroClient: @unchecked Sendable {
                             message: "existing populated database lacks an account binding"
                         )
                     }
-                    try SynchroMeta.set(db, key: .accountID, value: configuredAccount)
+                    try SynchroMeta.set(db, key: .accountID, value: configuredAccountBinding)
                 }
                 if existingServer == nil {
                     try SynchroMeta.set(db, key: .serverIdentity, value: normalizedServer)
@@ -233,6 +235,13 @@ public final class SynchroClient: @unchecked Sendable {
                 throw SynchroError.invalidResponse(message: "database requires an account binding")
             }
         }
+    }
+
+    private static func accountBindingDigest(_ accountID: String) -> String {
+        var preimage = Data("synchro:v1:account-binding\0".utf8)
+        preimage.append(Data(accountID.utf8))
+        let digest = SHA256.hash(data: preimage)
+        return "sha256:" + Integrity.hexString(digest)
     }
 
     private static func hasAnyUserApplicationRows(_ db: GRDB.Database) throws -> Bool {

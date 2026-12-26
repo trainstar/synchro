@@ -23,6 +23,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import java.security.MessageDigest
 
 class SynchroClient(private val config: SynchroConfig, context: Context) {
     init {
@@ -1102,12 +1103,13 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
                     }
 
                     val configuredAccount = config.accountID?.trim()
+                    val configuredAccountBinding = configuredAccount?.let { accountBindingDigest(it) }
                     val existingAccount = SynchroMeta.get(db, MetaKey.ACCOUNT_ID)
                     val normalizedServer = canonicalServerIdentity(config.serverURL)
                     val existingServer = SynchroMeta.get(db, MetaKey.SERVER_IDENTITY)
 
-                    if (configuredAccount != null) {
-                        if (existingAccount != null && existingAccount != configuredAccount) {
+                    if (configuredAccountBinding != null) {
+                        if (existingAccount != null && existingAccount != configuredAccountBinding) {
                             throw SynchroError.InvalidResponse("database is bound to a different account")
                         }
                         if (existingServer != null && existingServer != normalizedServer) {
@@ -1124,7 +1126,7 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
                                     "existing populated database lacks an account binding"
                                 )
                             }
-                            SynchroMeta.set(db, MetaKey.ACCOUNT_ID, configuredAccount)
+                            SynchroMeta.set(db, MetaKey.ACCOUNT_ID, configuredAccountBinding)
                         }
                         if (existingServer == null) {
                             SynchroMeta.set(db, MetaKey.SERVER_IDENTITY, normalizedServer)
@@ -1142,6 +1144,14 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
                 }
                 throw error
             }
+        }
+
+        private fun accountBindingDigest(accountId: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update("synchro:v1:account-binding\u0000".toByteArray(Charsets.UTF_8))
+            digest.update(accountId.toByteArray(Charsets.UTF_8))
+            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            return "sha256:$hex"
         }
 
         private fun hasAnyUserApplicationRows(db: SQLiteDatabase): Boolean {
