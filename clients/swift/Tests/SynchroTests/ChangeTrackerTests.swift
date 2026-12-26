@@ -511,7 +511,11 @@ final class ChangeTrackerTests: XCTestCase {
                 sql: "INSERT INTO orders (id, ship_address, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 arguments: ["row-1", "stale", "u1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]
             )
-            try SynchroMeta.upsertScope(conn, scopeID: "orders:u1", cursor: "cursor-1", checksum: nil)
+            try conn.execute(
+                sql: "INSERT INTO orders (id, ship_address, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["row-keep", "keep", "u1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]
+            )
+            try SynchroMeta.upsertScope(conn, scopeID: "orders:u1", cursor: "cursor-1", checksum: nil, generation: 1, localChecksum: "")
             try SynchroMeta.upsertScopeRow(conn, scopeID: "orders:u1", tableName: "orders", recordID: "row-1", checksum: String(repeating: "a", count: 64), generation: 1)
             try conn.execute(
                 sql: """
@@ -520,11 +524,13 @@ final class ChangeTrackerTests: XCTestCase {
                         operation, authored_schema_version, authored_schema_hash, base_version, client_version,
                         lifecycle_state, source_kind, dependency_mutation_id, atomic_group_id, created_at, updated_at
                     ) VALUES
-                        ('m-rej', 'm-rej', 'table-orders', 'orders', 'row-1', 'field-id', 'string', 'update', 1, ?, 'v1', '2026-01-01T00:00:01.000000Z', 'rejected', 'capture', NULL, NULL, '2026-01-01T00:00:01.000000Z', '2026-01-01T00:00:01.000000Z'),
-                        ('m-blk-1', 'm-blk-1', 'table-orders', 'orders', 'row-1', 'field-id', 'string', 'update', 1, ?, NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', 'm-rej', 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z'),
-                        ('m-blk-2', 'm-blk-2', 'table-orders', 'orders', 'row-2', 'field-id', 'string', 'insert', 1, ?, NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', NULL, 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z')
+                        ('m-rej', 'm-rej', 'orders', 'orders', 'row-1', 'id', 'string', 'update', 1, ?, 'v1', '2026-01-01T00:00:01.000000Z', 'rejected', 'capture', NULL, NULL, '2026-01-01T00:00:01.000000Z', '2026-01-01T00:00:01.000000Z'),
+                        ('m-blk-1', 'm-blk-1', 'orders', 'orders', 'row-1', 'id', 'string', 'update', 1, ?, NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', 'm-rej', 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z'),
+                        ('m-blk-2', 'm-blk-2', 'orders', 'orders', 'row-2', 'id', 'string', 'insert', 1, ?, NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', NULL, 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z'),
+                        ('m-live', 'm-live', 'orders', 'orders', 'row-keep', 'id', 'string', 'insert', 1, ?, NULL, '2026-01-01T00:00:03.000000Z', 'unsealed', 'capture', NULL, NULL, '2026-01-01T00:00:03.000000Z', '2026-01-01T00:00:03.000000Z'),
+                        ('m-over', 'm-over', 'orders', 'orders', 'row-over', 'id', 'string', 'update', 1, ?, 'v2', '2026-01-01T00:00:04.000000Z', 'exceeds_push_limit', 'capture', NULL, NULL, '2026-01-01T00:00:04.000000Z', '2026-01-01T00:00:04.000000Z')
                     """,
-                arguments: [protocolTestSchemaHash, protocolTestSchemaHash, protocolTestSchemaHash]
+                arguments: [protocolTestSchemaHash, protocolTestSchemaHash, protocolTestSchemaHash, protocolTestSchemaHash, protocolTestSchemaHash]
             )
             try conn.execute(
                 sql: """
@@ -537,8 +543,13 @@ final class ChangeTrackerTests: XCTestCase {
 
         let inspected = try tracker.inspectRetainedMutations()
         XCTAssertEqual(inspected.first(where: { $0.mutationID == "m-blk-1" })?.atomicGroupID, "grp-1")
+        XCTAssertTrue(try db.readTransaction { try PullProcessor.isProtectedApplicationRow(db: $0, tableName: "orders", recordID: "row-over") })
+
+        // Reject incomplete, empty, mixed-with-unsealed, and disconnected selections.
         XCTAssertThrowsError(try tracker.discardBlockedMutations(expectedMutationIDs: ["m-blk-1"]))
         XCTAssertThrowsError(try tracker.discardBlockedMutations(expectedMutationIDs: []))
+        XCTAssertThrowsError(try tracker.discardBlockedMutations(expectedMutationIDs: ["m-blk-1", "m-blk-2", "m-live"]))
+        XCTAssertThrowsError(try tracker.discardBlockedMutations(expectedMutationIDs: ["m-blk-1", "m-blk-2", "m-over"]))
 
         try tracker.discardBlockedMutations(expectedMutationIDs: ["m-blk-1", "m-blk-2"])
 
@@ -549,7 +560,13 @@ final class ChangeTrackerTests: XCTestCase {
         XCTAssertEqual(after["m-blk-1"]?.normalizedMutationID, after["m-blk-2"]?.normalizedMutationID)
         XCTAssertFalse(try db.readTransaction { try PullProcessor.isProtectedApplicationRow(db: $0, tableName: "orders", recordID: "row-1") })
         XCTAssertNil(try db.queryOne("SELECT id FROM orders WHERE id = 'row-1'", params: nil))
+        XCTAssertNotNil(try db.queryOne("SELECT id FROM orders WHERE id = 'row-keep'", params: nil))
         let scope = try db.readTransaction { try SynchroMeta.getScope($0, scopeID: "orders:u1") }
         XCTAssertNil(scope?.cursor)
+        XCTAssertGreaterThan(scope?.generation ?? 0, 1)
+
+        // Standalone exceeds_push_limit can also be discarded and stops protecting its row.
+        try tracker.discardBlockedMutations(expectedMutationIDs: ["m-over"])
+        XCTAssertFalse(try db.readTransaction { try PullProcessor.isProtectedApplicationRow(db: $0, tableName: "orders", recordID: "row-over") })
     }
 }

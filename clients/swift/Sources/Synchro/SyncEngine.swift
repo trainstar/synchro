@@ -1118,7 +1118,16 @@ final class SyncEngine: @unchecked Sendable {
         var replayRequestBody = replayRequestBody
 
         while hasMore {
-            let scopes = try loadKnownScopes()
+            let (scopes, scopeGenerations): ([String: ScopeCursorRef], [String: Int64]) = try database.readTransaction { db in
+                let all = try SynchroMeta.getAllScopes(db)
+                var refs: [String: ScopeCursorRef] = [:]
+                var gens: [String: Int64] = [:]
+                for scope in all {
+                    refs[scope.scopeID] = ScopeCursorRef(cursor: scope.cursor)
+                    gens[scope.scopeID] = scope.generation
+                }
+                return (refs, gens)
+            }
 
             let request: PullRequest
             if let replayRequestBody {
@@ -1166,7 +1175,8 @@ final class SyncEngine: @unchecked Sendable {
                 scopeUpdates: response.scopeUpdates,
                 scopeSetVersion: response.scopeSetVersion,
                 rebuildScopes: Set(response.rebuild),
-                completedPullRequestJSON: requestJSON
+                completedPullRequestJSON: requestJSON,
+                expectedScopeGenerations: scopeGenerations
             )
             scopesToRebuild.formUnion(response.rebuild)
             scopeSetVersion = response.scopeSetVersion

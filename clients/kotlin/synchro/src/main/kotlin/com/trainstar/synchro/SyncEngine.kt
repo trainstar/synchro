@@ -929,7 +929,11 @@ internal class SyncEngine(
         val pendingRebuilds = linkedSetOf<String>()
 
         while (hasMore) {
-            val scopes = loadKnownScopes()
+            val (scopes, scopeGenerations) = database.readTransaction { db ->
+                val all = SynchroMeta.getAllScopes(db)
+                all.associate { it.scopeID to ScopeCursorRef(cursor = it.cursor) } to
+                    all.associate { it.scopeID to it.generation }
+            }
 
             val request = if (nextReplayRequestJSON != null) {
                 decodeBackoffRequest<PullRequest>(nextReplayRequestJSON).also { replay ->
@@ -969,6 +973,7 @@ internal class SyncEngine(
                 scopeSetVersion = response.scopeSetVersion,
                 rebuildScopes = response.rebuild.toSet(),
                 requestJSON = requestJSON,
+                expectedScopeGenerations = scopeGenerations,
             )
             pendingRebuilds.addAll(response.rebuild)
             scopeSetVersion = response.scopeSetVersion

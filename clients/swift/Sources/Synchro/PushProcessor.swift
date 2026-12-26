@@ -236,9 +236,9 @@ final class PushProcessor: @unchecked Sendable {
     private func validateCapturedMutation(_ change: PendingChange, schema: LocalSchemaTable) throws {
         guard let pkFieldID = change.pkFieldID,
               let pkType = change.pkLogicalType,
-              pkFieldID == schema.primaryKeyFieldID,
-              let pkField = schema.columns.first(where: { $0.fieldID == pkFieldID }),
-              pkField.logicalType == pkType else {
+              utf8BytesEqual(pkFieldID, schema.primaryKeyFieldID),
+              let pkField = schema.columns.first(where: { utf8BytesEqual($0.fieldID, pkFieldID) }),
+              utf8BytesEqual(pkField.logicalType, pkType) else {
             throw SynchroError.invalidResponse(message: "mutation ledger primary-key identity is invalid")
         }
         do {
@@ -1244,15 +1244,15 @@ final class PushProcessor: @unchecked Sendable {
         guard let source else {
             return try recordID(from: pk, schema: fallbackSchema)
         }
-        guard source.tableID == tableID,
+        guard utf8BytesEqual(source.tableID, tableID),
               let pkFieldID = source.pkFieldID,
               let pkLogicalType = source.pkLogicalType,
               pk.count == 1,
-              pk.keys.first == pkFieldID,
-              let value = pk[pkFieldID] else {
+              let pkEntry = pk.first,
+              utf8BytesEqual(pkEntry.key, pkFieldID) else {
             throw SynchroError.invalidResponse(message: "push outcome does not match the local mutation identity")
         }
-        let result = try recordID(from: value, logicalType: pkLogicalType, tableName: source.tableName)
+        let result = try recordID(from: pkEntry.value, logicalType: pkLogicalType, tableName: source.tableName)
         guard utf8BytesEqual(result, source.recordID) else {
             throw SynchroError.invalidResponse(message: "push outcome has a different typed primary key")
         }
@@ -1267,8 +1267,10 @@ final class PushProcessor: @unchecked Sendable {
               let pkFieldID = source.pkFieldID,
               let pkLogicalType = source.pkLogicalType,
               let table = tablesByID[tableID],
-              table.primaryKeyFieldID == pkFieldID,
-              table.columns.first(where: { $0.fieldID == pkFieldID })?.logicalType == pkLogicalType else {
+              utf8BytesEqual(table.tableID, tableID),
+              utf8BytesEqual(table.primaryKeyFieldID, pkFieldID),
+              let pkCol = table.columns.first(where: { utf8BytesEqual($0.fieldID, pkFieldID) }),
+              utf8BytesEqual(pkCol.logicalType, pkLogicalType) else {
             return nil
         }
         return table
@@ -1310,23 +1312,24 @@ final class PushProcessor: @unchecked Sendable {
         row: [String: AnyCodable]
     ) -> AuthoritativeProjection? {
         guard let current,
-              historical.tableID == current.tableID,
-              historical.primaryKeyFieldID == current.primaryKeyFieldID,
+              utf8BytesEqual(historical.tableID, current.tableID),
+              utf8BytesEqual(historical.primaryKeyFieldID, current.primaryKeyFieldID),
               pk.keys.count == 1,
-              pk.keys.first == historical.primaryKeyFieldID,
+              let pkKey = pk.keys.first,
+              utf8BytesEqual(pkKey, historical.primaryKeyFieldID),
               current.primaryKey.count == 1 else {
             return nil
         }
         if let source {
-            guard source.tableID == historical.tableID,
-                  source.pkFieldID == historical.primaryKeyFieldID else {
+            guard utf8BytesEqual(source.tableID, historical.tableID),
+                  utf8BytesEqual(source.pkFieldID, historical.primaryKeyFieldID) else {
                 return nil
             }
         }
-        guard let historicalPK = historical.columns.first(where: { $0.fieldID == historical.primaryKeyFieldID }),
-              let currentPK = current.columns.first(where: { $0.fieldID == current.primaryKeyFieldID }),
-              historicalPK.logicalType == currentPK.logicalType,
-              source?.pkLogicalType == nil || source?.pkLogicalType == currentPK.logicalType else {
+        guard let historicalPK = historical.columns.first(where: { utf8BytesEqual($0.fieldID, historical.primaryKeyFieldID) }),
+              let currentPK = current.columns.first(where: { utf8BytesEqual($0.fieldID, current.primaryKeyFieldID) }),
+              utf8BytesEqual(historicalPK.logicalType, currentPK.logicalType),
+              source?.pkLogicalType == nil || utf8BytesEqual(source?.pkLogicalType, currentPK.logicalType) else {
             return nil
         }
 

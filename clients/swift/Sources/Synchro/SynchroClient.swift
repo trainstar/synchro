@@ -720,9 +720,13 @@ public final class SynchroClient: @unchecked Sendable {
             })
         }
         return result.sorted { left, right in
-            let leftKey = [left.scopeID, left.tableName, left.recordID]
-            let rightKey = [right.scopeID, right.tableName, right.recordID]
-            return leftKey.lexicographicallyPrecedes(rightKey)
+            if !utf8BytesEqual(left.scopeID, right.scopeID) {
+                return Self.utf8Less(left.scopeID, right.scopeID)
+            }
+            if !utf8BytesEqual(left.tableName, right.tableName) {
+                return Self.utf8Less(left.tableName, right.tableName)
+            }
+            return Self.utf8Less(left.recordID, right.recordID)
         }
     }
 

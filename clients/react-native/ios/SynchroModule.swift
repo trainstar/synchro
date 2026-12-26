@@ -1965,8 +1965,8 @@ public class SynchroModuleImpl: NSObject {
         resolve: @escaping RCTPromiseResolveBlock,
         reject: @escaping RCTPromiseRejectBlock
     ) {
-        var ids: [String] = []
-        ids.reserveCapacity(expectedMutationIDs.count)
+        var parsedIDs: [String] = []
+        parsedIDs.reserveCapacity(expectedMutationIDs.count)
         for element in expectedMutationIDs {
             guard let id = element as? String else {
                 rejectWithError(
@@ -1975,8 +1975,9 @@ public class SynchroModuleImpl: NSObject {
                 )
                 return
             }
-            ids.append(id)
+            parsedIDs.append(id)
         }
+        let ids = parsedIDs
         submitDatabaseOperation(
             resolve: resolve,
             reject: reject,

@@ -193,6 +193,11 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
 
     internal fun valuesForMutation(db: SQLiteDatabase, mutationID: String): List<LedgerValue> {
         val values = mutableListOf<LedgerValue>()
+        val supportedLogicalTypes = setOf(
+            "string", "int", "int64", "float", "decimal", "boolean",
+            "datetime", "date", "time", "json", "bytes",
+        )
+        val textLogicalTypes = setOf("string", "decimal", "datetime", "date", "time", "json")
         db.rawQuery(
             """
             SELECT field_id, logical_type, value_kind, value_integer, value_real, value_text, value_blob
@@ -203,9 +208,18 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             arrayOf(mutationID),
         ).use { cursor ->
             while (cursor.moveToNext()) {
+                if (cursor.getType(0) != android.database.Cursor.FIELD_TYPE_STRING ||
+                    cursor.getType(1) != android.database.Cursor.FIELD_TYPE_STRING ||
+                    cursor.getType(2) != android.database.Cursor.FIELD_TYPE_STRING
+                ) {
+                    throw SynchroError.InvalidResponse("corrupt mutation ledger metadata storage")
+                }
                 val fieldID = cursor.getString(0)
                 val logicalType = cursor.getString(1)
                 val valueKind = cursor.getString(2)
+                if (logicalType !in supportedLogicalTypes) {
+                    throw SynchroError.InvalidResponse("unsupported mutation ledger logical type $logicalType for field $fieldID")
+                }
                 val intType = cursor.getType(3)
                 val realType = cursor.getType(4)
                 val textType = cursor.getType(5)
@@ -283,7 +297,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                         blobValue = null
                     }
                     "text" -> {
-                        if (logicalType in setOf("boolean", "int", "int64", "float", "bytes") ||
+                        if (logicalType !in textLogicalTypes ||
                             textType != android.database.Cursor.FIELD_TYPE_STRING ||
                             intType != android.database.Cursor.FIELD_TYPE_NULL ||
                             realType != android.database.Cursor.FIELD_TYPE_NULL ||
@@ -383,33 +397,31 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
         }
 
         database.writeSyncLockedTransaction { db ->
-            val allUnresolved = queryChanges(
+            val eligibleStates = setOf("blocked_by_predecessor", "exceeds_push_limit")
+            val allActive = queryChanges(
                 db,
                 """
                 SELECT $CHANGE_COLUMNS
                 FROM _synchro_pending_changes
-                WHERE lifecycle_state IN ('captured', 'sealed', 'blocked_by_predecessor', 'legacy_blocked')
+                WHERE lifecycle_state IN (
+                    'captured', 'sealed', 'blocked_by_predecessor', 'exceeds_push_limit', 'legacy_blocked'
+                )
                 ORDER BY local_order
                 """.trimIndent(),
                 emptyArray(),
             )
-            val unresolvedByID = allUnresolved.associateBy { it.mutationID }
-            val selected = expectedSet.map { id ->
-                unresolvedByID[id]
-                    ?: throw SynchroError.InvalidResponse("mutation $id is not an unresolved discardable mutation")
-            }
-            if (selected.none { it.lifecycleState == "blocked_by_predecessor" }) {
-                throw SynchroError.InvalidResponse("discardBlockedMutations requires at least one blocked mutation")
-            }
-            for (entry in selected) {
-                if (entry.lifecycleState == "sealed" || entry.sealedBatchID != null || entry.lifecycleState == "legacy_blocked") {
+            val activeByID = allActive.associateBy { it.mutationID }
+            for (id in expectedSet) {
+                val entry = activeByID[id]
+                    ?: throw SynchroError.InvalidResponse("mutation $id is not a discardable blocked mutation")
+                if (entry.lifecycleState !in eligibleStates || entry.sealedBatchID != null) {
                     throw SynchroError.InvalidResponse("mutation ${entry.mutationID} cannot be discarded in state ${entry.lifecycleState}")
                 }
             }
 
-            // Compute full connected closure across dependency links, atomic groups,
-            // and same-row ordering (both blocked ancestors and unsent descendants).
-            val closure = selected.associateByTo(linkedMapOf()) { it.mutationID }
+            // Compute the single connected component starting from one verified eligible root.
+            val seed = activeByID.getValue(expectedMutationIDs.first())
+            val closure = linkedMapOf(seed.mutationID to seed)
             var changed = true
             while (changed) {
                 changed = false
@@ -424,18 +436,15 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                         minOrderByRow[key] = entry.localOrder
                     }
                 }
-                for (candidate in allUnresolved) {
+                for (candidate in allActive) {
                     if (candidate.mutationID in closure) continue
                     val key = listOf(candidate.tableID, candidate.pkFieldID, candidate.pkLogicalType, candidate.recordID)
                     val dependsOnClosure = candidate.dependsOnMutationID != null && candidate.dependsOnMutationID in closure
-                    val ancestorOfClosure = candidate.lifecycleState == "blocked_by_predecessor" &&
-                        closure.values.any { it.dependsOnMutationID == candidate.mutationID }
+                    val ancestorOfClosure = closure.values.any { it.dependsOnMutationID == candidate.mutationID }
                     val sameGroup = candidate.atomicGroupID != null && candidate.atomicGroupID in groupIDs
+                    val blockedSameRow = key in rowKeys && candidate.lifecycleState in eligibleStates
                     val laterOnSameRow = key in rowKeys && candidate.localOrder > (minOrderByRow[key] ?: Long.MAX_VALUE)
-                    val blockedEarlierOnSameRow = key in rowKeys &&
-                        candidate.lifecycleState == "blocked_by_predecessor" &&
-                        candidate.localOrder < (minOrderByRow[key] ?: Long.MIN_VALUE)
-                    if (dependsOnClosure || ancestorOfClosure || sameGroup || laterOnSameRow || blockedEarlierOnSameRow) {
+                    if (dependsOnClosure || ancestorOfClosure || sameGroup || blockedSameRow || laterOnSameRow) {
                         closure[candidate.mutationID] = candidate
                         changed = true
                     }
@@ -443,12 +452,72 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             }
 
             for (entry in closure.values) {
-                if (entry.lifecycleState == "sealed" || entry.sealedBatchID != null || entry.lifecycleState == "legacy_blocked") {
+                if (entry.lifecycleState !in eligibleStates || entry.sealedBatchID != null) {
                     throw SynchroError.InvalidResponse("connected mutation ${entry.mutationID} cannot be discarded in state ${entry.lifecycleState}")
                 }
             }
             if (closure.keys != expectedSet) {
                 throw SynchroError.InvalidResponse("expectedMutationIDs does not match the complete connected blocked chain")
+            }
+
+            val schemaVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
+            val encodedSchema = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
+            val storedTablesByID = when {
+                encodedSchema != null -> try {
+                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                        .decodeFromString<List<LocalSchemaTable>>(encodedSchema)
+                        .associateBy { it.tableID }
+                } catch (_: Exception) {
+                    throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
+                }
+                schemaVersion > 0L -> throw SynchroError.InvalidResponse("verified local schema metadata is missing")
+                else -> emptyMap()
+            }
+
+            data class AffectedRowInfo(
+                val tableID: String,
+                val pkFieldID: String,
+                val pkLogicalType: String,
+                val recordID: String,
+                val legacyTableNames: MutableSet<String>,
+                var maxOrder: Long,
+            )
+
+            val affectedRows = linkedMapOf<List<String>, AffectedRowInfo>()
+            for (entry in closure.values) {
+                val key = listOf(entry.tableID, entry.pkFieldID, entry.pkLogicalType, entry.recordID)
+                val existing = affectedRows[key]
+                if (existing == null) {
+                    affectedRows[key] = AffectedRowInfo(
+                        tableID = entry.tableID,
+                        pkFieldID = entry.pkFieldID,
+                        pkLogicalType = entry.pkLogicalType,
+                        recordID = entry.recordID,
+                        legacyTableNames = linkedSetOf(entry.tableName),
+                        maxOrder = entry.localOrder,
+                    )
+                } else {
+                    existing.legacyTableNames += entry.tableName
+                    if (entry.localOrder > existing.maxOrder) {
+                        existing.maxOrder = entry.localOrder
+                    }
+                }
+            }
+
+            val resolvedTables = linkedMapOf<List<String>, LocalSchemaTable?>()
+            for ((key, info) in affectedRows) {
+                val table = storedTablesByID[info.tableID]
+                if (table != null) {
+                    val pkColumn = table.columns.singleOrNull { it.fieldID == info.pkFieldID }
+                    if (table.primaryKeyFieldID != info.pkFieldID ||
+                        pkColumn == null ||
+                        pkColumn.logicalType != info.pkLogicalType ||
+                        table.primaryKey.size != 1
+                    ) {
+                        throw SynchroError.InvalidResponse("installed schema primary key does not match blocked mutation identity")
+                    }
+                }
+                resolvedTables[key] = table
             }
 
             val resolutionID = java.util.UUID.randomUUID().toString().lowercase(java.util.Locale.US)
@@ -460,36 +529,42 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                     UPDATE _synchro_pending_changes
                     SET lifecycle_state = 'cancelled_before_send',
                         normalized_mutation_id = ?,
+                        discarded_by_resolution_id = ?,
                         updated_at = ?
                     WHERE mutation_id = ?
                     """.trimIndent(),
-                    arrayOf<Any>(resolutionID, now, entry.mutationID),
+                    arrayOf<Any>(resolutionID, resolutionID, now, entry.mutationID),
                 )
             }
 
-            val affectedRows = linkedMapOf<Pair<String, String>, Long>()
-            for (entry in closure.values) {
-                val rowKey = entry.tableName to entry.recordID
-                val maxOrder = affectedRows[rowKey]
-                if (maxOrder == null || entry.localOrder > maxOrder) {
-                    affectedRows[rowKey] = entry.localOrder
+            for ((key, info) in affectedRows) {
+                val tableNames = linkedSetOf<String>().apply {
+                    addAll(info.legacyTableNames)
+                    resolvedTables[key]?.let { add(it.tableName) }
                 }
-            }
-            for ((rowKey, maxOrder) in affectedRows) {
-                val (tableName, recordID) = rowKey
-                db.execSQL(
-                    """
-                    UPDATE _synchro_pending_changes
-                    SET discarded_by_resolution_id = ?,
-                        updated_at = ?
-                    WHERE table_name = ?
-                      AND record_id = ?
-                      AND local_order < ?
-                      AND lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
-                      AND discarded_by_resolution_id IS NULL
-                    """.trimIndent(),
-                    arrayOf<Any>(resolutionID, now, tableName, recordID, maxOrder),
-                )
+                for (tableName in tableNames) {
+                    db.execSQL(
+                        """
+                        UPDATE _synchro_pending_changes
+                        SET discarded_by_resolution_id = ?,
+                            updated_at = ?
+                        WHERE table_name = ?
+                          AND record_id = ?
+                          AND local_order < ?
+                          AND lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
+                          AND discarded_by_resolution_id IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM _synchro_pending_changes AS child
+                              WHERE child.depends_on_mutation_id = _synchro_pending_changes.mutation_id
+                                AND child.lifecycle_state IN (
+                                    'captured', 'sealed', 'blocked_by_predecessor', 'exceeds_push_limit', 'legacy_blocked'
+                                )
+                          )
+                        """.trimIndent(),
+                        arrayOf<Any>(resolutionID, now, tableName, info.recordID, info.maxOrder),
+                    )
+                }
             }
             for (depID in closure.values.mapNotNull { it.dependsOnMutationID }.distinct()) {
                 db.execSQL(
@@ -500,49 +575,71 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                     WHERE mutation_id = ?
                       AND lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
                       AND discarded_by_resolution_id IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM _synchro_pending_changes AS child
+                          WHERE child.depends_on_mutation_id = _synchro_pending_changes.mutation_id
+                            AND child.lifecycle_state IN (
+                                'captured', 'sealed', 'blocked_by_predecessor', 'exceeds_push_limit', 'legacy_blocked'
+                            )
+                      )
                     """.trimIndent(),
                     arrayOf<Any>(resolutionID, now, depID),
                 )
             }
 
-            val storedTables = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)?.let { encoded ->
-                runCatching {
-                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                        .decodeFromString<List<LocalSchemaTable>>(encoded)
-                }.getOrNull()
-            }?.associateBy { it.tableName }.orEmpty()
-
             val invalidatedScopes = linkedSetOf<String>()
-            for ((tableName, recordID) in affectedRows.keys) {
-                db.rawQuery(
-                    "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
-                    arrayOf(tableName, recordID),
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        invalidatedScopes += cursor.getString(0)
+            for ((key, info) in affectedRows) {
+                val installedTable = resolvedTables[key]
+                val lookupTableNames = linkedSetOf<String>().apply {
+                    addAll(info.legacyTableNames)
+                    if (installedTable != null) add(installedTable.tableName)
+                }
+                for (tableName in lookupTableNames) {
+                    db.rawQuery(
+                        "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
+                        arrayOf(tableName, info.recordID),
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            invalidatedScopes += cursor.getString(0)
+                        }
                     }
                 }
-                if (!isApplicationRowProtected(db, tableName, recordID)) {
-                    val schema = storedTables[tableName]
-                    val pkCol = schema?.primaryKey?.firstOrNull() ?: "id"
-                    val quotedTable = SQLiteHelpers.quoteIdentifier(tableName)
-                    val quotedPK = SQLiteHelpers.quoteIdentifier(pkCol)
-                    val stmt = db.compileStatement("DELETE FROM $quotedTable WHERE $quotedPK = ?")
-                    val deleted = try {
-                        stmt.bindString(1, recordID)
-                        stmt.executeUpdateDelete()
-                    } finally {
-                        stmt.close()
+                if (installedTable != null) {
+                    val physicalTable = installedTable.tableName
+                    val pkCol = installedTable.primaryKey.single()
+                    if (!isApplicationRowProtected(db, physicalTable, info.recordID)) {
+                        val quotedTable = SQLiteHelpers.quoteIdentifier(physicalTable)
+                        val quotedPK = SQLiteHelpers.quoteIdentifier(pkCol)
+                        val stmt = db.compileStatement("DELETE FROM $quotedTable WHERE $quotedPK = ?")
+                        val deleted = try {
+                            stmt.bindString(1, info.recordID)
+                            stmt.executeUpdateDelete()
+                        } finally {
+                            stmt.close()
+                        }
+                        if (deleted > 0) {
+                            SynchroDatabase.recordTableChange(db, physicalTable)
+                        }
+                        if (!SynchroMeta.hasScopeRows(db, physicalTable, info.recordID)) {
+                            db.delete(
+                                "_synchro_row_versions",
+                                "table_name = ? AND record_id = ?",
+                                arrayOf(physicalTable, info.recordID),
+                            )
+                        }
                     }
-                    if (deleted > 0) {
-                        SynchroDatabase.recordTableChange(db, tableName)
-                    }
-                    if (!SynchroMeta.hasScopeRows(db, tableName, recordID)) {
-                        db.delete(
-                            "_synchro_row_versions",
-                            "table_name = ? AND record_id = ?",
-                            arrayOf(tableName, recordID),
-                        )
+                } else {
+                    for (tableName in info.legacyTableNames) {
+                        if (!isApplicationRowProtected(db, tableName, info.recordID) &&
+                            !SynchroMeta.hasScopeRows(db, tableName, info.recordID)
+                        ) {
+                            db.delete(
+                                "_synchro_row_versions",
+                                "table_name = ? AND record_id = ?",
+                                arrayOf(tableName, info.recordID),
+                            )
+                        }
                     }
                 }
             }
@@ -551,15 +648,17 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 val existing = SynchroMeta.getScope(db, scopeID) ?: continue
                 SynchroMeta.deleteAllRebuildPageReceipts(db, scopeID)
                 SynchroMeta.deleteRebuildAttempt(db, scopeID)
+                PullProcessor.clearRebuildingBackoffForScope(db, scopeID)
                 SynchroMeta.upsertScope(
                     db,
                     scopeId = scopeID,
                     cursor = null,
                     checksum = null,
-                    generation = existing.generation,
+                    generation = existing.generation + 1,
                     localChecksum = "",
                 )
             }
+            PullProcessor.retirePullBackoffForInvalidatedScopes(db, invalidatedScopes)
         }
     }
 

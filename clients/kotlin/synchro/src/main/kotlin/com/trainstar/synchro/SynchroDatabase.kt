@@ -756,6 +756,20 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         names.forEach { name -> db.execSQL("DROP TRIGGER IF EXISTS ${SQLiteHelpers.quoteIdentifier(name)}") }
     }
 
+    private fun createSchemaArchiveTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS _synchro_schema_archives (
+                schema_version INTEGER NOT NULL,
+                schema_hash TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (schema_version, schema_hash)
+            )
+            """.trimIndent(),
+        )
+    }
+
     private fun restoreCaptureTriggers(db: SQLiteDatabase) {
         createCaptureContextTables(db)
         if (!hasTable(db, "_synchro_meta")) return
@@ -769,6 +783,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         } catch (_: IllegalArgumentException) {
             throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
         }
+        createSchemaArchiveTable(db)
         db.execSQL(
             """
             INSERT OR IGNORE INTO _synchro_schema_archives (schema_version, schema_hash, manifest_json, created_at)
@@ -783,8 +798,45 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
 
     private fun migrateCaptureTriggers(db: SQLiteDatabase) {
         createCaptureContextTables(db)
+        val existingTriggers = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_synchro_cdc_%'",
+            null,
+        ).use { cursor -> while (cursor.moveToNext()) existingTriggers += cursor.getString(0) }
+
+        if (!hasTable(db, "_synchro_meta")) {
+            if (existingTriggers.isNotEmpty()) {
+                throw SynchroError.InvalidResponse("existing capture triggers require _synchro_meta during migration")
+            }
+            return
+        }
+        val schemaVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
+        val schemaHash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH).orEmpty()
+        if (schemaVersion <= 0 || schemaHash.isEmpty()) {
+            if (existingTriggers.isNotEmpty()) {
+                throw SynchroError.InvalidResponse("existing capture triggers require verified schema version and hash during migration")
+            }
+            return
+        }
+        val encoded = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)
+            ?: throw SynchroError.InvalidResponse("verified local schema metadata is missing")
+        val tables = try {
+            Json { ignoreUnknownKeys = true }.decodeFromString<List<LocalSchemaTable>>(encoded)
+        } catch (_: IllegalArgumentException) {
+            throw SynchroError.InvalidResponse("verified local schema metadata is invalid")
+        }
+        createSchemaArchiveTable(db)
         dropCaptureTriggers(db)
-        restoreCaptureTriggers(db)
+        db.execSQL(
+            """
+            INSERT OR IGNORE INTO _synchro_schema_archives (schema_version, schema_hash, manifest_json, created_at)
+            VALUES (?, ?, ?, substr(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1, 23) || '000Z')
+            """.trimIndent(),
+            arrayOf<Any?>(schemaVersion, schemaHash, encoded),
+        )
+        tables.forEach { table ->
+            SQLiteSchema.generateCDCTriggers(table).forEach { trigger -> db.execSQL(trigger) }
+        }
     }
 
     private fun migratePendingDiscardedResolution(db: SQLiteDatabase) {
@@ -1278,44 +1330,63 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         tables: List<String>,
         callback: (List<Row>) -> Unit
     ): Cancellable {
-        val deliveryLock = Any()
-        var initialDelivered = false
+        val stateLock = Any()
+        var delivering = true
         var pendingRefresh = false
         var cancelled = false
 
-        val subscription = changeNotifier.onChange(tables) {
-            synchronized(deliveryLock) {
-                if (cancelled) return@onChange
-                if (!initialDelivered) {
-                    pendingRefresh = true
-                    return@onChange
+        fun drainDeliveries() {
+            try {
+                while (true) {
+                    val rows = query(sql, params)
+                    val stillActive = synchronized(stateLock) { !cancelled }
+                    if (!stillActive) return
+                    callback(rows)
+                    val shouldContinue = synchronized(stateLock) {
+                        if (!cancelled && pendingRefresh) {
+                            pendingRefresh = false
+                            true
+                        } else {
+                            delivering = false
+                            false
+                        }
+                    }
+                    if (!shouldContinue) return
                 }
-                val updatedRows = query(sql, params)
-                callback(updatedRows)
+            } finally {
+                synchronized(stateLock) {
+                    delivering = false
+                }
+            }
+        }
+
+        val subscription = changeNotifier.onChange(tables) {
+            val shouldDrain = synchronized(stateLock) {
+                if (cancelled) {
+                    false
+                } else if (delivering) {
+                    pendingRefresh = true
+                    false
+                } else {
+                    delivering = true
+                    true
+                }
+            }
+            if (shouldDrain) {
+                drainDeliveries()
             }
         }
 
         try {
-            synchronized(deliveryLock) {
-                if (!cancelled) {
-                    val rows = query(sql, params)
-                    callback(rows)
-                    initialDelivered = true
-                    while (pendingRefresh && !cancelled) {
-                        pendingRefresh = false
-                        val updatedRows = query(sql, params)
-                        callback(updatedRows)
-                    }
-                }
-            }
+            drainDeliveries()
         } catch (error: Throwable) {
-            synchronized(deliveryLock) { cancelled = true }
+            synchronized(stateLock) { cancelled = true }
             subscription.cancel()
             throw error
         }
 
         return Cancellable {
-            synchronized(deliveryLock) { cancelled = true }
+            synchronized(stateLock) { cancelled = true }
             subscription.cancel()
         }
     }

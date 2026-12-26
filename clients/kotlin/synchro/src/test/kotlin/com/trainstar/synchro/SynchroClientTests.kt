@@ -1161,6 +1161,33 @@ class SynchroClientTests {
                 SynchroDatabase.recordTableChange(conn, "orders")
             }
             assertEquals(3, watchSnapshots.size)
+
+            // Reentrant write inside watch() callback must coalesce without deadlocking or recursing.
+            val reentrantSnapshots = mutableListOf<Int>()
+            var didWriteDuringInitial = false
+            var didWriteDuringRefresh = false
+            val reentrantSub = db.watch("SELECT id FROM orders", null, listOf("orders")) { rows ->
+                reentrantSnapshots += rows.size
+                if (!didWriteDuringInitial) {
+                    didWriteDuringInitial = true
+                    db.writeSyncLockedTransaction { conn ->
+                        conn.execSQL(
+                            "INSERT INTO orders (id, title, updated_at) VALUES ('r1', 'one', '2026-01-01T00:00:00.000000Z')",
+                        )
+                        SynchroDatabase.recordTableChange(conn, "orders")
+                    }
+                } else if (!didWriteDuringRefresh) {
+                    didWriteDuringRefresh = true
+                    db.writeSyncLockedTransaction { conn ->
+                        conn.execSQL(
+                            "INSERT INTO orders (id, title, updated_at) VALUES ('r2', 'two', '2026-01-01T00:00:00.000000Z')",
+                        )
+                        SynchroDatabase.recordTableChange(conn, "orders")
+                    }
+                }
+            }
+            assertEquals(listOf(0, 1, 2), reentrantSnapshots)
+            reentrantSub.cancel()
         } finally {
             db.close()
             context.deleteDatabase(dbName)

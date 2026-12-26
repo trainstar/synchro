@@ -99,6 +99,7 @@ private enum SeedDatabaseValidator {
         "synchro_v17_push_limit_capture_dependency",
         "synchro_v18_atomic_groups",
         "synchro_v18_key_only_insert_capture",
+        "synchro_v19_blocked_mutation_resolution",
     ]
 
     private static let emptyWorkTables = [
@@ -146,13 +147,23 @@ private enum SeedDatabaseValidator {
     }
 
     private struct SeedRowKey: Hashable {
-        let tableName: String
-        let recordID: String
+        let tableName: ByteExactStringKey
+        let recordID: ByteExactStringKey
+
+        init(tableName: String, recordID: String) {
+            self.tableName = ByteExactStringKey(tableName)
+            self.recordID = ByteExactStringKey(recordID)
+        }
     }
 
     private struct SeedScopeRowKey: Hashable {
-        let scopeID: String
+        let scopeID: ByteExactStringKey
         let row: SeedRowKey
+
+        init(scopeID: String, row: SeedRowKey) {
+            self.scopeID = ByteExactStringKey(scopeID)
+            self.row = row
+        }
     }
 
     static func validate(at path: String) throws {

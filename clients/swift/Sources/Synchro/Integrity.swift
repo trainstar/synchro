@@ -93,14 +93,16 @@ package enum Integrity {
     }
 
     static func rowIdentity(table: LocalSchemaTable, pk: [String: AnyCodable]) throws -> Data {
-        guard pk.count == 1, let value = pk[table.primaryKeyFieldID],
-              let field = table.columns.first(where: { $0.fieldID == table.primaryKeyFieldID }) else {
+        guard pk.count == 1,
+              let pkEntry = pk.first,
+              utf8BytesEqual(pkEntry.key, table.primaryKeyFieldID),
+              let field = table.columns.first(where: { utf8BytesEqual($0.fieldID, table.primaryKeyFieldID) }) else {
             throw IntegrityError.invalidValue("invalid primary key for \(table.tableID)")
         }
         var data = rowIdentityDomain
         appendText(table.tableID, to: &data)
         appendText(table.primaryKeyFieldID, to: &data)
-        try appendTypedValue(value.value, field: field, requirePresent: true, to: &data)
+        try appendTypedValue(pkEntry.value.value, field: field, requirePresent: true, to: &data)
         return data
     }
 
@@ -244,13 +246,18 @@ package enum Integrity {
         pk: [String: AnyCodable],
         row: [String: AnyCodable]
     ) throws -> Data {
-        let fieldIDs = Set(table.columns.map(\.fieldID))
-        guard Set(row.keys) == fieldIDs,
-              let rowPK = row[table.primaryKeyFieldID],
-              let expectedPK = pk[table.primaryKeyFieldID],
-              typedPrimaryKeysByteEqual([table.primaryKeyFieldID: rowPK], [table.primaryKeyFieldID: expectedPK]) else {
+        let fieldIDs = Set(table.columns.map { ByteExactStringKey($0.fieldID) })
+        let rowKeys = Set(row.keys.map { ByteExactStringKey($0) })
+        guard rowKeys == fieldIDs,
+              row.count == table.columns.count,
+              pk.count == 1,
+              let pkEntry = pk.first,
+              utf8BytesEqual(pkEntry.key, table.primaryKeyFieldID),
+              let rowPKEntry = row.first(where: { utf8BytesEqual($0.key, table.primaryKeyFieldID) }),
+              typedPrimaryKeysByteEqual([table.primaryKeyFieldID: rowPKEntry.value], [table.primaryKeyFieldID: pkEntry.value]) else {
             throw IntegrityError.invalidValue("row field set or primary key is invalid for \(table.tableID)")
         }
+        let rowByByteKey = Dictionary(uniqueKeysWithValues: row.map { (ByteExactStringKey($0.key), $0.value) })
         let ordered = table.columns.sorted {
             Array($0.fieldID.utf8).lexicographicallyPrecedes(Array($1.fieldID.utf8))
         }
@@ -258,7 +265,10 @@ package enum Integrity {
         appendUInt32(UInt32(ordered.count), to: &body)
         for field in ordered {
             appendText(field.fieldID, to: &body)
-            try appendTypedValue(row[field.fieldID]!.value, field: field, requirePresent: false, to: &body)
+            guard let fieldValue = rowByByteKey[ByteExactStringKey(field.fieldID)] else {
+                throw IntegrityError.invalidValue("missing row field \(field.fieldID) for \(table.tableID)")
+            }
+            try appendTypedValue(fieldValue.value, field: field, requirePresent: false, to: &body)
         }
         return body
     }

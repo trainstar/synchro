@@ -337,11 +337,16 @@ object SQLiteSchema {
             "bytes" -> "typeof($valueExpression) <> 'blob'"
             else -> "typeof($valueExpression) <> 'text'"
         }
+        val invalidValue = if (column.isPrimaryKey || !column.nullable) {
+            "($valueExpression IS NULL OR $invalidStorage)"
+        } else {
+            "($valueExpression IS NOT NULL AND ($invalidStorage))"
+        }
         val guardConditions = buildString {
             captureCondition?.let { append(" AND ($it)") }
             changedCondition?.let { append(" AND ($it)") }
         }
-        return "SELECT CASE WHEN $valueExpression IS NOT NULL AND ($invalidStorage)$guardConditions THEN RAISE(ABORT, 'synchro capture storage type is invalid') END;"
+        return "SELECT CASE WHEN $invalidValue$guardConditions THEN RAISE(ABORT, 'synchro capture storage type is invalid') END;"
     }
 
     private fun valueInsertSQL(

@@ -664,6 +664,45 @@ class DatabaseMigrationTests {
     }
 
     @Test
+    fun versionFifteenUpgradeAbortsWithoutDroppingTriggersWhenMetadataMissing() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "synchro_v15_missing_meta_${UUID.randomUUID()}.sqlite"
+        val path = context.getDatabasePath(name).absolutePath
+        try {
+            SQLiteDatabase.openOrCreateDatabase(path, null).use { legacy ->
+                legacy.execSQL("CREATE TABLE orders (id TEXT PRIMARY KEY, title TEXT)")
+                legacy.execSQL(
+                    """
+                    CREATE TRIGGER "_synchro_cdc_pk_guard_orders"
+                    BEFORE UPDATE OF "id" ON "orders"
+                    BEGIN
+                        SELECT RAISE(ABORT, 'synced primary key cannot change');
+                    END
+                    """.trimIndent(),
+                )
+                legacy.execSQL("PRAGMA user_version = 15")
+            }
+
+            assertThrows(SynchroError.InvalidResponse::class.java) {
+                SynchroDatabase.open(context, path)
+            }
+
+            SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READONLY).use { legacy ->
+                legacy.rawQuery("PRAGMA user_version", null).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals(15, cursor.getInt(0))
+                }
+                legacy.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = '_synchro_cdc_pk_guard_orders'",
+                    null,
+                ).use { cursor -> assertEquals(1, cursor.count) }
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun versionTwelveUpgradeRollsBackWhenScopeStateIsIncomplete() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "synchro_scope_affinity_failure_${UUID.randomUUID()}.sqlite"

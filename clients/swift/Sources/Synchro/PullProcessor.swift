@@ -81,7 +81,8 @@ final class PullProcessor: @unchecked Sendable {
         scopeUpdates: ScopeAssignmentDelta = ScopeAssignmentDelta(add: [], remove: []),
         scopeSetVersion: Int64? = nil,
         rebuildScopes: Set<String> = [],
-        completedPullRequestJSON: String? = nil
+        completedPullRequestJSON: String? = nil,
+        expectedScopeGenerations: [String: Int64]? = nil
     ) throws {
         let checksumMap = checksums ?? [:]
         guard !changes.isEmpty || !scopeCursors.isEmpty || !checksumMap.isEmpty ||
@@ -93,10 +94,10 @@ final class PullProcessor: @unchecked Sendable {
             }
             try Integrity.validateCanonicalWireJSON(Data(completedPullRequestJSON.utf8))
         }
-        let tablesByID = Dictionary(uniqueKeysWithValues: syncedTables.map { ($0.tableID, $0) })
+        let tablesByID = Dictionary(uniqueKeysWithValues: syncedTables.map { (ByteExactStringKey($0.tableID), $0) })
         let tablesByName = Dictionary(uniqueKeysWithValues: syncedTables.map { ($0.tableName, $0) })
         let validatedChanges = try changes.map { change -> ValidatedPullChange in
-            guard let schema = tablesByID[change.table] else {
+            guard let schema = tablesByID[ByteExactStringKey(change.table)] else {
                 throw SynchroError.invalidResponse(message: "unknown logical table \(change.table)")
             }
             guard change.op == .upsert || change.op == .delete else {
@@ -128,8 +129,21 @@ final class PullProcessor: @unchecked Sendable {
         try validateUniquePullEffects(validatedChanges)
 
         try database.writeSyncLockedTransaction { db in
+            var invalidatedScopes = Set<String>()
+            if let expectedScopeGenerations {
+                for (scopeID, expectedGen) in expectedScopeGenerations {
+                    let current = try SynchroMeta.getScope(db, scopeID: scopeID)
+                    if current == nil || current?.generation != expectedGen {
+                        invalidatedScopes.insert(scopeID)
+                    }
+                }
+            }
+
             for validated in validatedChanges {
                 let change = validated.change
+                if invalidatedScopes.contains(change.scope) {
+                    continue
+                }
                 let schema = validated.schema
                 let recordID = validated.recordID
 
@@ -206,7 +220,7 @@ final class PullProcessor: @unchecked Sendable {
                 guard let existingScope = try SynchroMeta.getScope(db, scopeID: scopeID) else {
                     continue
                 }
-                if rebuildScopes.contains(scopeID) {
+                if rebuildScopes.contains(scopeID) || invalidatedScopes.contains(scopeID) {
                     try SynchroMeta.upsertScope(
                         db,
                         scopeID: scopeID,
@@ -424,8 +438,8 @@ final class PullProcessor: @unchecked Sendable {
                 rebuildID: attempt.rebuildID,
                 requestCursor: request.cursor
             ) {
-                guard receipt.requestJSON == requestJSON,
-                      receipt.responseJSON == responseJSON else {
+                guard utf8BytesEqual(receipt.requestJSON, requestJSON),
+                      utf8BytesEqual(receipt.responseJSON, responseJSON) else {
                     throw SynchroError.invalidResponse(message: "rebuild page replay differs from its receipt")
                 }
                 guard let currentAttempt = try SynchroMeta.getRebuildAttempt(db, scopeID: attempt.scopeID),
@@ -1012,7 +1026,22 @@ final class PullProcessor: @unchecked Sendable {
     }
 
     private func rebuildResponseJSON(_ response: RebuildResponse, body: Data) throws -> String {
-        try rebuildWireJSON(body, expected: response, name: "response")
+        let json = try rebuildWireJSON(body, expected: response, name: "response")
+        let decoded = try JSONDecoder.synchroDecoder().decode(RebuildResponse.self, from: body)
+        guard utf8BytesEqual(decoded.scope, response.scope),
+              utf8BytesEqual(decoded.cursor, response.cursor),
+              utf8BytesEqual(decoded.finalScopeCursor, response.finalScopeCursor),
+              decoded.records.count == response.records.count else {
+            throw SynchroError.invalidResponse(message: "rebuild response body differs from its decoded value")
+        }
+        for (left, right) in zip(decoded.records, response.records) {
+            guard utf8BytesEqual(left.table, right.table),
+                  utf8BytesEqual(left.serverVersion, right.serverVersion),
+                  typedPrimaryKeysByteEqual(left.pk, right.pk) else {
+                throw SynchroError.invalidResponse(message: "rebuild response record identity differs from its decoded value")
+            }
+        }
+        return json
     }
 
     private func rebuildWireJSON<T: Decodable & Equatable>(
@@ -1450,6 +1479,20 @@ final class PullProcessor: @unchecked Sendable {
         SELECT pending.table_name, pending.record_id, pending.operation, pending.local_order
         FROM _synchro_pending_changes AS pending
         WHERE pending.lifecycle_state IN ('unsealed', 'sealed', 'blocked_by_predecessor', 'legacy_blocked')
+        UNION ALL
+        SELECT pending.table_name, pending.record_id, pending.operation, pending.local_order
+        FROM _synchro_pending_changes AS pending
+        WHERE pending.lifecycle_state = 'exceeds_push_limit'
+          AND pending.discarded_by_resolution_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM _synchro_pending_changes AS replacement
+            LEFT JOIN _synchro_rejected_mutations AS outcome ON outcome.mutation_id = replacement.mutation_id
+            WHERE replacement.table_name = pending.table_name
+              AND replacement.record_id = pending.record_id
+              AND replacement.local_order > pending.local_order
+              AND (replacement.lifecycle_state = 'accepted'
+                   OR (replacement.lifecycle_state = 'rejected' AND outcome.status = 'conflict'))
+        )
         UNION ALL
         SELECT rejected.table_name, rejected.record_id, pending.operation, pending.local_order
         FROM _synchro_rejected_mutations AS rejected

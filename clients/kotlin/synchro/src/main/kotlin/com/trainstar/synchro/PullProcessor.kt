@@ -99,6 +99,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         scopeSetVersion: Long,
         rebuildScopes: Set<String>,
         requestJSON: String,
+        expectedScopeGenerations: Map<String, Long>? = null,
     ) = applyScopeChangesInTransaction(
         changes,
         syncedTables,
@@ -109,6 +110,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         scopeSetVersion,
         rebuildScopes,
         resolvedRequestJSON = requestJSON,
+        expectedScopeGenerations = expectedScopeGenerations,
     )
 
     private fun applyScopeChangesInTransaction(
@@ -121,6 +123,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         scopeSetVersion: Long?,
         rebuildScopes: Set<String>,
         resolvedRequestJSON: String?,
+        expectedScopeGenerations: Map<String, Long>? = null,
     ) {
         val checksumMap = checksums ?: emptyMap()
         if (changes.isEmpty() && scopeCursors.isEmpty() && checksumMap.isEmpty() &&
@@ -152,7 +155,16 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         validateDistinctPullEffects(validatedChanges)
 
         database.writeSyncLockedTransaction { db ->
+            val invalidatedScopes = expectedScopeGenerations?.entries
+                ?.filter { (scopeId, expectedGen) ->
+                    val current = SynchroMeta.getScope(db, scopeId)
+                    current == null || current.generation != expectedGen
+                }
+                ?.mapTo(mutableSetOf()) { it.key }
+                .orEmpty()
+
             for ((change, schema, recordId) in validatedChanges) {
+                if (change.scope in invalidatedScopes) continue
 
                 when (change.op) {
                     Operation.INSERT, Operation.UPDATE -> {
@@ -210,7 +222,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
             val scopeIds = (scopeCursors.keys + checksumMap.keys + rebuildScopes).toSet()
             for (scopeId in scopeIds) {
                 val existingScope = SynchroMeta.getScope(db, scopeId) ?: continue
-                if (scopeId in rebuildScopes) {
+                if (scopeId in rebuildScopes || scopeId in invalidatedScopes) {
                     SynchroMeta.upsertScope(
                         db,
                         scopeId = scopeId,
@@ -878,20 +890,55 @@ internal class PullProcessor(private val database: SynchroDatabase) {
     }
 
     private fun clearRebuildingBackoffForScope(db: SQLiteDatabase, scopeId: String) {
-        val backoff = DurableBackoffStore.load(db) ?: return
-        if (backoff.resumeState != RetryOperation.REBUILDING) return
-        val request = try {
-            Integrity.validateCanonicalWireJSON(backoff.workIdentity)
-            rebuildJSON.decodeFromString<RebuildRequest>(backoff.workIdentity)
-        } catch (_: Exception) {
-            throw SynchroError.InvalidResponse("durable rebuild retry identity is invalid")
+        Companion.clearRebuildingBackoffForScope(db, scopeId)
+    }
+
+    companion object {
+        @OptIn(ExperimentalSerializationApi::class)
+        private val backoffJSON = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+            explicitNulls = false
         }
-        if (request.scope == scopeId) {
-            DurableBackoffStore.clearMatching(
-                db,
-                RetryOperation.REBUILDING,
-                backoff.workIdentity,
-            )
+
+        internal fun clearRebuildingBackoffForScope(db: SQLiteDatabase, scopeId: String) {
+            val backoff = DurableBackoffStore.load(db) ?: return
+            if (backoff.resumeState != RetryOperation.REBUILDING) return
+            val request = try {
+                Integrity.validateCanonicalWireJSON(backoff.workIdentity)
+                backoffJSON.decodeFromString<RebuildRequest>(backoff.workIdentity)
+            } catch (_: Exception) {
+                throw SynchroError.InvalidResponse("durable rebuild retry identity is invalid")
+            }
+            if (request.scope == scopeId) {
+                DurableBackoffStore.clearMatching(
+                    db,
+                    RetryOperation.REBUILDING,
+                    backoff.workIdentity,
+                )
+            }
+        }
+
+        internal fun retirePullBackoffForInvalidatedScopes(
+            db: SQLiteDatabase,
+            invalidatedScopes: Set<String>,
+        ) {
+            if (invalidatedScopes.isEmpty()) return
+            val backoff = DurableBackoffStore.load(db) ?: return
+            if (backoff.resumeState != RetryOperation.PULLING) return
+            val request = try {
+                Integrity.validateCanonicalWireJSON(backoff.workIdentity)
+                backoffJSON.decodeFromString<PullRequest>(backoff.workIdentity)
+            } catch (_: Exception) {
+                throw SynchroError.InvalidResponse("durable pull retry identity is invalid")
+            }
+            if (request.scopes.keys.any { it in invalidatedScopes }) {
+                DurableBackoffStore.clearMatching(
+                    db,
+                    RetryOperation.PULLING,
+                    backoff.workIdentity,
+                )
+            }
         }
     }
 
