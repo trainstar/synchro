@@ -887,8 +887,10 @@ fn load_raw_readiness(
 ) -> Result<RawReadiness, String> {
     let database = configuration.database.as_deref().unwrap_or("");
     let publication = configuration.publication.as_deref().unwrap_or("");
-    let readiness_sql =
-        READINESS_SQL.replace("__PUBLICATION_PUBGENCOLS__", crate::PUBLICATION_PUBGENCOLS_EXPR);
+    let readiness_sql = READINESS_SQL.replace(
+        "__PUBLICATION_PUBGENCOLS__",
+        crate::PUBLICATION_PUBGENCOLS_EXPR,
+    );
     let row = client
         .select(
             &readiness_sql,
