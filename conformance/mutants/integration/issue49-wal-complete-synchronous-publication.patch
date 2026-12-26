@@ -1,8 +1,9 @@
 diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.rs
 --- a/extensions/synchro-pg/src/push.rs
 +++ b/extensions/synchro-pg/src/push.rs
-@@ -2518,14 +2518,38 @@ fn push_insert(
+@@ -3003,15 +3003,39 @@ fn push_insert(
          table = qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
+         payload_expr = payload_expr,
          pk = pg_quote_ident(&table_reg.pk_column),
      );
 -    execute_push_dml(
