@@ -17,6 +17,10 @@ import com.trainstar.synchro.inspection.RowMetadataInspection
 import com.trainstar.synchro.inspection.ScopeRowInspection
 import com.trainstar.synchro.inspection.ScopeStateInspection
 import com.trainstar.synchro.inspection.TransportObservationCollector
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -147,6 +151,36 @@ class SynchroClient(private val config: SynchroConfig, context: Context) {
         tables.forEach(ApplicationSql::requireApplicationObject)
         return database.watch(sql, params, tables, callback)
     }
+
+    /**
+     * Cold [Flow] observing [sql] whenever any table in [tables] commits a change.
+     *
+     * Emits the initial query snapshot upon collection, conflates intermediate
+     * snapshots under slow collectors so the latest state is never dropped, and
+     * unregisters the underlying observer on cancellation.
+     */
+    fun watchFlow(
+        sql: String,
+        tables: List<String>,
+        params: Array<out Any?>? = null,
+    ): Flow<List<Row>> = callbackFlow {
+        val handle = watch(sql, params, tables) { rows ->
+            trySend(rows)
+        }
+        awaitClose { handle.cancel() }
+    }.conflate()
+
+    /**
+     * Cold [Flow] emitting the current [SyncStatus] immediately upon collection
+     * followed by subsequent status transitions until cancelled.
+     */
+    fun statusFlow(): Flow<SyncStatus> = callbackFlow {
+        trySend(getSyncStatus())
+        val handle = onStatusChange { status ->
+            trySend(status)
+        }
+        awaitClose { handle.cancel() }
+    }.conflate()
 
     // MARK: - WAL
 
