@@ -4,147 +4,147 @@
     {
       "scenario_id": "SCN-ATOMIC-GROUP-001",
       "path": "conformance/scenarios/server/atomic-group-001.json",
-      "sha256": "67345008308381e788a72c412ca4a11f3d1135b45f8ec9199ce968b4c59996a3"
+      "sha256": "01574cd2dd9d4e85ff171bfbfa0a3f410a9e2daac8b67d7db2176f6ade830c98"
     },
     {
       "scenario_id": "SCN-MEMBERSHIP-REASSIGNMENT-001",
       "path": "conformance/scenarios/server/membership-reassignment-001.json",
-      "sha256": "d73e9f0ff7c5fc8f9298e1cc9fc7fa5c7c086e8d5a8949c830d3f71daa9d5d08"
+      "sha256": "874fc6f8cc18ba04f054a4b45d5d27b28248a529566e3d4a4ddb5bb27284da8c"
     },
     {
       "scenario_id": "SCN-PERF-CONFIGURED-BOUNDS-001",
       "path": "conformance/scenarios/performance/configured-bounds-001.json",
-      "sha256": "87d6008ab5ce0801093c905513e954c682c4473c7f0b39a3a3f047845722aaf9"
+      "sha256": "1b83158b5c6b14206a65d2a97504222f73afe48c812f0bc238795094db571be9"
     },
     {
       "scenario_id": "SCN-PERF-CORE-SYNC-PATH-001",
       "path": "conformance/scenarios/performance/core-sync-path-001.json",
-      "sha256": "d159a65f5599537fad1705c3793037adec8b0ca7469f69ca2c9cc2b9ed38fe50"
+      "sha256": "791c5bdc2f13bd13543af569d357f9a790af0bd4e21dda3b02d4620942a0edd3"
     },
     {
       "scenario_id": "SCN-PERF-FANOUT-001",
       "path": "conformance/scenarios/performance/fanout-001.json",
-      "sha256": "bf5da7794931ba7766a129c2785b087998c6525b6fda9b7e6b5c8c4b77f70aa7"
+      "sha256": "5acd7ec2e4d36852be198ece2a910b500ce7960c1dc18ca0b4ad936e968ded4c"
     },
     {
       "scenario_id": "SCN-PERF-MULTI-SCOPE-PROVENANCE-001",
       "path": "conformance/scenarios/performance/multi-scope-provenance-001.json",
-      "sha256": "dea41a7a445aeee92781587be1aac59eb7f63f9d3b23bf7106dcae5ebe921375"
+      "sha256": "9937f7f5ee7853a085aa1b6034449cddac423feb4313d1440c9ab36639b61141"
     },
     {
       "scenario_id": "SCN-PERF-PENDING-CYCLE-001",
       "path": "conformance/scenarios/performance/pending-cycle-001.json",
-      "sha256": "d6ea75b21c2322b704663cc0d55f00e629585e56be4c1957b98cf00d4430e033"
+      "sha256": "0f66c96d2b126db68fcb9fdeb3d3c447ac86b4ba3ef8ef2c1f3f9144811fd43a"
     },
     {
       "scenario_id": "SCN-PERF-QUEUE-REPLAY-001",
       "path": "conformance/scenarios/performance/queue-replay-001.json",
-      "sha256": "a55165f018d5c1299f0d16b79c3aa81091f93fc526e292d090409b233bd9fa81"
+      "sha256": "9fcb64c9b4ae08febf7c9c26d90bf6b55eeeed8e9cd65d8bb3343f165e5847c8"
     },
     {
       "scenario_id": "SCN-PERF-REBUILD-APPLY-001",
       "path": "conformance/scenarios/performance/rebuild-apply-001.json",
-      "sha256": "fcee903d3aaab15da69c416af793383c12ece2ede28e4de88bdd2a679c5dc32d"
+      "sha256": "9d911e5b4fa9d80f2b10070f766ce3ecebc4aa76ad7d847731ffef9f3965e4cc"
     },
     {
       "scenario_id": "SCN-PERF-REBUILD-CARDINALITY-001",
       "path": "conformance/scenarios/performance/rebuild-cardinality-001.json",
-      "sha256": "66bf834ac9cc9f40ed2376de8b326e247c6f91f43bea33e4c9ed980692c9d210"
+      "sha256": "c704084e253a2c9722a59a0c2e661415b7f7ee3060cd0e4d51e75344fc928cbe"
     },
     {
       "scenario_id": "SCN-PERF-REBUILD-REQUESTS-001",
       "path": "conformance/scenarios/performance/rebuild-requests-001.json",
-      "sha256": "b39ba1413e7481927a031cbb2e8ddf92bd7b2f8e8820f21480e923afc028219b"
+      "sha256": "ce3267feae3bade7ac87a15cc78cfce8d994030324f00e125463196720f73621"
     },
     {
       "scenario_id": "SCN-PERF-SCHEMA-CHECK-001",
       "path": "conformance/scenarios/performance/schema-check-001.json",
-      "sha256": "56b73fbca2c3a0c2b24267f1480c7d167a9f379cb98c719610f3787b1690f986"
+      "sha256": "3d1efb0e9f50194ec1c08666c2e76ec58bac7aa6db0220a3982279a9be298cc1"
     },
     {
       "scenario_id": "SCN-PERF-SEEDED-EMPTY-STARTUP-001",
       "path": "conformance/scenarios/performance/seeded-empty-startup-001.json",
-      "sha256": "6fe8e0352a1950218e2a6a3dc129f8a0a6e7fac0bee02f42df83154d9ccfaf07"
+      "sha256": "e8de26ed4c625d699a4ab1e1ce18533adc50f1216e2a51a6751c2df974ae6108"
     },
     {
       "scenario_id": "SCN-PERF-SHARED-PRIVATE-SCOPES-001",
       "path": "conformance/scenarios/performance/shared-private-scopes-001.json",
-      "sha256": "24660d512c79ca6496555b4e3e473e2352661e852ef447138035b3ea50054080"
+      "sha256": "872b49531597e5dd8a767ba356aaad0189d4a5ada1000e07ed07d0310d976161"
     },
     {
       "scenario_id": "SCN-PERF-STEADY-PULL-001",
       "path": "conformance/scenarios/performance/steady-pull-001.json",
-      "sha256": "7bb3346d20bfcace6cd494512a6dece8f3428e59bfdc725f1123f47f4958e941"
+      "sha256": "1a0dbebf11823aa245e1ee9ed9e4a1ecb4f811b886cc8dc4dc1888c9302fbf2f"
     },
     {
       "scenario_id": "SCN-PERF-WARM-CONNECT-001",
       "path": "conformance/scenarios/performance/warm-connect-001.json",
-      "sha256": "25990e4ee5debeee59cb4f66562a224701da565a294fa5f494aa77c30c1a1b67"
+      "sha256": "a7c36ce8faa82df0678253ab9bfa5e478a56de0b684c6ee7a52c4ff3ef4e000d"
     },
     {
       "scenario_id": "SCN-PULL-DIVERGENT-CHECKPOINTS-001",
       "path": "conformance/scenarios/server/pull-divergent-checkpoints-001.json",
-      "sha256": "15d701656bb31ae29378052561c968e12748ed81fcfdecf12dd1d38b4eefc4e3"
+      "sha256": "e5b33af882bc36fe892ff436c87537716360de7bc5d7baeef78331456fadec4d"
     },
     {
       "scenario_id": "SCN-PULL-HYDRATION-FAILURE-001",
       "path": "conformance/scenarios/server/pull-hydration-failure-001.json",
-      "sha256": "bad367ecbf5b4f726bbc63ddce6cfe48312fa45c497c9e512aa4392840561320"
+      "sha256": "535da62d84de3247739962d9f0120e7591f25b8ff109a5228de71d6f8fd14bf5"
     },
     {
       "scenario_id": "SCN-PUSH-RESPONSE-LOSS-001",
       "path": "conformance/scenarios/server/push-response-loss-001.json",
-      "sha256": "deb0e07f2c193470428505fe5c49013df6663624fa03451cccc172bc0740990f"
+      "sha256": "c28c32ab896507f7d2b3cb84e6d8cd33267e8248a03ea8696f0537b280f219a6"
     },
     {
       "scenario_id": "SCN-PUSH-UNIT-CONSTRAINTS-001",
       "path": "conformance/scenarios/server/push-unit-constraints-001.json",
-      "sha256": "425e0561236eb55c7c69cda3257e57266265c33b65f5d83091f47ed94dd95939"
+      "sha256": "81834d5238ec22a09fcbaa2e38b94e61bc8334c16451c9bc6ec2adf98114bc85"
     },
     {
       "scenario_id": "SCN-REBUILD-FORGED-CURSOR-001",
       "path": "conformance/scenarios/server/rebuild-forged-cursor-001.json",
-      "sha256": "e628242cabc38929fca0c40d5969a00357cf52bd3a5d4d8ed1522c0b583ba262"
+      "sha256": "848e93643714a4ba6f5b527bb8c2c25b1f723a4e0dd1d877868fec30c1b7ec0d"
     },
     {
       "scenario_id": "SCN-REGISTRY-RELOAD-001",
       "path": "conformance/scenarios/server/registry-reload-001.json",
-      "sha256": "2f34bb636f20a9af40c309067bb5f643c60faf1b7f037c0995944445ca7f2e7e"
+      "sha256": "7034c61e8218a7eae10162794c739e66e0721339ef84765f02b7f69a75cc483e"
     },
     {
       "scenario_id": "SCN-RETENTION-RECONNECT-001",
       "path": "conformance/scenarios/server/retention-reconnect-001.json",
-      "sha256": "03771e643e5e56232cde52ca34f4a85c93dd9c4ae407ed746b18aae8cdaababb"
+      "sha256": "8f8d1fc34dfbd4e3080bdcf3b25825d648fee8a982b3a7a788099c5a06cebc0a"
     },
     {
       "scenario_id": "SCN-SCHEMA-QUEUED-MUTATION-001",
       "path": "conformance/scenarios/server/schema-queued-mutation-001.json",
-      "sha256": "77985bdae9ce15f260ae5ae4ef2a8d1b273e6efbca202ed0fca09db94f7d08c2"
+      "sha256": "23fc0ff7e5e4ae76cbb5c0854642b45ef435700f7b70f2a583535cc9d0e0aca9"
     },
     {
       "scenario_id": "SCN-SCOPE-ASSIGNMENT-BOUND-001",
       "path": "conformance/scenarios/server/scope-assignment-bound-001.json",
-      "sha256": "5b4a99f2f5b28d9a77084c080f9f7808a1e29c63462f23fbf0d22a8c2149748e"
+      "sha256": "32e885543674e5b4281d0e4a50222d554994e7bcba65d23e075ae098fe773ad4"
     },
     {
       "scenario_id": "SCN-SCOPE-ASSIGNMENT-PULL-001",
       "path": "conformance/scenarios/server/scope-assignment-pull-001.json",
-      "sha256": "e9d9db43299c125015629ca594912a4cac04ff7c9ffce8a1b99e0b54b2959c11"
+      "sha256": "587dc69680e2286e67a14a558d8e02bfc55fe0a44789a459f38597c42a9fd541"
     },
     {
       "scenario_id": "SCN-SCOPE-EMPTY-PULL-001",
       "path": "conformance/scenarios/server/scope-empty-pull-001.json",
-      "sha256": "886ff9224e0990e25941780e8a6e78e37eb7d752502a3f2ca54d46ff4785886c"
+      "sha256": "bcb97dbb1cc39051c2936d7baea885f2458aa2ff908d34e7b5d6f84ca40df581"
     },
     {
       "scenario_id": "SCN-WAL-DECODE-FAILURE-001",
       "path": "conformance/scenarios/server/wal-decode-failure-001.json",
-      "sha256": "4682acc8ec467b10f5672d0a540646cb1caa284ffc8a9649ecf410211d28aeba"
+      "sha256": "f36b496cc5fc7feb1d3b28885b74c72f223d3130256b7906263a23eede7c9252"
     },
     {
       "scenario_id": "SCN-WAL-ORDER-001",
       "path": "conformance/scenarios/server/wal-order-001.json",
-      "sha256": "4b071e8319a62231469aa8883c890ab135461282420844e645103f755f08d97e"
+      "sha256": "89e59c3e9afc6ef376babf6a016f1809d6746a407ddb08283cf02b7d14a632ec"
     }
   ]
 }

@@ -19,20 +19,31 @@ final class HttpClient: @unchecked Sendable {
         request: ConnectRequest,
         requestBody: Data? = nil
     ) async throws -> ConnectResponse {
+        try await connectWithCapabilities(request: request, requestBody: requestBody).response
+    }
+
+    func connectWithCapabilities(
+        request: ConnectRequest,
+        requestBody: Data? = nil
+    ) async throws -> (response: ConnectResponse, serverCapabilities: Set<String>?) {
         let body = try requestBody ?? connectRequestBody(request)
         let cursorObservation = connectCursorFingerprints(from: body)
-        let response: ConnectResponse = try await postData(
-            "/sync/connect",
-            data: body,
+        let url = config.serverURL.appendingPathComponent("/sync/connect")
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = body
+        let result: (response: ConnectResponse, body: Data, serverCapabilities: Set<String>?) = try await performWithBodyAndCapabilities(
+            urlRequest,
             retryContext: try retryContext(resumeState: .connecting, workIdentity: body),
             cursorFingerprints: cursorObservation?.fingerprints,
             cursorFingerprintsComplete: cursorObservation?.complete
         )
-        try response.validate(
+        try result.response.validate(
             existingScopes: request.knownScopes,
             requestScopeSetVersion: request.scopeSetVersion
         )
-        return response
+        return (response: result.response, serverCapabilities: result.serverCapabilities)
     }
 
     func connectRequestBody(_ request: ConnectRequest) throws -> Data {
@@ -150,6 +161,21 @@ final class HttpClient: @unchecked Sendable {
         cursorFingerprints: [String]? = nil,
         cursorFingerprintsComplete: Bool? = nil
     ) async throws -> (response: Resp, body: Data) {
+        let result: (response: Resp, body: Data, serverCapabilities: Set<String>?) = try await performWithBodyAndCapabilities(
+            request,
+            retryContext: retryContext,
+            cursorFingerprints: cursorFingerprints,
+            cursorFingerprintsComplete: cursorFingerprintsComplete
+        )
+        return (response: result.response, body: result.body)
+    }
+
+    private func performWithBodyAndCapabilities<Resp: Decodable>(
+        _ request: URLRequest,
+        retryContext: RetryContext?,
+        cursorFingerprints: [String]? = nil,
+        cursorFingerprintsComplete: Bool? = nil
+    ) async throws -> (response: Resp, body: Data, serverCapabilities: Set<String>?) {
         var req = request
 
         let token = try await config.authProvider()
@@ -171,7 +197,14 @@ final class HttpClient: @unchecked Sendable {
         case 200:
             do {
                 try Integrity.validateCanonicalWireJSON(data)
-                return (try decoder.decode(Resp.self, from: data), data)
+                let capabilities: Set<String>? = httpResponse.value(forHTTPHeaderField: "X-Synchro-Capabilities").map { header in
+                    Set(
+                        header.split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                    )
+                }
+                return (try decoder.decode(Resp.self, from: data), data, capabilities)
             } catch {
                 debugLogHTTPFailure(request: req, statusCode: httpResponse.statusCode)
                 throw SynchroError.invalidResponse(message: "decode failed: \(error.localizedDescription)")
@@ -254,9 +287,11 @@ final class HttpClient: @unchecked Sendable {
             throw SynchroError.serverError(status: httpResponse.statusCode, message: msg)
 
         case 426:
-            let minimumVersion = errorMessage(from: data) ?? "unknown"
+            let error = decodeProtocolError(from: data)
+            let minimumVersion = error?.minimumClientVersion ?? errorMessage(from: data) ?? "unknown"
+            let currentVersion = error?.receivedClientVersion ?? config.appVersion
             throw SynchroError.upgradeRequired(
-                currentVersion: config.appVersion,
+                currentVersion: currentVersion,
                 minimumVersion: minimumVersion
             )
 

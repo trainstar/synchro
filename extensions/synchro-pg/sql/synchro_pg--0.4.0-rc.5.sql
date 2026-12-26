@@ -391,12 +391,25 @@ CREATE TABLE IF NOT EXISTS sync_clients (
     is_active BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    connect_attempt_id UUID,
+    connect_attempt_fingerprint BYTEA,
     UNIQUE (user_id, client_id),
     CHECK (scope_set_version > 0 AND scope_set_version <= 9007199254740991),
     CHECK (client_generation > 0 AND client_generation <= 9007199254740991),
     CHECK (accepted_write_epoch > 0 AND accepted_write_epoch <= 9007199254740991),
     CHECK (generation_expires_at IS NULL OR generation_expires_at >= generation_created_at),
-    CHECK (last_acknowledged_at IS NULL OR last_acknowledged_at >= generation_created_at)
+    CHECK (last_acknowledged_at IS NULL OR last_acknowledged_at >= generation_created_at),
+    CONSTRAINT sync_clients_connect_attempt_check CHECK (
+        (
+            connect_attempt_id IS NULL
+            AND connect_attempt_fingerprint IS NULL
+        )
+        OR (
+            connect_attempt_id IS NOT NULL
+            AND connect_attempt_fingerprint IS NOT NULL
+            AND pg_catalog.octet_length(connect_attempt_fingerprint) = 32
+        )
+    )
 );
 ALTER TABLE sync_clients
     ADD COLUMN IF NOT EXISTS scope_set_version BIGINT NOT NULL DEFAULT 1;
@@ -2079,7 +2092,7 @@ AS 'MODULE_PATHNAME', 'synchro_complete_stream_reset_cleanup_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/client.rs:138
+-- synchro-pg/src/client.rs:145
 -- synchro_pg::client::synchro_connect
 CREATE  FUNCTION "synchro_connect"(
 	"p_user_id" TEXT, /* &str */
@@ -2091,7 +2104,7 @@ AS 'MODULE_PATHNAME', 'synchro_connect_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/client.rs:61
+-- synchro-pg/src/client.rs:67
 -- synchro_pg::client::synchro_contract_info
 CREATE  FUNCTION "synchro_contract_info"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2566,7 +2579,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2016
+-- synchro-pg/src/lib.rs:2029
 -- finalize
 
 DO $roles$

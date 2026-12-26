@@ -72,7 +72,18 @@ class HttpClient(
         ).also(Integrity::validateCanonicalWireJSON)
     }
 
-    internal suspend fun connectExact(request: ConnectRequest, requestJSON: String): ConnectResponse {
+    internal data class ConnectHTTPResponse(
+        val response: ConnectResponse,
+        val serverCapabilities: Set<String>?,
+    )
+
+    internal suspend fun connectExact(request: ConnectRequest, requestJSON: String): ConnectResponse =
+        connectExactWithCapabilities(request, requestJSON).response
+
+    internal suspend fun connectExactWithCapabilities(
+        request: ConnectRequest,
+        requestJSON: String,
+    ): ConnectHTTPResponse {
         val validatedRequestJSON = validateExactRequestJSON(request, requestJSON)
         val cursorObservation = config.transportObservationCollector?.let {
             val fingerprints = request.knownScopes.values.mapNotNull { it.cursor }
@@ -82,7 +93,7 @@ class HttpClient(
                 fingerprints.size <= TransportObservationCollector.maximumCursorFingerprints,
             )
         }
-        return post(
+        val result: HTTPResult<ConnectResponse> = postWithBody(
             "/sync/connect",
             validatedRequestJSON,
             RetryContext(RetryOperation.CONNECTING, validatedRequestJSON),
@@ -90,6 +101,7 @@ class HttpClient(
             cursorFingerprintsComplete = cursorObservation?.complete,
             requestFacts = transportRequestFacts(request),
         )
+        return ConnectHTTPResponse(result.value, result.serverCapabilities)
     }
 
     suspend fun pull(request: PullRequest): PullResponse =
@@ -294,7 +306,16 @@ class HttpClient(
             when (response.code) {
                 200 -> {
                     try {
-                        return HTTPResult(json.decodeFromString<Resp>(effectiveResponseBody), effectiveResponseBody)
+                        val capabilities = response.header("X-Synchro-Capabilities")?.let { header ->
+                            header.split(",")
+                                .mapNotNull { token -> token.trim().takeIf { it.isNotEmpty() } }
+                                .toSet()
+                        }
+                        return HTTPResult(
+                            json.decodeFromString<Resp>(effectiveResponseBody),
+                            effectiveResponseBody,
+                            capabilities,
+                        )
                     } catch (e: Exception) {
                         throw SynchroError.InvalidResponse("decode failed: ${e.message}")
                     }
@@ -351,10 +372,14 @@ class HttpClient(
                 }
 
                 426 -> {
-                    val msg = errorMessage(effectiveResponseBody) ?: "client upgrade required"
+                    val error = decodeProtocolError(effectiveResponseBody)
+                    val minimum = error?.minimumClientVersion
+                        ?: errorMessage(effectiveResponseBody)
+                        ?: "client upgrade required"
+                    val received = error?.receivedClientVersion ?: config.appVersion
                     throw SynchroError.UpgradeRequired(
-                        currentVersion = config.appVersion,
-                        minimumVersion = msg
+                        currentVersion = received,
+                        minimumVersion = minimum,
                     )
                 }
 
@@ -658,7 +683,11 @@ class HttpClient(
         }
     }
 
-    private data class HTTPResult<T>(val value: T, val bodyJSON: String)
+    private data class HTTPResult<T>(
+        val value: T,
+        val bodyJSON: String,
+        val serverCapabilities: Set<String>? = null,
+    )
     private data class PullCursorObservation(val fingerprints: List<String>, val complete: Boolean)
     private data class RetryContext(val interruptedOperation: String, val workIdentity: String)
 }

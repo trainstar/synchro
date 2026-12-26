@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{SecondsFormat, Timelike, Utc};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
+use sha2::{Digest, Sha256};
 use synchro_core::contract::{
     ConnectRequest, ConnectResponse, ContractViolation, ErrorBody, ErrorResponse,
     ProtocolErrorCode, SchemaAction, SchemaDescriptor, SchemaRef, ScopeAssignment,
@@ -12,6 +13,7 @@ use synchro_core::contract::{
 pub(crate) const SQL_CONTRACT_VERSION: i32 = 1;
 pub(crate) const PROTOCOL_VERSION: u32 = 3;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const SERVER_CAPABILITIES: &[&str] = &["atomic_push", "connect_attempt_id", "empty_column_insert"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClientConnectState {
@@ -26,12 +28,15 @@ struct StoredClientState {
     scope_set_version: i64,
     client_generation: i64,
     generation_expired: bool,
+    connect_attempt_id: Option<String>,
+    connect_attempt_fingerprint: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
 struct ClientConnectProposal {
     state: ClientConnectState,
-    generation_renewed: bool,
+    generation_transition_applied: bool,
+    requires_generation_cursor_reset: bool,
     assigned_history: Vec<String>,
     removed_history: Vec<String>,
 }
@@ -43,7 +48,7 @@ struct ScopeCursorUpdateInput<'a> {
     delta: &'a ScopeAssignmentDelta,
     schema_action: SchemaAction,
     affected_scopes: Option<&'a [String]>,
-    generation_renewed: bool,
+    requires_generation_cursor_reset: bool,
     client_generation: i64,
     current_schema_hash: &'a str,
 }
@@ -56,6 +61,7 @@ struct ContractInfo {
     library_build_fingerprint: &'static str,
     installed_build_fingerprint: Option<String>,
     extension_objects_current: bool,
+    capabilities: &'static [&'static str],
 }
 
 #[pg_extern]
@@ -71,6 +77,7 @@ fn synchro_contract_info() -> pgrx::JsonB {
                 |installed| installed == crate::build_fingerprint::library_fingerprint(),
             ),
             installed_build_fingerprint,
+            capabilities: SERVER_CAPABILITIES,
         })
         .unwrap(),
     )
@@ -186,10 +193,30 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
         }
 
         let prior = load_stored_client_state(client, p_user_id, &request.client_id);
-        if request.schema.is_fresh_sentinel() && prior.is_some() {
+        let attempt_fingerprint = connect_attempt_fingerprint(p_user_id, &request);
+        let recovered_attempt = match (
+            request.attempt_id.as_deref(),
+            attempt_fingerprint.as_deref(),
+            prior.as_ref(),
+        ) {
+            (Some(req_id), Some(req_fp), Some(prior_state))
+                if prior_state.connect_attempt_id.as_deref() == Some(req_id) =>
+            {
+                if prior_state.connect_attempt_fingerprint.as_deref() != Some(req_fp) {
+                    return protocol_error_response(
+                        ProtocolErrorCode::InvalidRequest,
+                        "connect attempt_id reused with different request",
+                        false,
+                    );
+                }
+                true
+            }
+            _ => false,
+        };
+        if request.schema.is_fresh_sentinel() && prior.is_some() && !recovered_attempt {
             return invalid_schema_reference_response(request.schema.clone());
         }
-        if prior.is_some() && request.client_generation.is_none() {
+        if prior.is_some() && request.client_generation.is_none() && !recovered_attempt {
             return invalid_schema_reference_response(request.schema.clone());
         }
 
@@ -210,12 +237,15 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
             .unwrap_or_else(|err| pgrx::error!("locking connect decision state: {}", err));
         let current_manifest = crate::schema::load_latest_schema_manifest(client);
         let server_scopes = load_authoritative_scopes(client, p_user_id);
-        let withdrawn_seeded_scopes = if prior.is_none() {
+        let is_first_connect_or_recovery =
+            (prior.is_none() || recovered_attempt) && request.client_generation.is_none();
+        let is_first_connect = prior.is_none() && request.client_generation.is_none();
+        let withdrawn_seeded_scopes = if is_first_connect {
             crate::portable_seed::verified_withdrawn_seed_scopes(client, &request, &server_scopes)
         } else {
             std::collections::BTreeSet::new()
         };
-        if prior.is_none()
+        if is_first_connect
             && request.known_scopes.keys().any(|scope| {
                 !server_scopes.contains(scope) && !withdrawn_seeded_scopes.contains(scope)
             })
@@ -252,9 +282,7 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
                 }
             }
         };
-        let receipts_validated = request.seed_receipts.is_some()
-            && prior.is_none()
-            && request.client_generation.is_none();
+        let receipts_validated = request.seed_receipts.is_some() && is_first_connect_or_recovery;
         let parses_cursors = !request.schema.is_fresh_sentinel()
             && request.schema_reset != Some(true)
             && matches!(
@@ -272,7 +300,10 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
                     && cursor_ref.cursor.is_some()
                     && server_scopes.contains(scope_id)
                     && match prior.as_ref() {
-                        Some(prior) => request.client_generation == Some(prior.client_generation),
+                        Some(prior) => {
+                            request.client_generation == Some(prior.client_generation)
+                                && !prior.generation_expired
+                        }
                         None => {
                             request.client_generation.is_none()
                                 && !affected_scopes
@@ -324,13 +355,14 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
             p_user_id,
             &request,
             prior.as_ref(),
+            recovered_attempt,
             &server_scopes,
             schema_action,
         ) {
             return response;
         }
         let seed_positions = match request.seed_receipts.as_ref() {
-            Some(receipts) if prior.is_none() && request.client_generation.is_none() => {
+            Some(receipts) if is_first_connect_or_recovery => {
                 match crate::portable_seed::validate_seed_receipts(
                     client,
                     receipts,
@@ -349,7 +381,13 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
             }
             None => BTreeMap::new(),
         };
-        let proposal = match propose_client_connect_state(&request, prior, &server_scopes) {
+        let prior_generation = prior.as_ref().map(|p| p.client_generation);
+        let proposal = match propose_client_connect_state(
+            &request,
+            prior,
+            recovered_attempt,
+            &server_scopes,
+        ) {
             Ok(proposal) => proposal,
             Err(response) => return response,
         };
@@ -366,6 +404,8 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
             p_user_id,
             &request,
             &proposal,
+            prior_generation,
+            recovered_attempt,
             &withdrawn_seeded_scopes,
         ) {
             return protocol_error_response(
@@ -402,7 +442,7 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
                 delta: &scopes,
                 schema_action,
                 affected_scopes: affected_scopes.as_deref(),
-                generation_renewed: proposal.generation_renewed,
+                requires_generation_cursor_reset: proposal.requires_generation_cursor_reset,
                 client_generation: proposal.state.client_generation,
                 current_schema_hash: &current_manifest.schema_hash,
             },
@@ -412,7 +452,13 @@ fn synchro_connect(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
         };
 
         // Every result-valued rejection precedes this first request-dependent write.
-        persist_client_connect_state(client, p_user_id, &request, &proposal);
+        persist_client_connect_state(
+            client,
+            p_user_id,
+            &request,
+            &proposal,
+            attempt_fingerprint.as_deref(),
+        );
 
         for scope in &mut scopes.add {
             let Some(position) = seed_positions.get(&scope.id) else {
@@ -653,11 +699,66 @@ pub(crate) fn acquire_client_identity_lock(
         .unwrap_or_else(|err| pgrx::error!("locking sync client identity: {}", err));
 }
 
+fn connect_attempt_fingerprint(user_id: &str, request: &ConnectRequest) -> Option<Vec<u8>> {
+    let attempt_id = request.attempt_id.as_deref()?;
+    let mut hasher = Sha256::new();
+    fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    hasher.update(b"synchro-connect-attempt-v1\0");
+    feed_bytes(&mut hasher, user_id.as_bytes());
+    feed_bytes(&mut hasher, request.client_id.as_bytes());
+    feed_bytes(&mut hasher, attempt_id.as_bytes());
+    match request.client_generation {
+        Some(generation) => {
+            hasher.update([1u8]);
+            hasher.update(generation.to_be_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    feed_bytes(&mut hasher, request.platform.as_bytes());
+    feed_bytes(&mut hasher, request.app_version.as_bytes());
+    hasher.update(request.protocol_version.to_be_bytes());
+    match request.schema_reset {
+        None => hasher.update([0u8]),
+        Some(false) => hasher.update([1u8]),
+        Some(true) => hasher.update([2u8]),
+    }
+    hasher.update(request.schema.version.to_be_bytes());
+    feed_bytes(&mut hasher, request.schema.hash.as_bytes());
+    hasher.update(request.scope_set_version.to_be_bytes());
+    hasher.update((request.known_scopes.len() as u64).to_be_bytes());
+    for (scope_id, cursor_ref) in &request.known_scopes {
+        feed_bytes(&mut hasher, scope_id.as_bytes());
+        match cursor_ref.cursor.as_deref() {
+            Some(cursor) => {
+                hasher.update([1u8]);
+                feed_bytes(&mut hasher, cursor.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+    }
+    match request.seed_receipts.as_ref() {
+        Some(receipts) => {
+            hasher.update([1u8]);
+            hasher.update((receipts.len() as u64).to_be_bytes());
+            for (scope_id, receipt) in receipts {
+                feed_bytes(&mut hasher, scope_id.as_bytes());
+                feed_bytes(&mut hasher, receipt.as_bytes());
+            }
+        }
+        None => hasher.update([0u8]),
+    }
+    Some(hasher.finalize().to_vec())
+}
+
 fn prevalidate_scope_cursor_replacements(
     client: &SpiClient<'_>,
     user_id: &str,
     request: &ConnectRequest,
     prior: Option<&StoredClientState>,
+    recovered_attempt: bool,
     assigned_scopes: &[String],
     schema_action: SchemaAction,
 ) -> Result<(), pgrx::JsonB> {
@@ -673,7 +774,10 @@ fn prevalidate_scope_cursor_replacements(
     let Some(prior) = prior else {
         return Ok(());
     };
-    if request.client_generation != Some(prior.client_generation) {
+    if prior.generation_expired || request.client_generation != Some(prior.client_generation) {
+        return Ok(());
+    }
+    if recovered_attempt && request.client_generation.is_none() {
         return Ok(());
     }
 
@@ -739,7 +843,9 @@ fn load_stored_client_state(
                     generation_expires_at IS NOT NULL
                     OR NOT is_active
                     OR COALESCE(last_acknowledged_at, generation_created_at)
-                       <= now() - interval '30 days' AS generation_expired
+                       <= now() - interval '30 days' AS generation_expired,
+                    connect_attempt_id::text AS connect_attempt_id,
+                    connect_attempt_fingerprint
              FROM sync_clients
              WHERE user_id = $1 AND client_id = $2
              FOR UPDATE",
@@ -767,6 +873,12 @@ fn load_stored_client_state(
             .get_by_name::<bool, &str>("generation_expired")
             .unwrap_or(None)
             .unwrap_or(false),
+        connect_attempt_id: row
+            .get_by_name::<String, &str>("connect_attempt_id")
+            .unwrap_or(None),
+        connect_attempt_fingerprint: row
+            .get_by_name::<Vec<u8>, &str>("connect_attempt_fingerprint")
+            .unwrap_or(None),
     })
 }
 
@@ -837,11 +949,13 @@ pub(crate) fn load_authoritative_scopes(client: &SpiClient<'_>, user_id: &str) -
 fn propose_client_connect_state(
     request: &ConnectRequest,
     prior: Option<StoredClientState>,
+    recovered_attempt: bool,
     server_scopes: &[String],
 ) -> Result<ClientConnectProposal, pgrx::JsonB> {
     let (
         client_generation,
-        generation_renewed,
+        generation_transition_applied,
+        requires_generation_cursor_reset,
         prior_scope_set_version,
         prior_scopes,
         client_was_new,
@@ -854,10 +968,10 @@ fn propose_client_connect_state(
                     false,
                 ));
             }
-            (1, false, 1, Vec::new(), true)
+            (1, false, false, 1, Vec::new(), true)
         }
         Some(prior) => {
-            if request.client_generation != Some(prior.client_generation) {
+            if !recovered_attempt && request.client_generation != Some(prior.client_generation) {
                 return Err(protocol_error_response(
                     ProtocolErrorCode::InvalidRequest,
                     "invalid connect request",
@@ -873,14 +987,20 @@ fn propose_client_connect_state(
                 (
                     next,
                     true,
+                    true,
                     prior.scope_set_version,
                     prior.bucket_subs,
                     false,
                 )
             } else {
+                let recovered_renewal = recovered_attempt
+                    && request
+                        .client_generation
+                        .is_some_and(|presented| presented < prior.client_generation);
                 (
                     prior.client_generation,
                     false,
+                    recovered_renewal,
                     prior.scope_set_version,
                     prior.bucket_subs,
                     false,
@@ -897,7 +1017,7 @@ fn propose_client_connect_state(
     let (assigned_history, removed_history) = scope_history_changes(
         &prior_scopes,
         server_scopes,
-        client_was_new || generation_renewed,
+        client_was_new || generation_transition_applied,
     );
 
     Ok(ClientConnectProposal {
@@ -906,7 +1026,8 @@ fn propose_client_connect_state(
             scope_set_version,
             client_generation,
         },
-        generation_renewed,
+        generation_transition_applied,
+        requires_generation_cursor_reset,
         assigned_history,
         removed_history,
     })
@@ -920,19 +1041,41 @@ fn known_scopes_were_assigned(
     user_id: &str,
     request: &ConnectRequest,
     proposal: &ClientConnectProposal,
+    _prior_generation: Option<i64>,
+    recovered_attempt: bool,
     withdrawn_seeded_scopes: &std::collections::BTreeSet<String>,
 ) -> bool {
-    let mut unrecorded = request.known_scopes.keys().filter(|scope| {
-        let recorded = proposal.assigned_history.contains(scope)
-            || proposal.removed_history.contains(scope)
-            || (request.client_generation.is_none() && withdrawn_seeded_scopes.contains(*scope));
-        !recorded
-    });
+    // An authenticated exact replay already matched the stored SHA-256 request
+    // fingerprint from when this connect attempt originally passed scope
+    // validation and committed. Current authorization is still recomputed
+    // freshly and any seed continuation still requires live receipt validation.
+    if recovered_attempt {
+        return true;
+    }
+    let unrecorded: Vec<String> = request
+        .known_scopes
+        .keys()
+        .filter(|scope| {
+            let recorded = proposal.assigned_history.contains(scope)
+                || proposal.removed_history.contains(scope)
+                || (request.client_generation.is_none()
+                    && withdrawn_seeded_scopes.contains(*scope));
+            !recorded
+        })
+        .cloned()
+        .collect();
+    if unrecorded.is_empty() {
+        return true;
+    }
     match request.client_generation {
-        Some(generation) => {
-            scopes_were_assigned(client, user_id, &request.client_id, generation, unrecorded)
-        }
-        None => unrecorded.next().is_none(),
+        Some(generation) => scopes_were_assigned(
+            client,
+            user_id,
+            &request.client_id,
+            generation,
+            unrecorded.iter(),
+        ),
+        None => false,
     }
 }
 
@@ -941,6 +1084,7 @@ fn persist_client_connect_state(
     user_id: &str,
     request: &ConnectRequest,
     proposal: &ClientConnectProposal,
+    attempt_fingerprint: Option<&[u8]>,
 ) {
     let server_scopes = &proposal.state.bucket_subs;
     client
@@ -949,8 +1093,12 @@ fn persist_client_connect_state(
                  user_id, client_id, platform, app_version, bucket_subs,
                  scope_set_version, client_generation, accepted_write_epoch,
                  generation_created_at, generation_expires_at,
-                 last_acknowledged_at, is_active
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, now(), NULL, NULL, true)
+                 last_acknowledged_at, is_active,
+                 connect_attempt_id, connect_attempt_fingerprint
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7, 1, now(), NULL, NULL, true,
+                 $8::uuid, $9
+             )
              ON CONFLICT (user_id, client_id) DO UPDATE SET
                  platform = EXCLUDED.platform,
                  app_version = EXCLUDED.app_version,
@@ -973,7 +1121,9 @@ fn persist_client_connect_state(
                      ELSE sync_clients.last_acknowledged_at
                  END,
                  is_active = true,
-                 updated_at = now()",
+                 updated_at = now(),
+                 connect_attempt_id = EXCLUDED.connect_attempt_id,
+                 connect_attempt_fingerprint = EXCLUDED.connect_attempt_fingerprint",
             None,
             &[
                 user_id.into(),
@@ -983,11 +1133,13 @@ fn persist_client_connect_state(
                 server_scopes.to_vec().into(),
                 proposal.state.scope_set_version.into(),
                 proposal.state.client_generation.into(),
+                request.attempt_id.as_deref().into(),
+                attempt_fingerprint.into(),
             ],
         )
         .unwrap_or_else(|err| pgrx::error!("persisting sync client state: {}", err));
 
-    if proposal.generation_renewed {
+    if proposal.generation_transition_applied {
         client
             .update(
                 "DELETE FROM sync_client_checkpoints
@@ -1254,7 +1406,7 @@ fn build_scope_cursor_updates(
         {
             continue;
         }
-        if input.generation_renewed || reset || affected.contains(scope_id.as_str()) {
+        if input.requires_generation_cursor_reset || reset || affected.contains(scope_id.as_str()) {
             updates.insert(scope_id.clone(), None);
             continue;
         }

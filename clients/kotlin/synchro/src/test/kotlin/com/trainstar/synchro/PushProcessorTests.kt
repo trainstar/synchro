@@ -2455,6 +2455,142 @@ class PushProcessorTests {
         }
     }
 
+    @Test
+    fun pushGatesAtomicAndEmptyColumnInsertBeforeSealingBatch() = runTest {
+        val (database, tracker, processor) = environment()
+        val client = clientFor(database)
+        client.atomicWriteTransaction { transaction ->
+            transaction.insertOrder("g1", "grouped")
+            transaction.insertOrder("g2", "grouped")
+        }
+        val server = MockWebServer()
+        server.start()
+        try {
+            val atomicError = runCatching {
+                processor.processPush(
+                    http(server),
+                    "device-1",
+                    1,
+                    1,
+                    PROTOCOL_TEST_SCHEMA_HASH,
+                    listOf(localTable),
+                    configuredServerCapabilities = emptySet(),
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected BlockingFailure, got $atomicError", atomicError is SynchroError.BlockingFailure)
+            val atomicFailure = (atomicError as SynchroError.BlockingFailure).failure
+            assertEquals(SyncFailureCode.UPGRADE_REQUIRED, atomicFailure.code)
+            assertEquals(SyncRecoveryAction.RETRY, atomicFailure.recoveryAction)
+            assertEquals("atomic_push", atomicFailure.metadata["required_capability"])
+            assertEquals(0, server.requestCount)
+            assertEquals(
+                0L,
+                database.queryOne("SELECT COUNT(*) AS count FROM _synchro_push_batches")!!.getValue("count"),
+            )
+            assertEquals(listOf("g1", "g2"), tracker.pendingChanges().map { it.recordID })
+            assertEquals(
+                listOf("captured", "captured"),
+                listOf(ledgerID(database, "g1"), ledgerID(database, "g2")).map { lifecycleState(database, it) },
+            )
+        } finally {
+            server.shutdown()
+        }
+
+        // Empty-column insert table (no writable columns).
+        val emptyInsertTable = SchemaTable(
+            tableName = "markers",
+            updatedAtColumn = "updated_at",
+            deletedAtColumn = "deleted_at",
+            primaryKey = listOf("id"),
+            columns = listOf(
+                SchemaColumn("id", logicalType = "string", nullable = false, isPrimaryKey = true),
+                SchemaColumn("updated_at", logicalType = "datetime", nullable = false),
+                SchemaColumn("deleted_at", logicalType = "datetime"),
+            ),
+        )
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db2 = databases.create(context)
+        installTestSchema(
+            db2,
+            SchemaResponse(1, PROTOCOL_TEST_SCHEMA_HASH, "2026-01-01T00:00:00.000000Z", listOf(emptyInsertTable)),
+        )
+        db2.execute(
+            "INSERT INTO markers (id, updated_at) VALUES (?, ?)",
+            arrayOf("m1", "2026-01-01T00:00:00.000000Z"),
+        )
+        db2.writeTransaction { db ->
+            SynchroMeta.setServerCapabilities(db, setOf("atomic_push"))
+        }
+        val tracker2 = ChangeTracker(db2)
+        val processor2 = PushProcessor(db2, tracker2)
+        val server2 = MockWebServer()
+        server2.start()
+        try {
+            val emptyInsertError = runCatching {
+                processor2.processPush(
+                    http(server2),
+                    "device-1",
+                    1,
+                    1,
+                    PROTOCOL_TEST_SCHEMA_HASH,
+                    listOf(emptyInsertTable.localSchema),
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected BlockingFailure, got $emptyInsertError", emptyInsertError is SynchroError.BlockingFailure)
+            val emptyFailure = (emptyInsertError as SynchroError.BlockingFailure).failure
+            assertEquals(SyncFailureCode.UPGRADE_REQUIRED, emptyFailure.code)
+            assertEquals(SyncRecoveryAction.RETRY, emptyFailure.recoveryAction)
+            assertEquals("empty_column_insert", emptyFailure.metadata["required_capability"])
+            assertEquals(0, server2.requestCount)
+            assertEquals(
+                0L,
+                db2.queryOne("SELECT COUNT(*) AS count FROM _synchro_push_batches")!!.getValue("count"),
+            )
+            assertEquals(listOf("m1"), tracker2.pendingChanges().map { it.recordID })
+        } finally {
+            server2.shutdown()
+        }
+
+        // Renewal must also gate atomic successor batches when server capabilities drop atomic_push.
+        val (renewDB, _, renewProcessor) = environment()
+        clientFor(renewDB).atomicWriteTransaction { transaction ->
+            transaction.insertOrder("r1", "renewed")
+            transaction.insertOrder("r2", "renewed")
+        }
+        val renewServer = MockWebServer()
+        renewServer.enqueue(
+            MockResponse().setResponseCode(409).setBody(
+                """{"error":{"code":"client_generation_expired","message":"generation expired","retryable":false,"current_client_generation":2}}""",
+            ),
+        )
+        renewServer.start()
+        try {
+            assertTrue(
+                runCatching {
+                    renewProcessor.processPush(http(renewServer), "device-1", 1, 1, PROTOCOL_TEST_SCHEMA_HASH, listOf(localTable))
+                }.exceptionOrNull() is PushRenewalRequiredException,
+            )
+            val renewError = runCatching {
+                renewProcessor.renewRequiredBatches(
+                    "device-1",
+                    2,
+                    1,
+                    PROTOCOL_TEST_SCHEMA_HASH,
+                    listOf(localTable),
+                    configuredServerCapabilities = emptySet(),
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected BlockingFailure on renewal, got $renewError", renewError is SynchroError.BlockingFailure)
+            assertEquals(SyncRecoveryAction.RETRY, (renewError as SynchroError.BlockingFailure).failure.recoveryAction)
+            assertEquals(
+                0L,
+                renewDB.queryOne("SELECT COUNT(*) AS count FROM _synchro_push_batches WHERE state = 'pending'")!!.getValue("count"),
+            )
+        } finally {
+            renewServer.shutdown()
+        }
+    }
+
     private companion object {
         const val MAX_ATOMIC_GROUP_MUTATIONS = 1_000
     }

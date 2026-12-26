@@ -145,7 +145,7 @@ fn deactivate_stale_clients(client: &mut SpiClient<'_>, threshold: &str, batch_s
                      AND generation_expires_at <= pg_catalog.statement_timestamp()
                  )
                  OR GREATEST(
-                     created_at,
+                     generation_created_at,
                      COALESCE(last_sync_at, '-infinity'::timestamptz),
                      COALESCE(last_acknowledged_at, '-infinity'::timestamptz)
                  ) < pg_catalog.statement_timestamp() - $1::interval

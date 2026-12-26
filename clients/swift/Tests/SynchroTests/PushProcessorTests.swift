@@ -2321,6 +2321,119 @@ final class PushProcessorTests: XCTestCase {
         )
     }
 
+    func testPushGatesAtomicAndEmptyColumnInsertBeforeSealingBatch() async throws {
+        let (db, tracker, processor) = try makeTestEnv()
+        defer { try? db.close() }
+        try db.applicationAtomicWriteTransaction(
+            validate: { connection, groupID in
+                try processor.validateAtomicGroup(connection, groupID: groupID, clientID: "test-device")
+            }
+        ) { transaction in
+            try transaction.execute(
+                "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES (?, ?, ?, ?)",
+                params: ["g1", "a", "u1", "2026-01-01T10:00:00.000Z"]
+            )
+            try transaction.execute(
+                "INSERT INTO orders (id, ship_address, user_id, updated_at) VALUES (?, ?, ?, ?)",
+                params: ["g2", "b", "u1", "2026-01-01T10:00:00.000Z"]
+            )
+        }
+
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        defer {
+            MockURLProtocol.requestHandler = nil
+            session.invalidateAndCancel()
+        }
+        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        MockURLProtocol.requestHandler = { _ in
+            requestCount.withLock { $0 += 1 }
+            throw URLError(.cannotConnectToHost)
+        }
+        let httpClient = HttpClient(
+            config: SynchroConfig(
+                dbPath: db.path,
+                serverURL: URL(string: "http://test.local")!,
+                authProvider: { "test-token" },
+                clientID: "test-device",
+                appVersion: "1.0.0"
+            ),
+            session: session
+        )
+
+        do {
+            _ = try await processor.processPush(
+                httpClient: httpClient,
+                clientID: "test-device",
+                clientGeneration: 1,
+                schemaVersion: 1,
+                schemaHash: protocolTestSchemaHash,
+                syncedTables: [testTable.localSchema],
+                configuredServerCapabilities: []
+            )
+            XCTFail("Expected recoverable blocked failure when server lacks atomic_push")
+        } catch let error as SynchroError {
+            guard case .blocked(let failure) = error else {
+                return XCTFail("Expected blocked failure, got \(error)")
+            }
+            XCTAssertEqual(failure.code, .upgradeRequired)
+            XCTAssertEqual(failure.recoveryAction, .retry)
+            XCTAssertEqual(failure.metadata["required_capability"], "atomic_push")
+        }
+        XCTAssertEqual(requestCount.withLock { $0 }, 0)
+        XCTAssertEqual(
+            try db.queryOne("SELECT COUNT(*) AS count FROM _synchro_push_batches", params: nil)?["count"] as Int?,
+            0
+        )
+        XCTAssertEqual(try tracker.pendingChanges().map(\.recordID), ["g1", "g2"])
+
+        let emptyInsertTable = SchemaTable(
+            tableName: "markers",
+            updatedAtColumn: "updated_at",
+            deletedAtColumn: "deleted_at",
+            primaryKey: ["id"],
+            columns: [
+                SchemaColumn(name: "id", logicalType: "string", nullable: false, isPrimaryKey: true),
+                SchemaColumn(name: "updated_at", logicalType: "datetime", nullable: false, isPrimaryKey: false),
+                SchemaColumn(name: "deleted_at", logicalType: "datetime", nullable: true, isPrimaryKey: false),
+            ]
+        )
+        let (db2, tracker2, processor2) = try makeTestEnv(table: emptyInsertTable)
+        defer { try? db2.close() }
+        _ = try db2.execute(
+            "INSERT INTO markers (id, updated_at) VALUES (?, ?)",
+            params: ["m1", "2026-01-01T10:00:00.000Z"]
+        )
+        try db2.writeTransaction { connection in
+            try SynchroMeta.setServerCapabilities(connection, capabilities: ["atomic_push"])
+        }
+        do {
+            _ = try await processor2.processPush(
+                httpClient: httpClient,
+                clientID: "test-device",
+                clientGeneration: 1,
+                schemaVersion: 1,
+                schemaHash: protocolTestSchemaHash,
+                syncedTables: [emptyInsertTable.localSchema]
+            )
+            XCTFail("Expected recoverable blocked failure when server lacks empty_column_insert")
+        } catch let error as SynchroError {
+            guard case .blocked(let failure) = error else {
+                return XCTFail("Expected blocked failure, got \(error)")
+            }
+            XCTAssertEqual(failure.code, .upgradeRequired)
+            XCTAssertEqual(failure.recoveryAction, .retry)
+            XCTAssertEqual(failure.metadata["required_capability"], "empty_column_insert")
+        }
+        XCTAssertEqual(requestCount.withLock { $0 }, 0)
+        XCTAssertEqual(
+            try db2.queryOne("SELECT COUNT(*) AS count FROM _synchro_push_batches", params: nil)?["count"] as Int?,
+            0
+        )
+        XCTAssertEqual(try tracker2.pendingChanges().map(\.recordID), ["m1"])
+    }
+
     private func lifecycleState(_ db: SynchroDatabase, mutationID: String) throws -> String? {
         try db.queryOne(
             "SELECT lifecycle_state FROM _synchro_pending_changes WHERE mutation_id = ?",

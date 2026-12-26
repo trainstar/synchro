@@ -32,7 +32,8 @@ final class PushProcessor: @unchecked Sendable {
         schemaHash: String,
         syncedTables: [LocalSchemaTable],
         batchSize: Int = 100,
-        expectedBatchID: String? = nil
+        expectedBatchID: String? = nil,
+        configuredServerCapabilities: Set<String>? = nil
     ) async throws -> PushOutcome? {
         guard let batch = try loadOrSealBatch(
             clientID: clientID,
@@ -41,7 +42,8 @@ final class PushProcessor: @unchecked Sendable {
             schemaHash: schemaHash,
             syncedTables: syncedTables,
             batchSize: batchSize,
-            expectedBatchID: expectedBatchID
+            expectedBatchID: expectedBatchID,
+            configuredServerCapabilities: configuredServerCapabilities
         ) else { return nil }
 
         let network: (response: PushResponse, body: Data)
@@ -322,7 +324,8 @@ final class PushProcessor: @unchecked Sendable {
         schemaHash: String,
         syncedTables: [LocalSchemaTable],
         batchSize: Int,
-        expectedBatchID: String?
+        expectedBatchID: String?,
+        configuredServerCapabilities: Set<String>? = nil
     ) throws -> SealedPushBatch? {
         try database.writeTransaction { db in
             var historicalSchemas: [HistoricalSchemaKey: [LocalSchemaTable]] = [:]
@@ -425,12 +428,19 @@ final class PushProcessor: @unchecked Sendable {
                     mutations.append(mutation)
                 }
             }
+            let isAtomic = pending.first?.atomicGroupID != nil
+            try requireBatchCapabilities(
+                db,
+                isAtomic: isAtomic,
+                mutations: mutations,
+                configuredServerCapabilities: configuredServerCapabilities
+            )
             let request = PushRequest(
                 clientID: clientID,
                 clientGeneration: clientGeneration,
                 batchID: batchID,
                 schema: requestSchema,
-                atomic: pending.first?.atomicGroupID == nil ? nil : true,
+                atomic: isAtomic ? true : nil,
                 mutations: mutations
             )
             let requestJSON = try encodeString(request)
@@ -612,12 +622,48 @@ final class PushProcessor: @unchecked Sendable {
     // MARK: - Internal (visible for testing)
 
     @discardableResult
+    private func requireBatchCapabilities(
+        _ db: GRDB.Database,
+        isAtomic: Bool,
+        mutations: [Mutation],
+        configuredServerCapabilities: Set<String>?
+    ) throws {
+        guard let effectiveCapabilities = try SynchroMeta.effectiveServerCapabilities(
+            db,
+            configuredServerCapabilities: configuredServerCapabilities
+        ) else {
+            return
+        }
+        let missingCapability: String?
+        if isAtomic && !effectiveCapabilities.contains("atomic_push") {
+            missingCapability = "atomic_push"
+        } else if mutations.contains(where: { $0.op == .insert && ($0.columns?.isEmpty ?? true) }),
+                  !effectiveCapabilities.contains("empty_column_insert") {
+            missingCapability = "empty_column_insert"
+        } else {
+            missingCapability = nil
+        }
+        if let missingCapability {
+            throw SynchroError.blocked(
+                SyncFailure(
+                    operation: .pushing,
+                    code: .upgradeRequired,
+                    retryable: false,
+                    message: "The connected server does not advertise the \(missingCapability) capability required for pending local writes.",
+                    recoveryAction: .retry,
+                    metadata: ["required_capability": missingCapability]
+                )
+            )
+        }
+    }
+
     func renewSealedBatchesAfterBindingChange(
         clientID: String,
         clientGeneration: Int64,
         schemaVersion: Int64,
         schemaHash: String,
-        syncedTables: [LocalSchemaTable]
+        syncedTables: [LocalSchemaTable],
+        configuredServerCapabilities: Set<String>? = nil
     ) throws -> Bool {
         try database.writeTransaction { db in
             let rows = try Row.fetchAll(
@@ -660,6 +706,12 @@ final class PushProcessor: @unchecked Sendable {
                 throw SynchroError.invalidResponse(message: "sealed push renewal membership is invalid")
             }
 
+            try requireBatchCapabilities(
+                db,
+                isAtomic: oldRequest.atomic == true,
+                mutations: oldRequest.mutations,
+                configuredServerCapabilities: configuredServerCapabilities
+            )
             let successor = PushRequest(
                 clientID: clientID,
                 clientGeneration: clientGeneration,

@@ -35,6 +35,7 @@ private struct SyncEngineState: Sendable {
 private struct ConnectOperationResult {
     let response: ConnectResponse
     let requestBody: Data
+    let serverCapabilities: Set<String>?
 }
 
 private struct LifecycleResources {
@@ -588,6 +589,7 @@ final class SyncEngine: @unchecked Sendable {
                     try await installConnectedState(
                         connectResult.response,
                         completedConnectRequestBody: connectResult.requestBody,
+                        serverCapabilities: connectResult.serverCapabilities,
                         lifecycleGeneration: generation
                     )
                     connected = true
@@ -976,13 +978,24 @@ final class SyncEngine: @unchecked Sendable {
         guard backoff.resumeState == .connecting else {
             throw SynchroError.invalidResponse(message: "durable retry does not identify a connect request")
         }
+        try pullProcessor.prepareSeedReceiptsForConnect()
         let requestBody = Data(backoff.workIdentity.utf8)
         let request = try decodeBackoffRequest(ConnectRequest.self, body: requestBody)
         guard request.clientID == clientID else {
             throw SynchroError.invalidResponse(message: "durable connect retry identity targets another client")
         }
-        let response = try await httpClient.connect(request: request, requestBody: requestBody)
-        return ConnectOperationResult(response: response, requestBody: requestBody)
+        let httpResult: (response: ConnectResponse, serverCapabilities: Set<String>?)
+        do {
+            httpResult = try await httpClient.connectWithCapabilities(request: request, requestBody: requestBody)
+        } catch let error as SynchroError {
+            handleConnectRejection(error, request: request, requestJSON: backoff.workIdentity)
+            throw error
+        }
+        return ConnectOperationResult(
+            response: httpResult.response,
+            requestBody: requestBody,
+            serverCapabilities: httpResult.serverCapabilities
+        )
     }
 
     private func resumeDurableWork(
@@ -995,6 +1008,7 @@ final class SyncEngine: @unchecked Sendable {
             try await installConnectedState(
                 connectResult.response,
                 completedConnectRequestBody: connectResult.requestBody,
+                serverCapabilities: connectResult.serverCapabilities,
                 lifecycleGeneration: lifecycleGeneration
             )
             try await runSyncCycle(lifecycleGeneration: lifecycleGeneration)
@@ -1083,7 +1097,8 @@ final class SyncEngine: @unchecked Sendable {
                     schemaHash: schemaHash,
                     syncedTables: syncedTables,
                     batchSize: config.pushBatchSize,
-                    expectedBatchID: expectedBatchID
+                    expectedBatchID: expectedBatchID,
+                    configuredServerCapabilities: config.serverCapabilities
                 )
             } catch is BindingRenewalError {
                 try await reconnectAfterBindingRenewal(lifecycleGeneration: lifecycleGeneration)
@@ -1388,44 +1403,113 @@ final class SyncEngine: @unchecked Sendable {
 
     // MARK: - Bootstrap
 
+    private func isDefinitiveConnectRejection(_ error: SynchroError) -> Bool {
+        switch error {
+        case .protocolError(let status, _, _), .serverError(let status, _):
+            return status == 400 || status == 409 || status == 422
+        default:
+            return false
+        }
+    }
+
+    private func isAttemptIDUnsupportedRejection(_ error: SynchroError, request: ConnectRequest) -> Bool {
+        guard request.attemptID != nil else { return false }
+        switch error {
+        case .protocolError(let status, _, let message), .serverError(let status, let message):
+            return status == 400 && message.lowercased().contains("attempt_id")
+        default:
+            return false
+        }
+    }
+
+    private func handleConnectRejection(_ error: SynchroError, request: ConnectRequest, requestJSON: String) {
+        guard isDefinitiveConnectRejection(error) else { return }
+        let attemptIDUnsupported = isAttemptIDUnsupportedRejection(error, request: request)
+        try? database.writeTransaction { db in
+            try SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON: requestJSON)
+            try SynchroMeta.clearMatchingBackoffRecord(
+                db,
+                resumeState: .connecting,
+                workIdentity: requestJSON
+            )
+            if attemptIDUnsupported {
+                try SynchroMeta.setServerCapabilities(db, capabilities: [])
+            }
+        }
+    }
+
     private func connect(schemaReset: Bool = false) async throws -> ConnectOperationResult {
         try pullProcessor.prepareSeedReceiptsForConnect()
-        let schemaState = try database.readTransaction { db in
-            (
-                version: try SynchroMeta.getInt64(db, key: .schemaVersion),
-                hash: try SynchroMeta.get(db, key: .schemaHash) ?? "",
-                clientGeneration: try SynchroMeta.getInt64(db, key: .clientGeneration),
-                scopeSetVersion: try SynchroMeta.getInt64(db, key: .scopeSetVersion),
-                seedReceipts: try SynchroMeta.getSeedReceipts(db),
-                knownScopes: try SynchroMeta.getAllScopes(db)
-            )
-        }
-
-        let request = ConnectRequest(
-            clientID: clientID,
-            clientGeneration: schemaState.clientGeneration > 0 ? schemaState.clientGeneration : nil,
-            platform: config.platform,
-            appVersion: config.appVersion,
-            protocolVersion: 3,
-            schemaReset: schemaReset ? true : nil,
-            schema: SchemaRef(version: schemaState.version, hash: schemaState.hash),
-            scopeSetVersion: schemaState.scopeSetVersion,
-            knownScopes: Dictionary(
-                uniqueKeysWithValues: schemaState.knownScopes.map { scope in
+        let prepared: (request: ConnectRequest, requestBody: Data, requestJSON: String) = try database.writeTransaction { db in
+            let seedReceipts = try SynchroMeta.getSeedReceipts(db)
+            let version = try SynchroMeta.getInt64(db, key: .schemaVersion)
+            let hash = try SynchroMeta.get(db, key: .schemaHash) ?? ""
+            let generation = try SynchroMeta.getInt64(db, key: .clientGeneration)
+            let currentGeneration: Int64? = generation > 0 ? generation : nil
+            let currentSchema = SchemaRef(version: version, hash: hash)
+            let scopeSetVersion = try SynchroMeta.getInt64(db, key: .scopeSetVersion)
+            let knownScopes = Dictionary(
+                uniqueKeysWithValues: try SynchroMeta.getAllScopes(db).map { scope in
                     (scope.scopeID, ScopeCursorRef(cursor: scope.cursor))
                 }
-            ),
-            seedReceipts: schemaState.seedReceipts.isEmpty ? nil : schemaState.seedReceipts
-        )
+            )
+            if let savedJSON = try SynchroMeta.getOutstandingConnectAttempt(db) {
+                let savedData = Data(savedJSON.utf8)
+                if let savedRequest = try? decodeBackoffRequest(ConnectRequest.self, body: savedData),
+                   savedRequest.clientID == clientID,
+                   savedRequest.clientGeneration == currentGeneration,
+                   (savedRequest.schemaReset == true) == schemaReset {
+                    return (savedRequest, savedData, savedJSON)
+                }
+                try SynchroMeta.clearOutstandingConnectAttempt(db)
+            }
 
-        let requestBody = try httpClient.connectRequestBody(request)
-        let response = try await httpClient.connect(request: request, requestBody: requestBody)
-        return ConnectOperationResult(response: response, requestBody: requestBody)
+            let effectiveCapabilities = try SynchroMeta.effectiveServerCapabilities(
+                db,
+                configuredServerCapabilities: config.serverCapabilities
+            )
+            let supportsAttemptID = effectiveCapabilities.map { $0.contains("connect_attempt_id") } ?? true
+
+            let request = ConnectRequest(
+                clientID: clientID,
+                clientGeneration: currentGeneration,
+                platform: config.platform,
+                appVersion: config.appVersion,
+                protocolVersion: 3,
+                schemaReset: schemaReset ? true : nil,
+                schema: currentSchema,
+                scopeSetVersion: scopeSetVersion,
+                knownScopes: knownScopes,
+                seedReceipts: seedReceipts.isEmpty ? nil : seedReceipts,
+                attemptID: supportsAttemptID ? UUID().uuidString.lowercased() : nil
+            )
+            let requestBody = try httpClient.connectRequestBody(request)
+            let requestJSON = try exactRequestJSON(requestBody)
+            try SynchroMeta.saveOutstandingConnectAttempt(db, requestJSON: requestJSON)
+            return (request, requestBody, requestJSON)
+        }
+
+        let httpResult: (response: ConnectResponse, serverCapabilities: Set<String>?)
+        do {
+            httpResult = try await httpClient.connectWithCapabilities(
+                request: prepared.request,
+                requestBody: prepared.requestBody
+            )
+        } catch let error as SynchroError {
+            handleConnectRejection(error, request: prepared.request, requestJSON: prepared.requestJSON)
+            throw error
+        }
+        return ConnectOperationResult(
+            response: httpResult.response,
+            requestBody: prepared.requestBody,
+            serverCapabilities: httpResult.serverCapabilities
+        )
     }
 
     func installConnectedState(
         _ response: ConnectResponse,
         completedConnectRequestBody: Data? = nil,
+        serverCapabilities: Set<String>? = nil,
         requiringChangeFrom oldBinding: (generation: Int64, schema: SchemaRef)? = nil,
         lifecycleGeneration expectedLifecycleGeneration: Int64? = nil
     ) async throws {
@@ -1433,6 +1517,7 @@ final class SyncEngine: @unchecked Sendable {
             guard let reason = response.schema.reason else {
                 throw SynchroError.invalidResponse(message: "unsupported schema action has no reason")
             }
+            let completedConnectRequestJSON = try completedConnectRequestBody.map(exactRequestJSON)
             try database.writeTransaction { db in
                 let existingGeneration = try SynchroMeta.getInt64(db, key: .clientGeneration)
                 if existingGeneration > response.clientGeneration {
@@ -1444,6 +1529,19 @@ final class SyncEngine: @unchecked Sendable {
                 }
                 for removedScopeID in response.scopes.remove {
                     try SynchroMeta.deleteScope(db, scopeID: removedScopeID)
+                }
+                if let serverCapabilities {
+                    try SynchroMeta.setServerCapabilities(db, capabilities: serverCapabilities)
+                } else if completedConnectRequestJSON != nil {
+                    try SynchroMeta.clearServerCapabilities(db)
+                }
+                if let completedConnectRequestJSON {
+                    try SynchroMeta.clearMatchingBackoffRecord(
+                        db,
+                        resumeState: .connecting,
+                        workIdentity: completedConnectRequestJSON
+                    )
+                    try SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON: completedConnectRequestJSON)
                 }
             }
             clientGeneration = response.clientGeneration
@@ -1482,9 +1580,14 @@ final class SyncEngine: @unchecked Sendable {
             completedConnectRequestJSON = nil
         }
 
-        let schemaChanged = response.schema.action == .replace || response.schema.action == .rebuildLocal
+        let sentSeedReceipts: [String: String] = completedConnectRequestBody.flatMap { body in
+            (try? decodeBackoffRequest(ConnectRequest.self, body: body))?.seedReceipts
+        } ?? [:]
+        let isSchemaReset = try loadBlockingFailure()?.recoveryAction == .schemaReset
+        let serverRequestedMigration = response.schema.action == .replace || response.schema.action == .rebuildLocal
+        var schemaChanged = false
         let schemaEvent: SyncSchemaEvent?
-        if schemaChanged {
+        if serverRequestedMigration {
             guard let manifest = connectSchema.manifest else {
                 throw SynchroError.invalidResponse(message: "schema action has no target manifest")
             }
@@ -1494,29 +1597,61 @@ final class SyncEngine: @unchecked Sendable {
                     hash: try SynchroMeta.get(db, key: .schemaHash) ?? ""
                 )
             }
-            let event = SyncSchemaEvent(
-                source: source,
-                target: SchemaRef(version: manifest.schemaVersion, hash: manifest.schemaHash),
-                action: response.schema.action
-            )
-            schemaEvent = event
-            if let expectedLifecycleGeneration {
-                try transition(to: .schemaApplying, lifecycleGeneration: expectedLifecycleGeneration)
+            let target = SchemaRef(version: manifest.schemaVersion, hash: manifest.schemaHash)
+            if isSchemaReset || source != target {
+                schemaChanged = true
+                let event = SyncSchemaEvent(
+                    source: source,
+                    target: target,
+                    action: response.schema.action
+                )
+                schemaEvent = event
+                if let expectedLifecycleGeneration {
+                    try transition(to: .schemaApplying, lifecycleGeneration: expectedLifecycleGeneration)
+                }
+                emitEvent(.schemaApplying(event))
+                _ = try schemaManager.prepareMigration(
+                    targetManifest: manifest,
+                    action: response.schema.action,
+                    affectedScopes: response.affectedScopes ?? [],
+                    scopeCursorUpdates: response.scopeCursorUpdates,
+                    schemaReset: isSchemaReset
+                )
+                try await config.transportObservationCollector?.pauseIfArmed(for: MigrationCheckpoint.prepared)
+            } else {
+                schemaEvent = nil
             }
-            emitEvent(.schemaApplying(event))
-            _ = try schemaManager.prepareMigration(
-                targetManifest: manifest,
-                action: response.schema.action,
-                affectedScopes: response.affectedScopes ?? [],
-                scopeCursorUpdates: response.scopeCursorUpdates,
-                schemaReset: try loadBlockingFailure()?.recoveryAction == .schemaReset
-            )
-            try await config.transportObservationCollector?.pauseIfArmed(for: MigrationCheckpoint.prepared)
         } else {
             schemaEvent = nil
         }
 
         try database.writeSchemaMigrationTransaction { db in
+            let currentSeedReceipts = try SynchroMeta.getSeedReceipts(db)
+            let invalidatedSeedScopes = Set(sentSeedReceipts.compactMap { scopeID, receipt in
+                currentSeedReceipts[scopeID] == receipt ? nil : scopeID
+            })
+            let effectiveScopeCursorUpdates: [String: String?]
+            let effectiveScopes: ScopeAssignmentDelta
+            if invalidatedSeedScopes.isEmpty {
+                effectiveScopeCursorUpdates = response.scopeCursorUpdates
+                effectiveScopes = response.scopes
+            } else {
+                var sanitizedUpdates = response.scopeCursorUpdates
+                for scopeID in invalidatedSeedScopes {
+                    if sanitizedUpdates[scopeID] != nil {
+                        sanitizedUpdates.updateValue(nil, forKey: scopeID)
+                    }
+                }
+                effectiveScopeCursorUpdates = sanitizedUpdates
+                effectiveScopes = ScopeAssignmentDelta(
+                    add: response.scopes.add.map { assignment in
+                        invalidatedSeedScopes.contains(assignment.id)
+                            ? ScopeAssignment(id: assignment.id, cursor: nil)
+                            : assignment
+                    },
+                    remove: response.scopes.remove
+                )
+            }
             if schemaChanged {
                 _ = try schemaManager.applyPreparedMigrationInTransaction(db)
             } else {
@@ -1528,17 +1663,17 @@ final class SyncEngine: @unchecked Sendable {
                 }
                 try SynchroMeta.applyScopeCursorUpdates(
                     db,
-                    updates: response.scopeCursorUpdates,
-                    affectedScopes: []
+                    updates: effectiveScopeCursorUpdates,
+                    affectedScopes: response.affectedScopes ?? []
                 )
             }
             try pullProcessor.installConnectedAssignmentInTransaction(
                 db,
-                delta: response.scopes,
+                delta: effectiveScopes,
                 scopeSetVersion: response.scopeSetVersion,
                 clientGeneration: response.clientGeneration,
                 syncedTables: connectSchema.tables,
-                scopeCursorUpdates: response.scopeCursorUpdates
+                scopeCursorUpdates: effectiveScopeCursorUpdates
             )
             try retireSupersededReadRetry(
                 db,
@@ -1547,11 +1682,20 @@ final class SyncEngine: @unchecked Sendable {
             )
             try SynchroMeta.bindClientIDAfterAuthenticatedConnect(db, clientID: clientID)
             try SynchroMeta.clearBlockingFailure(db)
+            if let serverCapabilities {
+                try SynchroMeta.setServerCapabilities(db, capabilities: serverCapabilities)
+            } else if completedConnectRequestJSON != nil {
+                try SynchroMeta.clearServerCapabilities(db)
+            }
             if let completedConnectRequestJSON {
                 try SynchroMeta.clearMatchingBackoffRecord(
                     db,
                     resumeState: .connecting,
                     workIdentity: completedConnectRequestJSON
+                )
+                try SynchroMeta.clearMatchingOutstandingConnectAttempt(
+                    db,
+                    requestJSON: completedConnectRequestJSON
                 )
             }
         }
@@ -1571,7 +1715,8 @@ final class SyncEngine: @unchecked Sendable {
             clientGeneration: response.clientGeneration,
             schemaVersion: connectSchema.version,
             schemaHash: connectSchema.hash,
-            syncedTables: connectSchema.tables
+            syncedTables: connectSchema.tables,
+            configuredServerCapabilities: config.serverCapabilities
         )
 
         if let expectedLifecycleGeneration {
@@ -1611,6 +1756,7 @@ final class SyncEngine: @unchecked Sendable {
         try await installConnectedState(
             connectResult.response,
             completedConnectRequestBody: connectResult.requestBody,
+            serverCapabilities: connectResult.serverCapabilities,
             requiringChangeFrom: oldBinding,
             lifecycleGeneration: lifecycleGeneration
         )

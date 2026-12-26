@@ -26,6 +26,7 @@ type RebuildRequest struct {
 var (
 	connectRequestMembers = []string{
 		"client_id",
+		"attempt_id",
 		"client_generation",
 		"platform",
 		"app_version",

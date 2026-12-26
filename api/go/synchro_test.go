@@ -921,6 +921,39 @@ func TestVersionCheckRequiresExactlyOneSupportedHeader(t *testing.T) {
 			if response.Code != tt.wantStatus {
 				t.Fatalf("status = %d, want %d", response.Code, tt.wantStatus)
 			}
+			if tt.wantStatus == http.StatusUpgradeRequired {
+				var raw map[string]map[string]any
+				if err := json.Unmarshal(response.Body.Bytes(), &raw); err != nil {
+					t.Fatalf("decode 426 raw body: %v", err)
+				}
+				errObj := raw["error"]
+				if _, ok := errObj["minimum_client_version"]; !ok {
+					t.Fatalf("missing minimum_client_version key in 426 response: %s", response.Body.String())
+				}
+				if _, ok := errObj["received_client_version"]; !ok {
+					t.Fatalf("missing received_client_version key in 426 response: %s", response.Body.String())
+				}
+				var env protocolErrorEnvelope
+				if err := json.Unmarshal(response.Body.Bytes(), &env); err != nil {
+					t.Fatalf("decode 426 body: %v", err)
+				}
+				if env.Error.Code != "upgrade_required" {
+					t.Fatalf("code = %q, want upgrade_required", env.Error.Code)
+				}
+				if env.Error.MinimumClientVersion == nil || *env.Error.MinimumClientVersion != "1.0.0" {
+					t.Fatalf("minimum_client_version = %v, want 1.0.0", env.Error.MinimumClientVersion)
+				}
+				wantReceived := ""
+				switch tt.name {
+				case "below minimum":
+					wantReceived = "0.9.9"
+				case "invalid":
+					wantReceived = "not-semver"
+				}
+				if env.Error.ReceivedClientVersion == nil || *env.Error.ReceivedClientVersion != wantReceived {
+					t.Fatalf("received_client_version = %v, want %q", env.Error.ReceivedClientVersion, wantReceived)
+				}
+			}
 		})
 	}
 }

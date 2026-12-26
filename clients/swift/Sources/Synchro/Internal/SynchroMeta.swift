@@ -12,6 +12,8 @@ enum MetaKey: String {
     case scopeSetVersion = "scope_set_version"
     case snapshotComplete = "snapshot_complete"
     case syncLock = "sync_lock"
+    case outstandingConnectAttempt = "outstanding_connect_attempt"
+    case serverCapabilities = "server_capabilities"
 }
 
 struct LocalScopeState: Sendable, Equatable {
@@ -771,6 +773,70 @@ enum SynchroMeta {
             db,
             resumeState: .rebuilding,
             workIdentity: backoff.workIdentity
+        )
+    }
+
+    static func effectiveServerCapabilities(
+        _ db: GRDB.Database,
+        configuredServerCapabilities: Set<String>?
+    ) throws -> Set<String>? {
+        let discovered = try getServerCapabilities(db)
+        switch (discovered, configuredServerCapabilities) {
+        case let (.some(d), .some(c)):
+            return d.intersection(c)
+        case let (.some(d), .none):
+            return d
+        case let (.none, c):
+            return c
+        }
+    }
+
+    static func getServerCapabilities(_ db: GRDB.Database) throws -> Set<String>? {
+        guard let raw = try get(db, key: .serverCapabilities) else { return nil }
+        if raw.isEmpty { return [] }
+        return Set(
+            raw.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+    }
+
+    static func setServerCapabilities(_ db: GRDB.Database, capabilities: Set<String>) throws {
+        try set(db, key: .serverCapabilities, value: capabilities.sorted().joined(separator: ","))
+    }
+
+    static func clearServerCapabilities(_ db: GRDB.Database) throws {
+        try db.execute(
+            sql: "DELETE FROM _synchro_meta WHERE key = ?",
+            arguments: [MetaKey.serverCapabilities.rawValue]
+        )
+    }
+
+    static func getOutstandingConnectAttempt(_ db: GRDB.Database) throws -> String? {
+        guard let raw = try get(db, key: .outstandingConnectAttempt), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    static func saveOutstandingConnectAttempt(_ db: GRDB.Database, requestJSON: String) throws {
+        try set(db, key: .outstandingConnectAttempt, value: requestJSON)
+    }
+
+    static func clearMatchingOutstandingConnectAttempt(_ db: GRDB.Database, requestJSON: String) throws {
+        if let existing = try get(db, key: .outstandingConnectAttempt),
+           utf8BytesEqual(existing, requestJSON) {
+            try db.execute(
+                sql: "DELETE FROM _synchro_meta WHERE key = ?",
+                arguments: [MetaKey.outstandingConnectAttempt.rawValue]
+            )
+        }
+    }
+
+    static func clearOutstandingConnectAttempt(_ db: GRDB.Database) throws {
+        try db.execute(
+            sql: "DELETE FROM _synchro_meta WHERE key = ?",
+            arguments: [MetaKey.outstandingConnectAttempt.rawValue]
         )
     }
 

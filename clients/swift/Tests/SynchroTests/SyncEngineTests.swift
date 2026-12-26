@@ -103,6 +103,167 @@ private func syncEngineAcceptingPushResponse(
 }
 
 final class SyncEngineTests: XCTestCase {
+    func testConnectPersistsAndReplaysAttemptIDAcrossRestartAfterNetworkLoss() async throws {
+        defer { MockURLProtocol.requestHandler = nil }
+        let dbPath = tempDBPath()
+        let connectResponseData = try syncEngineJSONData(connectJSON)
+        let rebuildResponseData = try syncEngineJSONData(rebuildJSON(finalCursor: "scope_cursor_1"))
+        let pullResponseData = try syncEnginePullData(scopeID: scopeID, cursor: "scope_cursor_2")
+
+        let state = OSAllocatedUnfairLock(initialState: (connectBodies: [Data](), failFirst: true))
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/sync/connect") {
+                let body = try XCTUnwrap(request.bodyData())
+                let shouldFail = state.withLock { current -> Bool in
+                    current.connectBodies.append(body)
+                    if current.failFirst {
+                        current.failFirst = false
+                        return true
+                    }
+                    return false
+                }
+                if shouldFail {
+                    throw URLError(.networkConnectionLost)
+                }
+                return syncEngineResponse(
+                    request,
+                    body: connectResponseData,
+                    headerFields: [
+                        "Content-Type": "application/json",
+                        "X-Synchro-Capabilities": "atomic_push,connect_attempt_id,empty_column_insert",
+                    ]
+                )
+            }
+            if path.hasSuffix("/sync/rebuild") {
+                return syncEngineResponse(request, body: rebuildResponseData)
+            }
+            if path.hasSuffix("/sync/pull") {
+                return syncEngineResponse(request, body: pullResponseData)
+            }
+            XCTFail("Unexpected path \(path)")
+            return syncEngineResponse(request, statusCode: 500, body: Data("{}".utf8))
+        }
+
+        let (firstEngine, firstDB) = try makeIntegrationEnv(dbPath: dbPath, maxRetryAttempts: 0)
+        try await firstEngine.start()
+        let savedAttempt = try firstDB.readTransaction { try SynchroMeta.getOutstandingConnectAttempt($0) }
+        let firstBody = try XCTUnwrap(state.withLock { $0.connectBodies.first })
+        XCTAssertEqual(savedAttempt, String(data: firstBody, encoding: .utf8))
+        let firstJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: firstBody) as? [String: Any])
+        XCTAssertNotNil(firstJSON["attempt_id"] as? String)
+        await firstEngine.stop()
+        // Simulate process death before durable backoff could be written so recovery relies
+        // purely on the pre-send persisted outstanding connect attempt.
+        try firstDB.writeTransaction { db in
+            try db.execute(sql: "DELETE FROM _synchro_backoff")
+        }
+        try firstDB.close()
+
+        let (restartedEngine, restartedDB) = try makeIntegrationEnv(dbPath: dbPath)
+        defer {
+            try? restartedDB.close()
+        }
+        try await restartedEngine.start()
+        XCTAssertEqual(restartedEngine.getSyncStatus(), .ready)
+        let bodies = state.withLock { $0.connectBodies }
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies[0], bodies[1])
+        let clearedAttempt = try restartedDB.readTransaction { try SynchroMeta.getOutstandingConnectAttempt($0) }
+        XCTAssertNil(clearedAttempt)
+        let caps = try restartedDB.readTransaction { try SynchroMeta.getServerCapabilities($0) }
+        XCTAssertEqual(caps, Set(["atomic_push", "connect_attempt_id", "empty_column_insert"]))
+        await restartedEngine.stop()
+    }
+
+    func testConnectDowngradesWhenLegacyServerRejectsAttemptID() async throws {
+        defer { MockURLProtocol.requestHandler = nil }
+        let connectResponseData = try syncEngineJSONData(connectJSON)
+        let rebuildResponseData = try syncEngineJSONData(rebuildJSON(finalCursor: "scope_cursor_1"))
+        let pullResponseData = try syncEnginePullData(scopeID: scopeID, cursor: "scope_cursor_2")
+        let rejectBody = Data(#"{"error":{"code":"invalid_request","message":"unknown field \"attempt_id\"","retryable":false}}"#.utf8)
+        let state = OSAllocatedUnfairLock(initialState: (connectBodies: [Data](), rejectFirst: true))
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/sync/connect") {
+                let body = try XCTUnwrap(request.bodyData())
+                let shouldReject = state.withLock { current -> Bool in
+                    current.connectBodies.append(body)
+                    if current.rejectFirst {
+                        current.rejectFirst = false
+                        return true
+                    }
+                    return false
+                }
+                if shouldReject {
+                    return syncEngineResponse(request, statusCode: 400, body: rejectBody)
+                }
+                return syncEngineResponse(request, body: connectResponseData)
+            }
+            if path.hasSuffix("/sync/rebuild") {
+                return syncEngineResponse(request, body: rebuildResponseData)
+            }
+            if path.hasSuffix("/sync/pull") {
+                return syncEngineResponse(request, body: pullResponseData)
+            }
+            return syncEngineResponse(request, statusCode: 500, body: Data("{}".utf8))
+        }
+
+        let (engine, db) = try makeIntegrationEnv()
+        defer { try? db.close() }
+        try db.writeTransaction { connection in
+            try SynchroMeta.setServerCapabilities(connection, capabilities: ["atomic_push", "connect_attempt_id"])
+        }
+        do {
+            try await engine.start()
+            XCTFail("Expected legacy 400 rejection on attempt_id")
+        } catch is SynchroError {
+        }
+        let cachedAfterReject = try db.readTransaction { try SynchroMeta.getServerCapabilities($0) }
+        XCTAssertEqual(cachedAfterReject, [])
+        try await engine.retryAfterError()
+        XCTAssertEqual(engine.getSyncStatus(), .ready)
+        let bodies = state.withLock { $0.connectBodies }
+        XCTAssertEqual(bodies.count, 2)
+        let firstJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodies[0]) as? [String: Any])
+        let secondJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodies[1]) as? [String: Any])
+        XCTAssertNotNil(firstJSON["attempt_id"])
+        XCTAssertNil(secondJSON["attempt_id"])
+        await engine.stop()
+    }
+
+    func testConnectOmitsAttemptIDWhenServerCapabilitiesExcludeIt() async throws {
+        defer { MockURLProtocol.requestHandler = nil }
+        let connectResponseData = try syncEngineJSONData(connectJSON)
+        let rebuildResponseData = try syncEngineJSONData(rebuildJSON(finalCursor: "scope_cursor_1"))
+        let pullResponseData = try syncEnginePullData(scopeID: scopeID, cursor: "scope_cursor_2")
+        let connectBodies = OSAllocatedUnfairLock(initialState: [Data]())
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/sync/connect") {
+                let body = try XCTUnwrap(request.bodyData())
+                connectBodies.withLock { $0.append(body) }
+                return syncEngineResponse(request, body: connectResponseData)
+            }
+            if path.hasSuffix("/sync/rebuild") {
+                return syncEngineResponse(request, body: rebuildResponseData)
+            }
+            if path.hasSuffix("/sync/pull") {
+                return syncEngineResponse(request, body: pullResponseData)
+            }
+            return syncEngineResponse(request, statusCode: 500, body: Data("{}".utf8))
+        }
+
+        let (engine, db) = try makeIntegrationEnv(serverCapabilities: [])
+        defer { try? db.close() }
+        try await engine.start()
+        let bodies = connectBodies.withLock { $0 }
+        XCTAssertEqual(bodies.count, 1)
+        let sentJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodies[0]) as? [String: Any])
+        XCTAssertNil(sentJSON["attempt_id"])
+        await engine.stop()
+    }
+
     func testRecoveryWithoutBlockingFailureRejectsWithoutChangingState() async throws {
         let (engine, database) = try makeSyncEngine()
         for stopped in [false, true] {
@@ -4306,6 +4467,7 @@ final class SyncEngineTests: XCTestCase {
         maxRetryAttempts: Int = 3,
         pushDebounce: TimeInterval = 0.5,
         syncInterval: TimeInterval = 999,
+        serverCapabilities: Set<String>? = nil,
         transportObservationCollector: TransportObservationCollector? = nil
     ) throws -> (SyncEngine, SynchroDatabase) {
         let sessionConfig = URLSessionConfiguration.ephemeral
@@ -4322,6 +4484,7 @@ final class SyncEngineTests: XCTestCase {
             syncInterval: syncInterval,
             pushDebounce: pushDebounce,
             maxRetryAttempts: maxRetryAttempts,
+            serverCapabilities: serverCapabilities,
             transportObservationCollector: transportObservationCollector
         )
         let db = try SynchroDatabase(path: path)

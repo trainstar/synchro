@@ -420,12 +420,25 @@ CREATE TABLE IF NOT EXISTS sync_clients (
     is_active BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    connect_attempt_id UUID,
+    connect_attempt_fingerprint BYTEA,
     UNIQUE (user_id, client_id),
     CHECK (scope_set_version > 0 AND scope_set_version <= 9007199254740991),
     CHECK (client_generation > 0 AND client_generation <= 9007199254740991),
     CHECK (accepted_write_epoch > 0 AND accepted_write_epoch <= 9007199254740991),
     CHECK (generation_expires_at IS NULL OR generation_expires_at >= generation_created_at),
-    CHECK (last_acknowledged_at IS NULL OR last_acknowledged_at >= generation_created_at)
+    CHECK (last_acknowledged_at IS NULL OR last_acknowledged_at >= generation_created_at),
+    CONSTRAINT sync_clients_connect_attempt_check CHECK (
+        (
+            connect_attempt_id IS NULL
+            AND connect_attempt_fingerprint IS NULL
+        )
+        OR (
+            connect_attempt_id IS NOT NULL
+            AND connect_attempt_fingerprint IS NOT NULL
+            AND pg_catalog.octet_length(connect_attempt_fingerprint) = 32
+        )
+    )
 );
 ALTER TABLE sync_clients
     ADD COLUMN IF NOT EXISTS scope_set_version BIGINT NOT NULL DEFAULT 1;

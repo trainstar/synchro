@@ -4963,3 +4963,178 @@
         Spi::run("ALTER TABLE test_orders DISABLE TRIGGER synchro_capture_fence").unwrap();
         register_orders_excluding("ARRAY['internal_notes']");
     }
+
+    #[pg_test]
+    fn test_connect_attempt_id_recovers_lost_fresh_connect() {
+        setup_test_tables();
+        let attempt_id = "ad66c6ef-3de2-4dbc-85b6-41edd9560446";
+        let req = serde_json::json!({
+            "client_id": "fresh-idempotent-client",
+            "attempt_id": attempt_id,
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": {"version": 0, "hash": ""},
+            "scope_set_version": 0,
+            "known_scopes": {}
+        });
+
+        let first: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_1".into(), pgrx::JsonB(req.clone()).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(first.0["client_generation"].as_i64(), Some(1));
+        assert_eq!(first.0["schema"]["action"].as_str(), Some("replace"));
+
+        // Exact retry recovers generation 1 without allocating a new generation or failing.
+        let retry: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_1".into(), pgrx::JsonB(req.clone()).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry.0["client_generation"].as_i64(), Some(1));
+        assert_eq!(retry.0["schema"]["action"].as_str(), Some("replace"));
+
+        // Reusing attempt_id with modified payload must fail with invalid_request.
+        let mut modified = req.clone();
+        modified["app_version"] = serde_json::json!("1.0.1");
+        let mismatch: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_1".into(), pgrx::JsonB(modified).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mismatch.0["error"]["code"].as_str(), Some("invalid_request"));
+
+        // Different attempt_id with fresh sentinel on existing client must still fail.
+        let mut different = req.clone();
+        different["attempt_id"] = serde_json::json!("bd66c6ef-3de2-4dbc-85b6-41edd9560446");
+        let rejected: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_1".into(), pgrx::JsonB(different).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            rejected.0["error"]["code"].as_str(),
+            Some("invalid_schema_reference")
+        );
+
+        // Revoking a scope between commit and retry recomputes the authorized scope delta.
+        Spi::run(
+            "INSERT INTO sync_user_scopes (user_id, scope_id, assigned)
+             VALUES ('u_attempt_1', 'user:u_attempt_1', false)
+             ON CONFLICT (user_id, scope_id) DO UPDATE SET assigned = false",
+        )
+        .unwrap();
+        let after_revoke: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_1".into(), pgrx::JsonB(req.clone()).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(after_revoke.0["client_generation"].as_i64(), Some(1));
+        assert!(after_revoke.0["scopes"]["add"].as_array().unwrap().is_empty());
+
+        // Retiring the client between commit and retry returns client_retired.
+        Spi::run(
+            "INSERT INTO sync_client_retirements (user_id, client_id)
+             VALUES ('u_attempt_1', 'fresh-idempotent-client')",
+        )
+        .unwrap();
+        let after_retire: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_1".into(), pgrx::JsonB(req).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            after_retire.0["error"]["code"].as_str(),
+            Some("client_retired")
+        );
+    }
+
+    #[pg_test]
+    fn test_connect_attempt_id_recovers_lost_generation_renewal() {
+        setup_test_tables();
+        let first_req = serde_json::json!({
+            "client_id": "renew-idempotent-client",
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": {"version": 0, "hash": ""},
+            "scope_set_version": 0,
+            "known_scopes": {}
+        });
+        let first: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_2".into(), pgrx::JsonB(first_req).into()],
+        )
+        .unwrap()
+        .unwrap();
+        let schema_version = first.0["schema"]["version"].as_i64().unwrap();
+        let schema_hash = first.0["schema"]["hash"].as_str().unwrap().to_string();
+
+        // Backdate created_at and expire generation 1.
+        Spi::run(
+            "UPDATE sync_clients
+             SET created_at = now() - interval '90 days',
+                 generation_created_at = now() - interval '90 days',
+                 generation_expires_at = now() - interval '1 hour'
+             WHERE user_id = 'u_attempt_2' AND client_id = 'renew-idempotent-client'",
+        )
+        .unwrap();
+
+        let renew_req = serde_json::json!({
+            "client_id": "renew-idempotent-client",
+            "attempt_id": "22222222-2222-4222-8222-222222222222",
+            "client_generation": 1,
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "protocol_version": 3,
+            "schema": {"version": schema_version, "hash": schema_hash},
+            "scope_set_version": 1,
+            "known_scopes": {"user:u_attempt_2": {"cursor": "prior-opaque-cursor"}}
+        });
+        let renewed: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_2".into(), pgrx::JsonB(renew_req.clone()).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(renewed.0["client_generation"].as_i64(), Some(2));
+        assert_eq!(
+            renewed.0["scope_cursor_updates"]
+                .as_object()
+                .and_then(|updates| updates.get("user:u_attempt_2")),
+            Some(&serde_json::Value::Null)
+        );
+
+        // Compaction immediately after renewal must NOT deactivate the renewed client based on old created_at.
+        let _: Option<pgrx::JsonB> = Spi::get_one("SELECT synchro_compact('30 days', 100)").unwrap();
+        let active: Option<bool> = Spi::get_one(
+            "SELECT is_active FROM sync_clients
+             WHERE user_id = 'u_attempt_2' AND client_id = 'renew-idempotent-client'",
+        )
+        .unwrap();
+        assert_eq!(active, Some(true));
+
+        // Exact retry of the renewal recovers generation 2 without incrementing to 3.
+        let retry_renewed: pgrx::JsonB = Spi::get_one_with_args(
+            "SELECT synchro_connect($1, $2)",
+            &["u_attempt_2".into(), pgrx::JsonB(renew_req).into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retry_renewed.0["client_generation"].as_i64(), Some(2));
+        assert_eq!(
+            retry_renewed.0["scope_cursor_updates"]
+                .as_object()
+                .and_then(|updates| updates.get("user:u_attempt_2")),
+            Some(&serde_json::Value::Null)
+        );
+    }

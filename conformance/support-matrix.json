@@ -1,7 +1,7 @@
 {
   "$schema": "./schemas/support-matrix.schema.json",
   "schema_version": 1,
-  "release": "0.4.0-rc.4",
+  "release": "0.4.0-rc.5",
   "current_track_policy": {
     "selector": "current-stable",
     "resolve_at": "release-candidate-start",

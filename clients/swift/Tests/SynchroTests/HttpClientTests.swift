@@ -616,4 +616,84 @@ final class HttpClientTests: XCTestCase {
         }
     }
 
+    func testUpgradeRequired426ParsesStructuredVersions() async throws {
+        let responseBody: [String: Any] = [
+            "error": [
+                "code": "upgrade_required",
+                "message": "client app version is below minimum supported version",
+                "retryable": false,
+                "minimum_client_version": "2.5.0",
+                "received_client_version": "0.1.0",
+            ] as [String: Any],
+        ]
+        let responseData = try JSONSerialization.data(withJSONObject: responseBody)
+        MockURLProtocol.requestHandler = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 426, httpVersion: nil, headerFields: nil)!
+            return (response, responseData)
+        }
+
+        let req = ConnectRequest(
+            clientID: "test",
+            platform: "ios",
+            appVersion: "0.1.0",
+            protocolVersion: 3,
+            schema: .init(version: 0, hash: ""),
+            scopeSetVersion: 0,
+            knownScopes: [:]
+        )
+        do {
+            _ = try await httpClient.connect(request: req)
+            XCTFail("Expected upgradeRequired error")
+        } catch let error as SynchroError {
+            switch error {
+            case .upgradeRequired(let current, let minimum):
+                XCTAssertEqual(current, "0.1.0")
+                XCTAssertEqual(minimum, "2.5.0")
+            default:
+                XCTFail("Expected upgradeRequired, got \(error)")
+            }
+        }
+    }
+
+    func testConnectParsesServerCapabilitiesHeader() async throws {
+        let schemaHash = String(repeating: "a", count: 64)
+        let responseBody = Data("""
+        {"server_time":"2026-03-20T18:22:11Z","protocol_version":3,"client_generation":1,"scope_set_version":0,"schema":{"version":1,"hash":"\(schemaHash)","action":"none"},"scopes":{"add":[],"remove":[]},"scope_cursor_updates":{}}
+        """.utf8)
+        let recordedBody = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        MockURLProtocol.requestHandler = { request in
+            recordedBody.withLock { $0 = request.bodyData() }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "application/json",
+                    "X-Synchro-Capabilities": "atomic_push, connect_attempt_id, empty_column_insert",
+                ]
+            )!
+            return (response, responseBody)
+        }
+
+        let request = ConnectRequest(
+            clientID: "test-device",
+            platform: "ios",
+            appVersion: "1.0.0",
+            protocolVersion: 3,
+            schema: SchemaRef(version: 1, hash: schemaHash),
+            scopeSetVersion: 0,
+            knownScopes: [:],
+            attemptID: "00000000-0000-4000-8000-000000000001"
+        )
+        let result = try await httpClient.connectWithCapabilities(request: request)
+        XCTAssertEqual(
+            result.serverCapabilities,
+            Set(["atomic_push", "connect_attempt_id", "empty_column_insert"])
+        )
+        let sentJSON = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: XCTUnwrap(recordedBody.withLock { $0 })) as? [String: Any]
+        )
+        XCTAssertEqual(sentJSON["attempt_id"] as? String, "00000000-0000-4000-8000-000000000001")
+    }
+
 }

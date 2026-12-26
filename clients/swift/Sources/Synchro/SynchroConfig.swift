@@ -18,6 +18,9 @@ public struct SynchroConfig: Sendable {
     /// Path to a pre-built seed database for offline-first bootstrap.
     /// If set and no database exists at `dbPath`, the seed file is copied before opening.
     public let seedDatabasePath: String?
+    /// Optional explicit server capability allowlist used before connect discovers
+    /// server capabilities (for example `[]` when rolling out against a 0.3.x server).
+    public let serverCapabilities: Set<String>?
     @_spi(Inspection)
     public let transportObservationCollector: TransportObservationCollector?
 
@@ -33,7 +36,8 @@ public struct SynchroConfig: Sendable {
         maxRetryAttempts: Int = 5,
         pullPageSize: Int = 100,
         pushBatchSize: Int = 100,
-        seedDatabasePath: String? = nil
+        seedDatabasePath: String? = nil,
+        serverCapabilities: Set<String>? = nil
     ) {
         self.init(
             dbPath: dbPath,
@@ -48,6 +52,7 @@ public struct SynchroConfig: Sendable {
             pullPageSize: pullPageSize,
             pushBatchSize: pushBatchSize,
             seedDatabasePath: seedDatabasePath,
+            serverCapabilities: serverCapabilities,
             transportObservationCollector: nil
         )
     }
@@ -66,6 +71,7 @@ public struct SynchroConfig: Sendable {
         pullPageSize: Int = 100,
         pushBatchSize: Int = 100,
         seedDatabasePath: String? = nil,
+        serverCapabilities: Set<String>? = nil,
         transportObservationCollector: TransportObservationCollector?
     ) {
         self.dbPath = dbPath
@@ -80,6 +86,7 @@ public struct SynchroConfig: Sendable {
         self.pullPageSize = pullPageSize
         self.pushBatchSize = pushBatchSize
         self.seedDatabasePath = seedDatabasePath
+        self.serverCapabilities = serverCapabilities
         self.transportObservationCollector = transportObservationCollector
     }
 

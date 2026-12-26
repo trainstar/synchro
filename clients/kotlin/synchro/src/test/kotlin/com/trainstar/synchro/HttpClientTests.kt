@@ -502,4 +502,67 @@ class HttpClientTests {
         }
     }
 
+    @Test
+    fun testUpgradeRequired426ParsesStructuredVersions() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setBody(
+                    """{"error":{"code":"upgrade_required","message":"client app version is below minimum supported version","retryable":false,"minimum_client_version":"2.5.0","received_client_version":"0.1.0"}}""",
+                )
+                .setResponseCode(426),
+        )
+
+        val req = ConnectRequest(
+            clientID = "test",
+            platform = "android",
+            appVersion = "0.1.0",
+            protocolVersion = 3,
+            schema = SchemaRef(version = 0, hash = ""),
+            scopeSetVersion = 0,
+            knownScopes = emptyMap(),
+        )
+        try {
+            httpClient.connect(req)
+            fail("Expected upgradeRequired error")
+        } catch (e: SynchroError.UpgradeRequired) {
+            assertEquals("0.1.0", e.currentVersion)
+            assertEquals("2.5.0", e.minimumVersion)
+        }
+    }
+
+    @Test
+    fun testConnectParsesServerCapabilitiesHeader() = runTest {
+        val responseBody = """
+            {"server_time":"2026-03-20T18:22:11Z","protocol_version":3,"client_generation":1,"scope_set_version":0,"schema":{"version":1,"hash":"${"a".repeat(64)}","action":"none"},"scopes":{"add":[],"remove":[]},"scope_cursor_updates":{}}
+        """.trimIndent()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("X-Synchro-Capabilities", "atomic_push, connect_attempt_id, empty_column_insert")
+                .setBody(responseBody),
+        )
+
+        val request = ConnectRequest(
+            clientID = "test-device",
+            platform = "android",
+            appVersion = "1.0.0",
+            protocolVersion = 3,
+            schema = SchemaRef(version = 1, hash = "a".repeat(64)),
+            scopeSetVersion = 0,
+            knownScopes = emptyMap(),
+            attemptID = "00000000-0000-4000-8000-000000000001",
+        )
+        val requestJSON = httpClient.connectRequestJSON(request)
+        val result = httpClient.connectExactWithCapabilities(request, requestJSON)
+        assertEquals(
+            setOf("atomic_push", "connect_attempt_id", "empty_column_insert"),
+            result.serverCapabilities,
+        )
+        val recorded = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals(
+            JsonPrimitive("00000000-0000-4000-8000-000000000001"),
+            Json.parseToJsonElement(recorded.body.readUtf8()).jsonObject["attempt_id"],
+        )
+    }
+
 }

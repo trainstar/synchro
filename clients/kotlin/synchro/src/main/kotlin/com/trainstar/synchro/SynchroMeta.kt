@@ -18,7 +18,9 @@ enum class MetaKey(val key: String) {
     SCHEMA_MANIFEST("schema_manifest"),
     SCOPE_SET_VERSION("scope_set_version"),
     SNAPSHOT_COMPLETE("snapshot_complete"),
-    SYNC_LOCK("sync_lock")
+    SYNC_LOCK("sync_lock"),
+    OUTSTANDING_CONNECT_ATTEMPT("outstanding_connect_attempt"),
+    SERVER_CAPABILITIES("server_capabilities")
 }
 
 data class LocalScopeState(
@@ -1112,6 +1114,58 @@ internal object SynchroMeta {
             "DELETE FROM _synchro_rebuild_page_receipts WHERE scope_id = ? AND rebuild_id = ?",
             arrayOf(scopeId, rebuildId),
         )
+    }
+
+    @JvmSynthetic
+    internal fun effectiveServerCapabilities(
+        db: SQLiteDatabase,
+        configuredServerCapabilities: Set<String>?,
+    ): Set<String>? {
+        val discovered = getServerCapabilities(db)
+        return when {
+            discovered != null && configuredServerCapabilities != null ->
+                discovered.intersect(configuredServerCapabilities)
+            discovered != null -> discovered
+            else -> configuredServerCapabilities
+        }
+    }
+
+    @JvmSynthetic
+    internal fun getServerCapabilities(db: SQLiteDatabase): Set<String>? {
+        val raw = get(db, MetaKey.SERVER_CAPABILITIES) ?: return null
+        if (raw.isEmpty()) return emptySet()
+        return raw.split(",").mapNotNull { token -> token.trim().takeIf { it.isNotEmpty() } }.toSet()
+    }
+
+    @JvmSynthetic
+    internal fun setServerCapabilities(db: SQLiteDatabase, capabilities: Set<String>) {
+        set(db, MetaKey.SERVER_CAPABILITIES, capabilities.sorted().joinToString(","))
+    }
+
+    @JvmSynthetic
+    internal fun clearServerCapabilities(db: SQLiteDatabase) {
+        db.delete("_synchro_meta", "key = ?", arrayOf(MetaKey.SERVER_CAPABILITIES.key))
+    }
+
+    @JvmSynthetic
+    internal fun getOutstandingConnectAttempt(db: SQLiteDatabase): String? =
+        get(db, MetaKey.OUTSTANDING_CONNECT_ATTEMPT)?.takeIf { it.isNotEmpty() }
+
+    @JvmSynthetic
+    internal fun saveOutstandingConnectAttempt(db: SQLiteDatabase, requestJSON: String) {
+        set(db, MetaKey.OUTSTANDING_CONNECT_ATTEMPT, requestJSON)
+    }
+
+    @JvmSynthetic
+    internal fun clearMatchingOutstandingConnectAttempt(db: SQLiteDatabase, requestJSON: String) {
+        if (get(db, MetaKey.OUTSTANDING_CONNECT_ATTEMPT) == requestJSON) {
+            db.delete("_synchro_meta", "key = ?", arrayOf(MetaKey.OUTSTANDING_CONNECT_ATTEMPT.key))
+        }
+    }
+
+    @JvmSynthetic
+    internal fun clearOutstandingConnectAttempt(db: SQLiteDatabase) {
+        db.delete("_synchro_meta", "key = ?", arrayOf(MetaKey.OUTSTANDING_CONNECT_ATTEMPT.key))
     }
 
     @JvmSynthetic

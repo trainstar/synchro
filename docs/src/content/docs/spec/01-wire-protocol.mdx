@@ -201,6 +201,7 @@ The request members are:
 | Member | Rule |
 | --- | --- |
 | `client_id` | Required nonempty identifier bound to the authenticated user. |
+| `attempt_id` | Optional canonical UUID identifying one logical connect operation. When present, the client persists the exact connect request before sending and replays the same `attempt_id` on retry so lost responses recover the committed generation without allocating duplicate generations. The server retains the most recently committed `attempt_id` and request fingerprint per client identity (the single-outstanding-connect boundary; clients serialize connect requests and MUST NOT reuse a prior `attempt_id` for a different connect payload). Reusing the active `attempt_id` with different request content returns `400 invalid_request`. |
 | `client_generation` | Required positive integer for a continuing local client. It MAY be absent only when the local client is fresh. |
 | `platform` | Required nonempty platform identifier. |
 | `app_version` | Required valid SemVer 2.0.0 string. |
@@ -1145,7 +1146,7 @@ Every non-200 response uses this envelope:
 | 409 | `client_generation_expired` | false | First-execution push, pull, or rebuild did not carry the exact current generation. The error includes numeric `current_client_generation`. |
 | 409 | `rebuild_restart_required` | false | An authentic rebuild session or continuation is expired or invalidated. The error includes `scope_id`. |
 | 422 | `schema_mismatch` | false | First-execution push, pull, or rebuild carries a well-formed schema reference that is not exact current. The error includes `current_schema` and `received_schema`. |
-| 426 | `upgrade_required` | false | Protocol version or required client runtime is incompatible. A protocol mismatch includes `required_protocol_version` and `received_protocol_version`; a runtime mismatch includes `minimum_client_version` and `received_client_version`. |
+| 426 | `upgrade_required` | false | Protocol version or required client runtime is incompatible. A protocol mismatch includes `required_protocol_version` and `received_protocol_version`; a runtime mismatch includes `minimum_client_version` and `received_client_version` (using `""` when the version header is absent or ambiguous). |
 | 429 | `retry_later` | true | Admission control or rate limiting prevents execution. |
 | 500 | `sync_integrity_failure` | false | Durable materialization or staged state violates the integrity contract. Readiness becomes unready. |
 | 503 | `capture_pending` | true | Pull or rebuild cannot include an accepted push until its fence is durably WAL-materialized or represented by activated verified reset-baseline coverage. |
