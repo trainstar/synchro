@@ -633,11 +633,13 @@ func TestRealIssue49MutationLifecycleVersionsVocabularyAndCrossBatchReplay(t *te
 			}
 			if op == "delete" {
 				deleteSeen = true
+				if change["row"] != nil || change["row_checksum"] != nil {
+					t.Fatalf("pull delete must omit row and row_checksum: %#v", change)
+				}
+			} else if _, ok := mutationControlChecksumDigest(change["row_checksum"]); !ok {
+				t.Fatalf("pull upsert has invalid row checksum: %#v", change)
 			}
 			issue49RequireOpaqueVersion(t, change)
-			if _, ok := mutationControlChecksumDigest(change["row_checksum"]); !ok {
-				t.Fatalf("pull change has invalid row checksum: %#v", change)
-			}
 		}
 		if !deleteSeen {
 			t.Fatalf("pull omitted the accepted delete: %#v", changes)

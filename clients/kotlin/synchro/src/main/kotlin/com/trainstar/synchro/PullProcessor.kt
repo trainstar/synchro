@@ -1018,13 +1018,21 @@ internal class PullProcessor(private val database: SynchroDatabase) {
                 change.serverVersion,
                 change.rowChecksum,
             )
-        } ?: SynchroMeta.upsertRowVersion(
-            db,
-            schema.tableName,
-            recordId,
-            change.serverVersion,
-            null,
-        )
+        } ?: run {
+            val existing = SynchroMeta.getRowVersionWithChecksum(db, schema.tableName, recordId)
+            val preservedChecksum = if (existing?.serverVersion == change.serverVersion) {
+                existing.rowChecksum
+            } else {
+                null
+            }
+            SynchroMeta.upsertRowVersion(
+                db,
+                schema.tableName,
+                recordId,
+                change.serverVersion,
+                preservedChecksum,
+            )
+        }
 
         SynchroMeta.deleteScopeRow(db, change.scope, schema.tableName, recordId)
 

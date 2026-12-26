@@ -1458,6 +1458,37 @@ pub(crate) fn validate_seed_receipts(
     }
 }
 
+/// Authenticate unassigned first-connect known scopes backed by signed portable
+/// seed continuation receipts so the server can reconcile and remove them.
+pub(crate) fn verified_withdrawn_seed_scopes(
+    client: &SpiClient<'_>,
+    request: &synchro_core::contract::ConnectRequest,
+    server_scopes: &[String],
+) -> std::collections::BTreeSet<String> {
+    let mut verified = std::collections::BTreeSet::new();
+    if request.client_generation.is_some() || request.schema.is_fresh_sentinel() {
+        return verified;
+    }
+    let Some(receipts) = request.seed_receipts.as_ref() else {
+        return verified;
+    };
+    for (scope_id, cursor_ref) in &request.known_scopes {
+        if server_scopes.contains(scope_id) || cursor_ref.cursor.is_some() {
+            continue;
+        }
+        let Some(receipt) = receipts.get(scope_id) else {
+            continue;
+        };
+        let Ok(payload) = parse_and_verify_continuation(client, receipt) else {
+            continue;
+        };
+        if payload.scope_id == *scope_id && payload.schema_hash == request.schema.hash {
+            verified.insert(scope_id.clone());
+        }
+    }
+    verified
+}
+
 fn validate_seed_receipts_inner(
     client: &SpiClient<'_>,
     receipts: &BTreeMap<String, String>,

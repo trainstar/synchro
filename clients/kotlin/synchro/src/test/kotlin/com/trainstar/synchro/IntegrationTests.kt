@@ -454,8 +454,8 @@ class IntegrationTests {
             assertNotNull(expectedDeletedAt)
             waitForCondition(timeoutMs = 30_000) {
                 syncNowRetryingCapturePending(clientB)
-                val row = clientB.queryOne("SELECT deleted_at FROM orders WHERE id = ?", arrayOf(orderID))
-                row?.get("deleted_at") == expectedDeletedAt
+                val row = clientB.queryOne("SELECT id FROM orders WHERE id = ?", arrayOf(orderID))
+                row == null
             }
         } finally {
             clientA.stop()

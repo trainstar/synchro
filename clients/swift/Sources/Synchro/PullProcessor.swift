@@ -1217,12 +1217,27 @@ final class PullProcessor: @unchecked Sendable {
                 rowChecksum: change.rowChecksum
             )
         } else {
+            let existing = try SynchroMeta.getRowMetadata(
+                db,
+                tableName: schema.tableName,
+                recordID: recordID
+            )
+            let preservedChecksum: ChecksumObject?
+            if existing?.serverVersion == change.serverVersion,
+               let checksumJSON = existing?.rowChecksum,
+               let checksumData = checksumJSON.data(using: .utf8) {
+                let decoded = try JSONDecoder.synchroDecoder().decode(ChecksumObject.self, from: checksumData)
+                try decoded.validate()
+                preservedChecksum = decoded
+            } else {
+                preservedChecksum = nil
+            }
             try SynchroMeta.upsertRowVersion(
                 db,
                 tableName: schema.tableName,
                 recordID: recordID,
                 serverVersion: change.serverVersion,
-                rowChecksum: nil
+                rowChecksum: preservedChecksum
             )
         }
 

@@ -323,8 +323,8 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNotNil(expectedDeletedAt)
         try await waitForCondition {
             try await self.syncAndWaitForScheduledRetry(clientB)
-            let row = try clientB.queryOne("SELECT deleted_at FROM orders WHERE id = ?", params: [orderID])
-            return (row?["deleted_at"] as? String) == expectedDeletedAt
+            let row = try clientB.queryOne("SELECT id FROM orders WHERE id = ?", params: [orderID])
+            return row == nil
         }
     }
 

@@ -146,6 +146,9 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
                 client_state.client_generation,
             );
         }
+        let authoritative_scopes = crate::client::load_authoritative_scopes(client, p_user_id);
+        let scope_authorized = client_state.bucket_subs.contains(&request.scope)
+            && authoritative_scopes.contains(&request.scope);
 
         let continuation = match request.cursor.as_deref() {
             Some(cursor) => match parse_rebuild_continuation(client, cursor) {
@@ -191,7 +194,7 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
                     return invalid_request_response();
                 }
             }
-            if !client_state.bucket_subs.contains(&request.scope) {
+            if !scope_authorized {
                 return rebuild_restart_response(&request.scope);
             }
             let boundary = match load_materialized_boundary(client) {
@@ -230,7 +233,7 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
             };
         }
 
-        if continuation.is_some() || !client_state.bucket_subs.contains(&request.scope) {
+        if continuation.is_some() || !scope_authorized {
             return invalid_request_response();
         }
         if crate::pull::client_has_pending_fence(client, p_user_id, &request.client_id) {
