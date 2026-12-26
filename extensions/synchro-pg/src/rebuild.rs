@@ -1,19 +1,17 @@
-use pgrx::callconv::{BoxRet, FcInfo};
-use pgrx::datum::{Datum, DatumWithOid};
-use pgrx::pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
-};
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use synchro_core::checksum::{ChecksumObject, SchemaHash, Sha256Digest};
+use synchro_core::checksum::{ChecksumObject, SchemaHash};
 use synchro_core::contract::{
     ErrorBody, ErrorResponse, ProtocolErrorCode, RebuildRecord, RebuildRequest, RebuildResponse,
 };
 use synchro_core::limits::MAX_REBUILD_LIMIT;
 
 use crate::client::{acquire_client_identity_lock, load_client_connect_state, validate_schema_ref};
-use crate::cursor_token::{issue_scope_cursor, ScopeCursorContext};
+use crate::cursor_token::{
+    issue_scope_cursor, parse_scope_cursor, ParsedScopeCursor, ScopeCursorContext,
+};
 use crate::pull::{schema_hash_for_generation, PreparedTable};
 use crate::rebuild_token::{
     issue_rebuild_continuation, parse_rebuild_continuation, RebuildContinuation,
@@ -44,7 +42,7 @@ const SESSION_COLUMNS: &str = "
     accepted_write_epoch,
     page_limit,
     snapshot_checksum,
-    staged_row_count,
+    staged_row_count, storage_version, last_issued_ordinal,
     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,
     expires_at <= now() AS expired";
 
@@ -57,6 +55,7 @@ struct RebuildClientState {
 
 #[derive(Clone)]
 struct ScopeBinding {
+    floor: StreamPosition,
     stream_generation: String,
     membership_generation: i64,
     retention_generation: i64,
@@ -80,80 +79,54 @@ struct RebuildSession {
     page_limit: i64,
     snapshot_checksum: ChecksumObject,
     staged_row_count: i64,
+    storage_version: i16,
+    last_issued_ordinal: Option<i64>,
     expires_at: String,
     expired: bool,
 }
 
-#[derive(Clone)]
 struct StagedRecord {
-    table: String,
     row_identity: Vec<u8>,
-    pk: serde_json::Value,
-    row: serde_json::Value,
-    row_checksum: Sha256Digest,
-    server_version: String,
+    record: RebuildRecord,
 }
 
 enum RebuildOutput {
     Immediate(pgrx::JsonB),
-    NewPage {
-        session_id: String,
-        ordinal: i64,
-        response: pgrx::JsonB,
-    },
+    Canonical(Vec<u8>),
 }
 
-// SAFETY: Both variants return a non-null jsonb produced by pgrx.
-unsafe impl SqlTranslatable for RebuildOutput {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        pgrx::JsonB::argument_sql()
-    }
-
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        pgrx::JsonB::return_sql()
-    }
-}
-
-// SAFETY: Allocate the result in the function's memory context after the
-// snapshot SPI connection closes. The replay insert borrows this same jsonb
-// in a shorter-lived SPI context, within the same transaction and locks.
-unsafe impl BoxRet for RebuildOutput {
-    unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
-        match self {
-            Self::Immediate(response) => unsafe { response.box_into(fcinfo) },
-            Self::NewPage {
-                session_id,
-                ordinal,
-                response,
-            } => {
-                let parameter = DatumWithOid::from(response);
-                let result = parameter.datum().expect("jsonb is non-null");
-                store_page(&session_id, ordinal, parameter);
-                result
-            }
-        }
-    }
-}
-
-fn store_page(session_id: &str, ordinal: i64, response: DatumWithOid<'_>) {
-    Spi::connect_mut(|client| {
-        let inserted = client
-            .update(
-                "INSERT INTO synchro.sync_rebuild_pages (session_id, next_row_ordinal, response)
-                 VALUES ($1::uuid, $2, $3) RETURNING next_row_ordinal",
-                None,
-                &[session_id.into(), ordinal.into(), response],
-            )
-            .unwrap_or_else(|_| pgrx::error!("storing rebuild page replay failed"));
-        if inserted.len() != 1 {
-            pgrx::error!("rebuild replay insert count differs");
-        }
-    });
+fn canonical_bytes(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
+    serde_json_canonicalizer::to_vec(value)
+        .map_err(|error| format!("encoding canonical rebuild JSON: {error}"))
 }
 
 /// Rebuild one assigned scope from an immutable, durable projection snapshot.
 #[pg_extern(name = "synchro_rebuild")]
-fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildOutput {
+fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
+    match rebuild(p_user_id, p_request) {
+        RebuildOutput::Immediate(response) => response,
+        RebuildOutput::Canonical(bytes) => pgrx::JsonB(
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| pgrx::error!("invalid canonical rebuild response")),
+        ),
+    }
+}
+
+#[pg_extern]
+fn synchro_rebuild_wire(p_user_id: &str, p_request: pgrx::JsonB) -> Vec<u8> {
+    // The SQL entry point starts with an empty path. Resolve shared SPI queries
+    // only in trusted schemas, with temporary objects last. The function SET
+    // clause restores the caller's path on exit, including error exits.
+    Spi::run("SELECT pg_catalog.set_config('search_path', 'pg_catalog, synchro, pg_temp', true)")
+        .unwrap_or_else(|_| pgrx::error!("setting rebuild search path failed"));
+    match rebuild(p_user_id, p_request) {
+        RebuildOutput::Immediate(response) => canonical_bytes(&response.0)
+            .unwrap_or_else(|_| pgrx::error!("encoding rebuild response failed")),
+        RebuildOutput::Canonical(bytes) => bytes,
+    }
+}
+
+fn rebuild(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildOutput {
     if p_user_id.is_empty() {
         return protocol_error_response(
             ProtocolErrorCode::AuthRequired,
@@ -171,11 +144,13 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildO
     }
 
     Spi::connect_mut(|client| {
-        let _ = client.update(
-            "SELECT set_config('app.user_id', $1, true)",
-            None,
-            &[p_user_id.into()],
-        );
+        client
+            .update(
+                "SELECT set_config('app.user_id', $1, true)",
+                None,
+                &[p_user_id.into()],
+            )
+            .unwrap_or_else(|_| pgrx::error!("setting rebuild identity failed"));
         crate::registry::acquire_registry_read_lock(client)
             .unwrap_or_else(|error| pgrx::error!("locking active registry: {error}"));
         acquire_client_identity_lock(client, p_user_id, &request.client_id);
@@ -361,7 +336,9 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildO
                 return integrity_failure_with_log("loading scope state");
             }
         };
-        if scope_binding.stream_generation != boundary.stream_generation {
+        if scope_binding.stream_generation != boundary.stream_generation
+            || boundary.position < scope_binding.floor
+        {
             snapshot.release();
             return integrity_failure_response();
         }
@@ -387,7 +364,11 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildO
             }
         };
         snapshot.release();
-        let session = match create_session(
+        let chunks = match pack_chunks(&staged_records, request.limit as usize) {
+            Ok(chunks) => chunks,
+            Err(_) => return integrity_failure_with_log("encoding snapshot"),
+        };
+        let session = create_session(
             client,
             p_user_id,
             &request,
@@ -396,27 +377,29 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildO
             &boundary,
             checksum,
             &staged_records,
-        ) {
-            Ok(session) => session,
-            Err(_) => return integrity_failure_with_log("creating session"),
-        };
-        insert_staged_records(client, &session, &staged_records)
-            .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
-        let count = page_count(&session, 0)
-            .unwrap_or_else(|error| pgrx::error!("invalid rebuild count: {error}"));
-        let records = staged_records
-            .into_iter()
-            .take(count)
-            .map(|record| RebuildRecord {
-                table: record.table,
-                pk: record.pk,
-                row: record.row,
-                row_checksum: ChecksumObject::new(record.row_checksum),
-                server_version: record.server_version,
-            })
-            .collect();
-        build_page(client, p_user_id, &session, 0, records)
-            .unwrap_or_else(|error| pgrx::error!("creating first rebuild page: {error}"))
+            if chunks.is_some() { 2 } else { 1 },
+        )
+        .unwrap_or_else(|_| pgrx::error!("creating rebuild session failed"));
+        if let Some(chunks) = chunks {
+            drop(staged_records);
+            insert_chunks(&session, &chunks)
+                .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
+            let count = page_count(&session, 0).expect("valid first page");
+            let records = join_chunks(
+                chunks
+                    .into_iter()
+                    .take_while(|chunk| chunk.first < count as i64),
+                0,
+                count,
+            )
+            .unwrap_or_else(|error| pgrx::error!("assembling first rebuild page: {error}"));
+            issue_chunk_page(client, &session, 0, records)
+        } else {
+            insert_staged_records(client, &session, &staged_records)
+                .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
+            create_page(client, p_user_id, &session, 0)
+        }
+        .unwrap_or_else(|error| pgrx::error!("creating first rebuild page: {error}"))
     })
 }
 
@@ -482,7 +465,8 @@ fn load_scope_binding(
 ) -> Result<Option<ScopeBinding>, String> {
     let rows = client
         .select(
-            "SELECT stream_generation, membership_generation, retention_generation
+            "SELECT stream_generation, membership_generation, retention_generation,
+                    floor_position_kind, floor_commit_lsn::text, floor_event_ordinal, floor_effect_ordinal
              FROM sync_scope_state
              WHERE scope_id = $1
              FOR SHARE",
@@ -508,7 +492,18 @@ fn load_scope_binding(
         .map_err(|error| format!("reading rebuild retention generation: {error}"))?
         .filter(|generation| *generation > 0)
         .ok_or_else(|| "rebuild retention generation is invalid".to_string())?;
+    let floor = StreamPosition::from_sql_parts(
+        &required_text(&row, "floor_position_kind", "rebuild ")?,
+        row.get_by_name::<String, _>("floor_commit_lsn")
+            .map_err(|e| e.to_string())?
+            .as_deref(),
+        row.get_by_name("floor_event_ordinal")
+            .map_err(|e| e.to_string())?,
+        row.get_by_name("floor_effect_ordinal")
+            .map_err(|e| e.to_string())?,
+    )?;
     Ok(Some(ScopeBinding {
+        floor,
         stream_generation,
         membership_generation,
         retention_generation,
@@ -617,6 +612,14 @@ fn parse_session(row: SpiHeapTupleData<'_>) -> Result<RebuildSession, String> {
         page_limit: required_positive_i64(&row, "page_limit")?,
         snapshot_checksum,
         staged_row_count,
+        storage_version: row
+            .get_by_name::<i16, _>("storage_version")
+            .map_err(|e| e.to_string())?
+            .filter(|version| matches!(version, 1 | 2))
+            .ok_or("invalid rebuild storage version")?,
+        last_issued_ordinal: row
+            .get_by_name("last_issued_ordinal")
+            .map_err(|e| e.to_string())?,
         expires_at: required_text(&row, "expires_at", "rebuild ")?,
         expired: row
             .get_by_name::<bool, &str>("expired")
@@ -653,6 +656,8 @@ fn continuation_matches_session(
         && continuation.page_limit == session.page_limit
         && continuation.accepted_write_epoch == session.accepted_write_epoch
         && continuation.expires_at == session.expires_at
+        && continuation.next_row_ordinal > 0
+        && continuation.next_row_ordinal % session.page_limit == 0
         && continuation.next_row_ordinal < session.staged_row_count
 }
 
@@ -673,6 +678,8 @@ fn session_is_current(
         && session.stream_generation == scope.stream_generation
         && session.membership_generation == scope.membership_generation
         && session.retention_generation == scope.retention_generation
+        && session.boundary >= scope.floor
+        && session.boundary <= boundary.position
 }
 
 fn verify_staged_record(
@@ -693,6 +700,9 @@ fn verify_staged_record(
     if table.table_name != table_name {
         return Err("rebuild edge table identity is invalid".to_string());
     }
+    let row_identity = row
+        .get_by_name::<Vec<u8>, _>("edge_identity")
+        .map_err(|e| e.to_string())?;
     let edge_checksum = row
         .get_by_name::<Vec<u8>, &str>("edge_checksum")
         .map_err(|error| format!("reading rebuild edge checksum: {error}"))?
@@ -781,13 +791,25 @@ fn verify_staged_record(
         table.primary_key_field_id.clone(),
         canonical.primary_key,
     )]));
-    Ok(StagedRecord {
+    if row_identity
+        .as_ref()
+        .is_some_and(|identity| identity != &canonical.identity)
+    {
+        return Err("rebuild edge identity differs from captured row".into());
+    }
+    let record = RebuildRecord {
         table: table.table_id.clone(),
-        row_identity: canonical.identity,
         pk,
         row: canonical.data,
-        row_checksum,
+        row_checksum: ChecksumObject::new(row_checksum),
         server_version,
+    };
+    record
+        .validate()
+        .map_err(|error| format!("invalid rebuild record: {error}"))?;
+    Ok(StagedRecord {
+        row_identity: canonical.identity,
+        record,
     })
 }
 
@@ -816,6 +838,7 @@ fn stage_records(
             "SELECT edge.relation_id::text AS relation_id,
                     edge.table_name,
                     edge.record_id,
+                    edge.row_identity AS edge_identity,
                     edge.checksum AS edge_checksum,
                     edge.row_version::text AS edge_row_version,
                     captured.row_data,
@@ -868,9 +891,10 @@ fn stage_records(
         )
         .map_err(|error| format!("loading rebuild source projections: {error}"))??;
     staged.sort_by(|left, right| {
-        left.table
+        left.record
+            .table
             .as_bytes()
-            .cmp(right.table.as_bytes())
+            .cmp(right.record.table.as_bytes())
             .then_with(|| left.row_identity.cmp(&right.row_identity))
     });
     let schema_hash = SchemaHash::from_lower_hex(schema_hash)
@@ -884,9 +908,18 @@ fn stage_records(
     .map_err(|error| format!("initializing rebuild snapshot checksum: {error}"))?;
     let mut by_identity = staged
         .iter()
-        .map(|record| (record.row_identity.as_slice(), record.row_checksum))
+        .map(|record| {
+            (
+                record.row_identity.as_slice(),
+                record.record.row_checksum.digest(),
+            )
+        })
         .collect::<Vec<_>>();
-    by_identity.sort_by(|left, right| left.0.cmp(right.0));
+    // This sorted index spans the entire snapshot, including page boundaries.
+    by_identity.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    if by_identity.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err("duplicate canonical rebuild identity".into());
+    }
     for (identity, row_checksum) in by_identity {
         digest_writer
             .push(identity, row_checksum)
@@ -908,6 +941,7 @@ fn create_session(
     boundary: &StreamBoundary,
     checksum: ChecksumObject,
     staged_records: &[StagedRecord],
+    storage_version: i16,
 ) -> Result<RebuildSession, String> {
     let staged_row_count = i64::try_from(staged_records.len())
         .map_err(|_| "rebuild staged row count exceeds int64".to_string())?;
@@ -920,14 +954,14 @@ fn create_session(
                  membership_generation, retention_generation,
                  boundary_position_kind, boundary_commit_lsn,
                  boundary_event_ordinal, boundary_effect_ordinal,
-                 accepted_write_epoch, page_limit, snapshot_checksum, staged_row_count
+                 accepted_write_epoch, page_limit, snapshot_checksum, staged_row_count, storage_version
              ) VALUES (
                  $1, $2, $3::uuid, $4, $5,
                  $6, $7, $8,
                  $9, $10,
                  $11, $12::pg_lsn,
                  NULL, NULL,
-                 $13, $14, $15, $16
+                 $13, $14, $15, $16, $17
              )
              RETURNING
                  session_id::text AS session_id,
@@ -948,7 +982,7 @@ fn create_session(
                  accepted_write_epoch,
                  page_limit,
                  snapshot_checksum,
-                 staged_row_count,
+                 staged_row_count, storage_version, last_issued_ordinal,
                  to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at,
                  false AS expired",
             None,
@@ -969,6 +1003,7 @@ fn create_session(
                 request.limit.into(),
                 checksum.digest().as_bytes().to_vec().into(),
                 staged_row_count.into(),
+                storage_version.into(),
             ],
         )
         .map_err(|error| format!("creating rebuild session: {error}"))?;
@@ -976,6 +1011,351 @@ fn create_session(
         .next()
         .ok_or_else(|| "rebuild session insert returned no row".to_string())
         .and_then(parse_session)
+}
+
+// The target bounds grouping. A single larger record stays intact. Payloads
+// above the native wire budget retain the per-row legacy storage path.
+const CHUNK_TARGET: usize = 1024 * 1024;
+const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+struct Chunk {
+    first: i64,
+    count: i32,
+    records: Vec<u8>,
+    digest: [u8; 32],
+}
+
+fn pack_chunks(staged: &[StagedRecord], limit: usize) -> Result<Option<Vec<Chunk>>, String> {
+    let mut chunks = Vec::new();
+    let mut first = 0;
+    let mut flush = |mut records: Vec<u8>, count| {
+        records.push(b']');
+        chunks.push(Chunk {
+            first,
+            count,
+            digest: Sha256::digest(&records).into(),
+            records,
+        });
+        first += i64::from(count);
+    };
+    for page in staged.chunks(limit) {
+        let mut records = vec![b'['];
+        let mut count = 0;
+        for row in page {
+            let encoded = canonical_bytes(&row.record)?;
+            if encoded.len() + 2 > MAX_CHUNK_BYTES {
+                return Ok(None);
+            }
+            if count > 0 && records.len() + encoded.len() + 2 > CHUNK_TARGET {
+                flush(records, count);
+                records = vec![b'['];
+                count = 0;
+            }
+            if count > 0 {
+                records.push(b',');
+            }
+            records.extend_from_slice(&encoded);
+            count += 1;
+        }
+        flush(records, count);
+    }
+    Ok(Some(chunks))
+}
+
+fn insert_chunks(session: &RebuildSession, chunks: &[Chunk]) -> Result<(), String> {
+    let mut next = 0;
+    for chunk in chunks {
+        if chunk.first != next
+            || chunk.count <= 0
+            || i64::from(chunk.count) > session.page_limit - next % session.page_limit
+        {
+            return Err("invalid rebuild chunk span".into());
+        }
+        next += i64::from(chunk.count);
+    }
+    if next != session.staged_row_count {
+        return Err("incomplete rebuild snapshot".into());
+    }
+    for batch in
+        crate::spi_helpers::sized_batches(chunks, 1000, |chunk| Ok(chunk.records.len() + 64))?
+    {
+        Spi::connect_mut(|client| -> Result<(), String> {
+            let arrays = column_arrays!(
+                batch,
+                |chunk| starts = chunk.first,
+                counts = chunk.count,
+                payloads = chunk.records.as_slice(),
+                hashes = chunk.digest.as_slice(),
+            )?;
+            let mut args = vec![session.session_id.as_str().into()];
+            args.extend(arrays);
+            let inserted = client
+                .update(
+                    "INSERT INTO synchro.sync_rebuild_chunks
+                    (session_id, first_ordinal, row_count, format, records, content_sha256)
+                 SELECT $1::uuid, first_ordinal, row_count, 1, records, digest
+                 FROM unnest($2::bigint[], $3::integer[], $4::bytea[], $5::bytea[])
+                    AS data(first_ordinal, row_count, records, digest)
+                 RETURNING first_ordinal",
+                    None,
+                    &args,
+                )
+                .map_err(|e| format!("inserting rebuild chunks: {e}"))?;
+            if inserted.len() != batch.len() {
+                return Err("rebuild chunk insert count differs".into());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn join_chunks(
+    chunks: impl Iterator<Item = Chunk>,
+    start: i64,
+    count: usize,
+) -> Result<Vec<u8>, String> {
+    let end = start + count as i64;
+    let mut next = start;
+    let mut records = Vec::new();
+    for chunk in chunks {
+        if chunk.first != next
+            || chunk.count <= 0
+            || i64::from(chunk.count) > end - next
+            || !chunk.records.starts_with(b"[{")
+            || !chunk.records.ends_with(b"}]")
+            || chunk.digest != <[u8; 32]>::from(Sha256::digest(&chunk.records))
+        {
+            return Err("invalid rebuild chunk".into());
+        }
+        next += i64::from(chunk.count);
+        if records.is_empty() {
+            records = chunk.records;
+        } else {
+            records.pop();
+            records.push(b',');
+            records.extend_from_slice(&chunk.records[1..]);
+        }
+    }
+    if next != end {
+        return Err("missing rebuild chunk".into());
+    }
+    if records.is_empty() {
+        records.extend_from_slice(b"[]");
+    }
+    Ok(records)
+}
+
+fn load_chunks(
+    client: &SpiClient<'_>,
+    session: &RebuildSession,
+    start: i64,
+    count: usize,
+) -> Result<Vec<u8>, String> {
+    let rows = client
+        .select(
+            "SELECT first_ordinal, row_count, format, records, content_sha256
+             FROM synchro.sync_rebuild_chunks
+             WHERE session_id = $1::uuid AND first_ordinal >= $2
+               AND (first_ordinal < $3 OR $3 = $4)
+             ORDER BY first_ordinal",
+            None,
+            &[
+                session.session_id.as_str().into(),
+                start.into(),
+                (start + count as i64).into(),
+                session.staged_row_count.into(),
+            ],
+        )
+        .map_err(|e| format!("loading rebuild chunks: {e}"))?;
+    let mut chunks = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.get::<i16>(3).map_err(|e| e.to_string())? != Some(1) {
+            return Err("invalid rebuild chunk format".into());
+        }
+        chunks.push(Chunk {
+            first: row
+                .get(1)
+                .map_err(|e| e.to_string())?
+                .ok_or("missing chunk start")?,
+            count: row
+                .get(2)
+                .map_err(|e| e.to_string())?
+                .ok_or("missing chunk count")?,
+            records: row
+                .get(4)
+                .map_err(|e| e.to_string())?
+                .ok_or("missing chunk data")?,
+            digest: row
+                .get::<Vec<u8>>(5)
+                .map_err(|e| e.to_string())?
+                .ok_or("missing chunk digest")?
+                .try_into()
+                .map_err(|_| "invalid chunk digest")?,
+        });
+    }
+    join_chunks(chunks.into_iter(), start, count)
+}
+
+// Both inputs are canonical. A literal quoted member cannot occur inside
+// an escaped JSON string. Only replace the empty array in the typed envelope.
+fn assemble_page(meta: &RebuildResponse, records: &[u8]) -> Result<Vec<u8>, String> {
+    meta.validate().map_err(|e| e.to_string())?;
+    if !meta.records.is_empty() {
+        return Err("unexpected records in rebuild envelope".into());
+    }
+    let envelope = canonical_bytes(meta)?;
+    let field = br#""records":[]"#;
+    let offset = envelope
+        .windows(field.len())
+        .position(|window| window == field)
+        .ok_or("missing rebuild records field")?
+        + field.len()
+        - 2;
+    let mut bytes = Vec::with_capacity(envelope.len() + records.len() - 2);
+    bytes.extend_from_slice(&envelope[..offset]);
+    bytes.extend_from_slice(records);
+    bytes.extend_from_slice(&envelope[offset + 2..]);
+    Ok(bytes)
+}
+
+fn issue_chunk_page(
+    client: &mut SpiClient<'_>,
+    session: &RebuildSession,
+    start: i64,
+    records: Vec<u8>,
+) -> Result<RebuildOutput, String> {
+    let count = page_count(session, start)? as i32;
+    let meta = issue_metadata(client, &session.user_id, session, start)?;
+    let bytes = assemble_page(&meta, &records)?;
+    let digest = Sha256::digest(&bytes);
+    let json = pgrx::JsonB(serde_json::to_value(meta).map_err(|e| e.to_string())?);
+    let inserted = client
+        .update(
+            "INSERT INTO synchro.sync_rebuild_pages
+                (session_id, next_row_ordinal, page_meta, record_count, response_sha256)
+             VALUES ($1::uuid, $2, $3, $4, $5) RETURNING next_row_ordinal",
+            None,
+            &[
+                session.session_id.as_str().into(),
+                start.into(),
+                json.into(),
+                count.into(),
+                digest.as_slice().into(),
+            ],
+        )
+        .unwrap_or_else(|_| pgrx::error!("storing rebuild envelope failed"));
+    if inserted.len() != 1 {
+        pgrx::error!("rebuild envelope insert count differs");
+    }
+    // Record issuance independently so a missing last page is never re-signed.
+    let advanced = client
+        .update(
+            "UPDATE synchro.sync_rebuild_sessions SET last_issued_ordinal = $2
+             WHERE session_id = $1::uuid RETURNING last_issued_ordinal",
+            None,
+            &[session.session_id.as_str().into(), start.into()],
+        )
+        .unwrap_or_else(|_| pgrx::error!("recording rebuild issuance failed"));
+    if advanced.len() != 1 {
+        pgrx::error!("missing rebuild issuance");
+    }
+    Ok(response_json(bytes))
+}
+
+fn verify_page_token(
+    client: &SpiClient<'_>,
+    session: &RebuildSession,
+    start: i64,
+    response: &RebuildResponse,
+) -> Result<(), String> {
+    let next = start + page_count(session, start)? as i64;
+    if response.scope != session.scope_id || response.has_more != (next < session.staged_row_count)
+    {
+        return Err("invalid rebuild replay binding".into());
+    }
+    if let Some(cursor) = &response.cursor {
+        let token = parse_rebuild_continuation(client, cursor)
+            .map_err(|_| "invalid stored continuation")?;
+        if !token.matches_request(
+            &session.user_id,
+            &session.client_id,
+            &session.scope_id,
+            &session.rebuild_id,
+            session.page_limit,
+        ) || !continuation_matches_session(&token, session)
+            || token.next_row_ordinal != next
+        {
+            return Err("invalid stored continuation binding".into());
+        }
+    } else {
+        let context = ScopeCursorContext::new(
+            &session.user_id,
+            &session.client_id,
+            session.client_generation,
+            &session.scope_id,
+            &session.schema_hash,
+        )?;
+        let token = response
+            .final_scope_cursor
+            .as_deref()
+            .ok_or("missing final cursor")?;
+        if response.checksum != Some(session.snapshot_checksum)
+            || parse_scope_cursor(client, &context, token)?
+                != ParsedScopeCursor::Current(session.boundary.clone())
+        {
+            return Err("invalid stored final cursor binding".into());
+        }
+    }
+    Ok(())
+}
+
+fn replay_chunk_page(
+    client: &SpiClient<'_>,
+    session: &RebuildSession,
+    start: i64,
+) -> Result<Option<Vec<u8>>, String> {
+    let last = session
+        .last_issued_ordinal
+        .ok_or("missing first rebuild page")?;
+    if start > last {
+        if start - last != session.page_limit {
+            return Err("rebuild page gap".into());
+        }
+        return Ok(None);
+    }
+    let row = client
+        .select(
+            "SELECT page_meta, record_count, response_sha256 FROM synchro.sync_rebuild_pages
+             WHERE session_id = $1::uuid AND next_row_ordinal = $2",
+            None,
+            &[session.session_id.as_str().into(), start.into()],
+        )
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("missing issued rebuild page")?;
+    let meta: RebuildResponse = serde_json::from_value(
+        row.get::<pgrx::JsonB>(1)
+            .map_err(|e| e.to_string())?
+            .ok_or("missing rebuild envelope")?
+            .0,
+    )
+    .map_err(|e| e.to_string())?;
+    let count = page_count(session, start)?;
+    if row.get::<i32>(2).map_err(|e| e.to_string())? != Some(count as i32) {
+        return Err("rebuild replay count differs".into());
+    }
+    let digest = row
+        .get::<Vec<u8>>(3)
+        .map_err(|e| e.to_string())?
+        .ok_or("missing page digest")?;
+    verify_page_token(client, session, start, &meta)?;
+    let records = load_chunks(client, session, start, count)?;
+    let bytes = assemble_page(&meta, &records)?;
+    if Sha256::digest(&bytes).as_slice() != digest {
+        return Err("invalid rebuild replay digest".into());
+    }
+    Ok(Some(bytes))
 }
 
 const REBUILD_STAGE_INSERT_CHUNK_SIZE: usize = 1000;
@@ -986,22 +1366,25 @@ fn insert_staged_records(
     records: &[StagedRecord],
 ) -> Result<(), String> {
     let mut base = 0i64;
-    for chunk in encoded_batches(records, REBUILD_STAGE_INSERT_CHUNK_SIZE, |record| {
+    for chunk in encoded_batches(records, REBUILD_STAGE_INSERT_CHUNK_SIZE, |staged| {
         // Include both JSON datums, binary identity, text fields and space
         // for the digest and array element headers.
         (
-            (&record.row, &record.pk),
-            record.table.len() + record.row_identity.len() + record.server_version.len() + 128,
+            (&staged.record.row, &staged.record.pk),
+            staged.record.table.len()
+                + staged.row_identity.len()
+                + staged.record.server_version.len()
+                + 128,
         )
     })? {
         let arrays = column_arrays!(
             chunk,
-            |record| tables = record.table.as_str(),
-            identities = record.row_identity.as_slice(),
-            keys = pgrx::JsonB(record.pk.clone()),
-            rows = pgrx::JsonB(record.row.clone()),
-            checksums = record.row_checksum.as_bytes().as_slice(),
-            versions = record.server_version.as_str(),
+            |staged| tables = staged.record.table.as_str(),
+            identities = staged.row_identity.as_slice(),
+            keys = pgrx::JsonB(staged.record.pk.clone()),
+            rows = pgrx::JsonB(staged.record.row.clone()),
+            checksums = staged.record.row_checksum.digest().as_bytes().to_vec(),
+            versions = staged.record.server_version.as_str(),
         )?;
         let mut params = vec![session.session_id.as_str().into(), base.into()];
         params.extend(arrays);
@@ -1040,7 +1423,10 @@ fn load_stored_page(
     client: &SpiClient<'_>,
     session: &RebuildSession,
     row_ordinal: i64,
-) -> Result<Option<RebuildResponse>, String> {
+) -> Result<Option<Vec<u8>>, String> {
+    if session.storage_version == 2 {
+        return replay_chunk_page(client, session, row_ordinal);
+    }
     let rows = client
         .select(
             "SELECT response
@@ -1059,13 +1445,14 @@ fn load_stored_page(
         .ok_or_else(|| "stored rebuild page is missing".to_string())?;
     let response: RebuildResponse = serde_json::from_value(response.0)
         .map_err(|error| format!("stored rebuild page is invalid: {error}"))?;
-    if response.scope != session.scope_id {
-        return Err("stored rebuild page has the wrong scope".to_string());
+    if response.records.len() != page_count(session, row_ordinal)? {
+        return Err("stored rebuild page count differs".into());
     }
     response
         .validate()
         .map_err(|error| format!("stored rebuild page violates the contract: {error}"))?;
-    Ok(Some(response))
+    verify_page_token(client, session, row_ordinal, &response)?;
+    canonical_bytes(&response).map(Some)
 }
 
 fn page_count(session: &RebuildSession, row_ordinal: i64) -> Result<usize, String> {
@@ -1083,6 +1470,10 @@ fn create_page(
     row_ordinal: i64,
 ) -> Result<RebuildOutput, String> {
     let count = page_count(session, row_ordinal)?;
+    if session.storage_version == 2 {
+        let records = load_chunks(client, session, row_ordinal, count)?;
+        return issue_chunk_page(client, session, row_ordinal, records);
+    }
     let rows = client
         .select(
             "SELECT row_ordinal, table_id, primary_key, row_data, row_checksum, server_version
@@ -1137,20 +1528,36 @@ fn create_page(
             server_version: required_text(&row, "server_version", "rebuild ")?,
         });
     }
-    build_page(client, user_id, session, row_ordinal, records)
+    let mut response = issue_metadata(client, user_id, session, row_ordinal)?;
+    response.records = records;
+    response.validate().map_err(|e| e.to_string())?;
+    let bytes = canonical_bytes(&response)?;
+    let json = serde_json::to_value(response).map_err(|e| e.to_string())?;
+    let inserted = client
+        .update(
+            "INSERT INTO synchro.sync_rebuild_pages (session_id, next_row_ordinal, response)
+         VALUES ($1::uuid, $2, $3) RETURNING next_row_ordinal",
+            None,
+            &[
+                session.session_id.as_str().into(),
+                row_ordinal.into(),
+                pgrx::JsonB(json).into(),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if inserted.len() != 1 {
+        pgrx::error!("legacy rebuild page insert count differs");
+    }
+    Ok(response_json(bytes))
 }
 
-fn build_page(
+fn issue_metadata(
     client: &mut SpiClient<'_>,
     user_id: &str,
     session: &RebuildSession,
     row_ordinal: i64,
-    records: Vec<RebuildRecord>,
-) -> Result<RebuildOutput, String> {
-    if records.len() != page_count(session, row_ordinal)? {
-        return Err("staged rebuild rows are incomplete".to_string());
-    }
-    let count = i64::try_from(records.len()).map_err(|_| "invalid rebuild page size")?;
+) -> Result<RebuildResponse, String> {
+    let count = page_count(session, row_ordinal)? as i64;
     let next_row_ordinal = row_ordinal
         .checked_add(count)
         .ok_or_else(|| "rebuild page ordinal overflow".to_string())?;
@@ -1199,7 +1606,7 @@ fn build_page(
     };
     let response = RebuildResponse {
         scope: session.scope_id.clone(),
-        records,
+        records: Vec::new(),
         cursor,
         has_more,
         final_scope_cursor,
@@ -1208,14 +1615,7 @@ fn build_page(
     response
         .validate()
         .map_err(|error| format!("rebuild page violates the contract: {error}"))?;
-    Ok(RebuildOutput::NewPage {
-        session_id: session.session_id.clone(),
-        ordinal: row_ordinal,
-        response: pgrx::JsonB(
-            serde_json::to_value(response)
-                .map_err(|error| format!("encoding rebuild page for replay: {error}"))?,
-        ),
-    })
+    Ok(response)
 }
 
 fn snapshot_required_text(
@@ -1245,11 +1645,8 @@ fn required_positive_i64(row: &SpiHeapTupleData<'_>, name: &str) -> Result<i64, 
         .ok_or_else(|| format!("rebuild {name} is invalid"))
 }
 
-fn response_json(response: RebuildResponse) -> RebuildOutput {
-    RebuildOutput::Immediate(pgrx::JsonB(
-        serde_json::to_value(response)
-            .unwrap_or_else(|error| pgrx::error!("encoding rebuild response: {error}")),
-    ))
+fn response_json(response: Vec<u8>) -> RebuildOutput {
+    RebuildOutput::Canonical(response)
 }
 
 fn protocol_error_response(

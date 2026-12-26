@@ -1673,6 +1673,16 @@ fn advance_affected_generations(
             .map_err(|error| format!("invalidating affected rebuild pages: {error}"))?;
         client
             .update(
+                "DELETE FROM synchro.sync_rebuild_chunks chunk
+                 USING synchro.sync_rebuild_sessions session
+                 WHERE chunk.session_id = session.session_id
+                   AND session.scope_id = ANY($1)",
+                None,
+                &[affected_scopes.to_vec().into()],
+            )
+            .map_err(|error| format!("invalidating affected rebuild chunks: {error}"))?;
+        client
+            .update(
                 "DELETE FROM synchro.sync_rebuild_staged_rows staged
                  USING synchro.sync_rebuild_sessions session
                  WHERE staged.session_id = session.session_id

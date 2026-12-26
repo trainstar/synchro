@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,6 +23,8 @@ var coreSyncEntrypoints = []string{"serveConnect", "servePush", "servePull", "se
 const adapterInternalImportPrefix = "github.com/trainstar/synchro/api/go/internal/"
 
 var allowedCoreHTTPSelectors = map[string]bool{
+	"Header":                    true,
+	"MethodHead":                true,
 	"MethodPost":                true,
 	"NoBody":                    true,
 	"Request":                   true,
@@ -73,7 +76,7 @@ func TestCoreSyncBoundaryAudit(t *testing.T) {
 		t.Fatalf("core sync dependency audit: %v", err)
 	}
 
-	for _, entrypoint := range []string{"serveConnect", "servePush"} {
+	for _, entrypoint := range coreSyncEntrypoints {
 		t.Run("rejects outbound HTTP in "+entrypoint, func(t *testing.T) {
 			mutated := maps.Clone(sources)
 			signature := "func (h *Handler) " + entrypoint + "(w http.ResponseWriter, r *http.Request) {\n"
@@ -96,22 +99,39 @@ func coreSyncBoundaryOutboundHTTP() {
 		})
 	}
 
-	t.Run("rejects outbound HTTP in an adapter internal package", func(t *testing.T) {
-		mutated := maps.Clone(sources)
-		const name = "api/go/internal/jsonnumber/number.go"
-		const signature = "func CanonicalizeTokens(document []byte) ([]byte, error) {\n"
-		number, ok := mutated[name]
-		if !ok || strings.Count(string(number), signature) != 1 {
-			t.Fatalf("core sync audit did not load the CanonicalizeTokens source in %s", name)
-		}
-		number = []byte(strings.Replace(string(number), "import (\n", "import (\n\t\"net/http\"\n", 1))
-		number = []byte(strings.Replace(string(number), signature, signature+"\t_, _ = http.Get(\"http://127.0.0.1\")\n", 1))
-		mutated[name] = number
-		err := auditCoreSyncBoundary(mutated)
-		if err == nil || !strings.Contains(err.Error(), "net/http.Get") {
-			t.Fatalf("internal package outbound HTTP negative control passed: %v", err)
-		}
-	})
+	for _, method := range []string{"Get", "Do"} {
+		t.Run("rejects outbound receiver method "+method, func(t *testing.T) {
+			mutated := maps.Clone(sources)
+			const signature = "func (h *Handler) serveRebuild(w http.ResponseWriter, r *http.Request) {\n"
+			handlers := string(mutated["api/go/handlers.go"])
+			call := "var upstream interface{ " + method + "() }\nupstream." + method + "()\n"
+			mutated["api/go/handlers.go"] = []byte(strings.Replace(handlers, signature, signature+call, 1))
+			if err := auditCoreSyncBoundary(mutated); err == nil || !strings.Contains(err.Error(), "outbound method "+method) {
+				t.Fatalf("outbound method negative control passed: %v", err)
+			}
+		})
+	}
+
+	for _, signature := range []string{
+		"func CanonicalizeTokensAndCheckMember(document []byte, name string) ([]byte, bool, error) {\n",
+		"func CanonicalizeObject(raw []byte) ([]byte, error) {\n",
+	} {
+		t.Run("rejects outbound HTTP in "+strings.Split(signature, "(")[0], func(t *testing.T) {
+			mutated := maps.Clone(sources)
+			const name = "api/go/internal/jsonnumber/number.go"
+			number, ok := mutated[name]
+			if !ok || strings.Count(string(number), signature) != 1 {
+				t.Fatalf("core sync audit did not load the canonicalization source in %s", name)
+			}
+			number = []byte(strings.Replace(string(number), "import (\n", "import (\n\t\"net/http\"\n", 1))
+			number = []byte(strings.Replace(string(number), signature, signature+"\t_, _ = http.Get(\"http://127.0.0.1\")\n", 1))
+			mutated[name] = number
+			err := auditCoreSyncBoundary(mutated)
+			if err == nil || !strings.Contains(err.Error(), "net/http.Get") {
+				t.Fatalf("internal package outbound HTTP negative control passed: %v", err)
+			}
+		})
+	}
 
 	for _, control := range []struct {
 		name  string
@@ -122,12 +142,12 @@ func coreSyncBoundaryOutboundHTTP() {
 	} {
 		t.Run("rejects "+control.name, func(t *testing.T) {
 			mutated := maps.Clone(sources)
-			const field = "preparePush  func(context.Context, *sql.Tx) error"
+			field := regexp.MustCompile(`preparePush\s+func\(context\.Context, \*sql\.Tx\) error`)
 			source := string(mutated["api/go/synchro.go"])
-			if strings.Count(source, field) != 1 {
+			if len(field.FindAllStringIndex(source, -1)) != 1 {
 				t.Fatal("Handler preparation field changed")
 			}
-			mutated["api/go/synchro.go"] = []byte(strings.Replace(source, field, control.field, 1))
+			mutated["api/go/synchro.go"] = []byte(field.ReplaceAllLiteralString(source, control.field))
 			err := auditCoreSyncBoundary(mutated)
 			if err == nil || !strings.Contains(err.Error(), "function-typed dependency") {
 				t.Fatalf("callback negative control passed: %v", err)
@@ -150,6 +170,7 @@ func coreSyncBoundaryOutboundHTTP() {
 			"_ = h.preparePush(r.Context(), nil)",
 			"prepare := h.preparePush; _ = prepare(r.Context(), nil)",
 			"_ = (h.preparePush)(r.Context(), nil)",
+			"_ = h.cfg.PreparePush(r.Context(), nil)",
 		} {
 			t.Run("rejects preparation in "+entrypoint, func(t *testing.T) {
 				mutated := maps.Clone(sources)
@@ -338,17 +359,35 @@ func auditCoreSyncDeclaration(
 	queue *[]*coreSyncDeclaration,
 ) error {
 	var violation error
-	var preparationField *ast.Field
+	var preparationField, resolverField *ast.Field
 	if typeSpec, ok := declaration.node.(*ast.TypeSpec); ok {
 		ast.Inspect(typeSpec.Type, func(node ast.Node) bool {
+			// Route setup owns Config. Core requests cannot access its callbacks.
+			if field, ok := node.(*ast.Field); ok && declaration.sourceName == "api/go/synchro.go" &&
+				typeSpec.Name.Name == "Config" && len(field.Names) == 1 && field.Names[0].Name == "UserIDResolver" {
+				if name, ok := field.Type.(*ast.Ident); ok && name.Name == "UserIDResolver" {
+					resolverField = field
+					return false
+				}
+			}
 			// The approved host policy prepares transaction-local context before canonical SQL execution.
 			if field, ok := node.(*ast.Field); ok && declaration.sourceName == "api/go/synchro.go" &&
-				typeSpec.Name.Name == "Handler" && len(field.Names) == 1 && field.Names[0].Name == "preparePush" &&
+				len(field.Names) == 1 && ((typeSpec.Name.Name == "Handler" && field.Names[0].Name == "preparePush") ||
+				(typeSpec.Name.Name == "Config" && field.Names[0].Name == "PreparePush")) &&
 				declaration.imports["context"] == "context" && declaration.imports["sql"] == "database/sql" {
 				var signature strings.Builder
 				if err := format.Node(&signature, fileSet, field.Type); err == nil &&
-					signature.String() == "func(context.Context, *sql.Tx) error" {
+					(signature.String() == "func(context.Context, *sql.Tx) error" ||
+						signature.String() == "func(ctx context.Context, tx *sql.Tx) error") {
 					preparationField = field
+					return false
+				}
+			}
+			if field, ok := node.(*ast.Field); ok && declaration.sourceName == "api/go/synchro.go" &&
+				typeSpec.Name.Name == "RequestObserver" && len(field.Names) == 1 && field.Names[0].Name == "ObserveRequest" {
+				var signature strings.Builder
+				if err := format.Node(&signature, fileSet, field.Type); err == nil &&
+					signature.String() == "func(metrics RequestMetrics)" {
 					return false
 				}
 			}
@@ -366,7 +405,7 @@ func auditCoreSyncDeclaration(
 		if node == nil || violation != nil {
 			return false
 		}
-		if node == preparationField {
+		if node == preparationField || node == resolverField {
 			return false
 		}
 		if identifier, ok := node.(*ast.Ident); ok {
@@ -375,6 +414,9 @@ func auditCoreSyncDeclaration(
 		if call, ok := node.(*ast.CallExpr); ok {
 			if selector, ok := call.Fun.(*ast.SelectorExpr); ok && outboundMethodNames[selector.Sel.Name] {
 				packageName, packageSelector := selector.X.(*ast.Ident)
+				if packageSelector && localSyncMethod(declaration, packageName, selector.Sel.Name) {
+					return true
+				}
 				if !packageSelector || packageName.Obj != nil || declaration.imports[packageName.Name] == "" {
 					violation = coreSyncViolation(fileSet, declaration, selector.Pos(), "outbound method "+selector.Sel.Name)
 					return false
@@ -385,7 +427,11 @@ func auditCoreSyncDeclaration(
 		if !ok {
 			return true
 		}
-		if selector.Sel.Name == "preparePush" &&
+		if selector.Sel.Name == "UserIDResolver" {
+			violation = coreSyncViolation(fileSet, declaration, selector.Pos(), "direct configuration callback")
+			return false
+		}
+		if selector.Sel.Name == "PreparePush" || selector.Sel.Name == "preparePush" &&
 			(declaration.sourceName != "api/go/handlers.go" || declaration.name != "servePush") {
 			violation = coreSyncViolation(fileSet, declaration, selector.Pos(), "push preparation outside servePush")
 			return false
@@ -406,6 +452,31 @@ func auditCoreSyncDeclaration(
 		return true
 	})
 	return violation
+}
+
+// Distinguish sync.Pool.Get and sync.Once.Do from outbound client methods
+// only when the receiver declaration in this file proves its concrete type.
+func localSyncMethod(declaration *coreSyncDeclaration, receiver *ast.Ident, method string) bool {
+	if receiver.Obj == nil {
+		return false
+	}
+	spec, ok := receiver.Obj.Decl.(*ast.ValueSpec)
+	if !ok || len(spec.Names) != 1 {
+		return false
+	}
+	typ := spec.Type
+	if typ == nil && len(spec.Values) == 1 {
+		if literal, ok := spec.Values[0].(*ast.CompositeLit); ok {
+			typ = literal.Type
+		}
+	}
+	selector, ok := typ.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := selector.X.(*ast.Ident)
+	return ok && pkg.Obj == nil && declaration.imports[pkg.Name] == "sync" &&
+		(method == "Get" && selector.Sel.Name == "Pool" || method == "Do" && selector.Sel.Name == "Once")
 }
 
 func forbiddenCorePackageSelector(importPath, selector string) string {

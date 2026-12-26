@@ -297,19 +297,46 @@ func (h *Handler) serveRebuild(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	resp, err := h.queryJSONB(
-		reqCtx,
-		"SELECT synchro.synchro_rebuild($1, $2::pg_catalog.jsonb)",
-		userID,
-		string(raw),
-	)
+	query := "SELECT synchro.synchro_rebuild($1, $2::pg_catalog.jsonb)"
+	if h.rebuildWire {
+		query = "SELECT synchro.synchro_rebuild_wire($1, $2::pg_catalog.jsonb)"
+	}
+	resp, err := h.queryJSONB(reqCtx, query, userID, string(raw))
 	if err != nil {
 		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
-	if ok, compressed := writeSyncResponse(w, r, resp, ""); ok && h.observer != nil {
+	if ok, compressed := writeRebuildResponse(w, r, resp, h.rebuildWire); ok && h.observer != nil {
 		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/rebuild", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
 	}
+}
+
+// Match the native clients' decompressed JSON limit.
+const maxRebuildResponseBytes = 64 << 20
+
+func writeRebuildResponse(w http.ResponseWriter, r *http.Request, raw []byte, wire bool) (bool, bool) {
+	if !wire {
+		if mapPGError(w, raw) {
+			return false, false
+		}
+		body, err := jsonnumber.CanonicalizeObject(raw)
+		if err != nil {
+			return writeCanonicalResponse(w, r, nil, err)
+		}
+		raw = body
+	}
+	if len(raw) == 0 || len(raw) > maxRebuildResponseBytes {
+		return writeCanonicalResponse(w, r, nil, errors.New("invalid rebuild response size"))
+	}
+	// In canonical v3 JSON only error envelopes start with the error
+	// member. Success starts with checksum (final) or cursor (partial).
+	if wire && !bytes.HasPrefix(raw, []byte(`{"checksum":`)) && !bytes.HasPrefix(raw, []byte(`{"cursor":`)) {
+		if mapPGError(w, raw) {
+			return false, false
+		}
+		return writeCanonicalResponse(w, r, nil, errors.New("invalid rebuild envelope"))
+	}
+	return writeCanonicalResponse(w, r, raw, nil)
 }
 
 // serveSchema handles GET /sync/schema.
@@ -343,7 +370,7 @@ func (h *Handler) serveTables(w http.ResponseWriter, r *http.Request) {
 }
 
 // queryJSONB executes one extension function call and scans its result as raw bytes.
-// Every route result is JSONB except push, which returns its stored response as TEXT.
+// pgx also scans the stored push TEXT and binary rebuild BYTEA into []byte.
 func (h *Handler) queryJSONB(ctx context.Context, query string, args ...any) ([]byte, error) {
 	queryTimeout := h.queryTimeout
 	if queryTimeout <= 0 {

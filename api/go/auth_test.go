@@ -440,7 +440,7 @@ func registerAuthRowsTable(t *testing.T, db *sql.DB, identities []string) authRo
 	functionIdentity := "public." + quoteTestIdentifier(functionName)
 	quotedTable := "public." + quoteTestIdentifier(tableName)
 
-	if _, err := db.Exec(fmt.Sprintf("CREATE TABLE %s (id TEXT PRIMARY KEY, label TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ)", quotedTable)); err != nil {
+	if _, err := db.Exec(fmt.Sprintf("CREATE TABLE %s (id TEXT PRIMARY KEY, label TEXT NOT NULL, reading DOUBLE PRECISION, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ)", quotedTable)); err != nil {
 		t.Fatalf("create auth rows table: %v", err)
 	}
 	functionCreated := false

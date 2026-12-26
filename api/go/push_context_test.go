@@ -353,7 +353,10 @@ func (d pushTransactionFailureDriver) Begin() (driver.Tx, error) {
 }
 func (d pushTransactionFailureDriver) Commit() error   { return d.commitErr }
 func (d pushTransactionFailureDriver) Rollback() error { return nil }
-func (d pushTransactionFailureDriver) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+func (d pushTransactionFailureDriver) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if query == rebuildWireProbe {
+		return &readinessRows{result: false}, nil
+	}
 	d.queries.Add(1)
 	return &readinessRows{result: []byte(`{"accepted":[],"rejected":[],"private_push_context_success":true}`)}, nil
 }

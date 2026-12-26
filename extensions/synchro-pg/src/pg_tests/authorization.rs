@@ -193,9 +193,8 @@ fn seed_and_operator_have_only_declared_function_grants() {
     ));
 }
 
-/// Lists each security definer function in the `synchro` schema whose path
-/// does not end with `pg_temp`.
-fn definer_functions_without_trailing_temporary_path() -> Vec<String> {
+/// Require an empty entry path for the wire function and temporary schemas last elsewhere.
+fn definer_functions_with_unexpected_path() -> Vec<String> {
     Spi::get_one::<Vec<String>>(
         "SELECT COALESCE(
                     pg_catalog.array_agg(procedure.proname::text ORDER BY procedure.proname),
@@ -206,7 +205,9 @@ fn definer_functions_without_trailing_temporary_path() -> Vec<String> {
          WHERE namespace.nspname = 'synchro'
            AND procedure.prosecdef
            AND NOT COALESCE(procedure.proconfig, ARRAY[]::text[])
-               @> ARRAY['search_path=pg_catalog, synchro, pg_temp']",
+               @> CASE WHEN procedure.proname = 'synchro_rebuild_wire'
+                      THEN ARRAY['search_path=\"\"']
+                      ELSE ARRAY['search_path=pg_catalog, synchro, pg_temp'] END",
     )
     .expect("definer path query")
     .expect("definer path result")
@@ -224,7 +225,7 @@ fn definer_functions_search_temporary_schema_last() {
     .expect("definer function count");
     assert!(definers > 0);
     assert_eq!(
-        definer_functions_without_trailing_temporary_path(),
+        definer_functions_with_unexpected_path(),
         Vec::<String>::new()
     );
 
@@ -234,7 +235,7 @@ fn definer_functions_search_temporary_schema_last() {
     )
     .expect("remove temporary schema from one definer path");
     assert_eq!(
-        definer_functions_without_trailing_temporary_path(),
+        definer_functions_with_unexpected_path(),
         vec!["synchro_unregister_assignment_function".to_string()]
     );
 }

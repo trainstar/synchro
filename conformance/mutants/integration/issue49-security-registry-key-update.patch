@@ -13,12 +13,12 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
      RETURN NEW;
  END;
  $$;
-@@ -2652,7 +2649,7 @@
+@@ -2757,7 +2754,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2137
-+-- synchro-pg/src/lib.rs:2134
+--- synchro-pg/src/lib.rs:2190
++-- synchro-pg/src/lib.rs:2187
  -- finalize
  
  DO $roles$

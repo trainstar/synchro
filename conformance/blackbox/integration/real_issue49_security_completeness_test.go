@@ -79,7 +79,7 @@ func TestRealIssue49SecurityAdapterAuthorityAndScopeBoundary(t *testing.T) {
 		},
 		{
 			name:     "rebuild",
-			function: "synchro.synchro_rebuild(pg_catalog.text,pg_catalog.jsonb)",
+			function: "synchro.synchro_rebuild_wire(pg_catalog.text,pg_catalog.jsonb)",
 			path:     "/sync/rebuild",
 			request: map[string]any{
 				"client_id":         client.ID,
@@ -665,9 +665,12 @@ func TestRealIssue49SecurityDatabaseAuthority(t *testing.T) {
 		JOIN pg_catalog.pg_roles owner ON owner.oid = procedure.proowner
 		WHERE namespace.nspname = 'synchro'
 		  AND (owner.rolname <> 'synchro_owner'
-		       OR (NOT procedure.prosecdef
-		           AND procedure.proname <> 'synchro_assert_projection_reader')
-		       OR NOT COALESCE(procedure.proconfig, '{}'::text[]) @> ARRAY['search_path=pg_catalog, synchro, pg_temp'])`).Scan(&unsafeFunctions); err != nil {
+		       OR procedure.prosecdef IS DISTINCT FROM (procedure.proname NOT IN (
+		            'synchro_assert_projection_reader','sync_fence_identity_valid_v1','sync_fence_coverage_valid_v1'))
+		       OR NOT COALESCE(procedure.proconfig, '{}'::text[]) @> CASE
+		            WHEN procedure.proname IN ('synchro_rebuild_wire','sync_fence_identity_valid_v1','sync_fence_coverage_valid_v1')
+		            THEN ARRAY['search_path=""']
+		            ELSE ARRAY['search_path=pg_catalog, synchro, pg_temp'] END)`).Scan(&unsafeFunctions); err != nil {
 		t.Fatalf("inspect privileged function definitions: %v", err)
 	}
 
@@ -733,6 +736,7 @@ func TestRealIssue49SecurityDatabaseAuthority(t *testing.T) {
 		{"synchro_adapter", "synchro.synchro_push(pg_catalog.text,pg_catalog.jsonb)"},
 		{"synchro_adapter", "synchro.synchro_pull(pg_catalog.text,pg_catalog.jsonb)"},
 		{"synchro_adapter", "synchro.synchro_rebuild(pg_catalog.text,pg_catalog.jsonb)"},
+		{"synchro_adapter", "synchro.synchro_rebuild_wire(pg_catalog.text,pg_catalog.jsonb)"},
 		{"synchro_adapter", "synchro.synchro_readiness()"},
 		{"synchro_seed", "synchro.synchro_schema_manifest()"},
 		{"synchro_seed", "synchro.synchro_portable_seed_manifest(pg_catalog.int4)"},
@@ -1309,6 +1313,10 @@ const security49UnexpectedFunctionAuthoritySQL = `
 		('synchro_adapter', 'synchro_pull'),
 		('synchro_adapter', 'synchro_push'),
 		('synchro_adapter', 'synchro_rebuild'),
+		('synchro_adapter', 'synchro_rebuild_wire'),
+		('synchro_adapter', 'synchro_wakeup_routing_keys'),
+		('synchro_worker', 'sync_fence_identity_valid_v1'),
+		('synchro_worker', 'sync_fence_coverage_valid_v1'),
 		('synchro_adapter', 'synchro_schema_manifest'),
 		('synchro_adapter', 'synchro_tables'),
 		('synchro_adapter', 'synchro_readiness'),

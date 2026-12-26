@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -111,4 +113,163 @@ func canonicalizeTokens(document, name []byte, possible *bool) ([]byte, error) {
 		return document, nil
 	}
 	return append(output, document[copied:]...), nil
+}
+
+// CanonicalizeObject normalizes a PostgreSQL JSONB object to RFC 8785.
+// PostgreSQL already guarantees unique names. Binary64 row fields may
+// legitimately exceed the safe integer range of portable seed manifests.
+func CanonicalizeObject(raw []byte) ([]byte, error) {
+	if !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, errMalformedDocument
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value map[string]any
+	if err := decoder.Decode(&value); err != nil || value == nil {
+		return nil, errMalformedDocument
+	}
+	return EncodeCanonical(value, func(number string) (string, error) {
+		_, text, err := Canonical(number)
+		return text, err
+	})
+}
+
+// EncodeCanonical shares RFC 8785 ordering and escaping with portable seeds,
+// whose numeric domain has additional integer constraints.
+func EncodeCanonical(value any, encodeNumber func(string) (string, error)) ([]byte, error) {
+	var output []byte
+	if err := appendCanonicalJSON(&output, value, encodeNumber); err != nil {
+		return nil, err
+	}
+	return output, nil
+}
+
+func appendCanonicalJSON(output *[]byte, value any, encodeNumber func(string) (string, error)) error {
+	switch value := value.(type) {
+	case nil:
+		*output = append(*output, "null"...)
+	case bool:
+		if value {
+			*output = append(*output, "true"...)
+		} else {
+			*output = append(*output, "false"...)
+		}
+	case string:
+		if !utf8.ValidString(value) {
+			return errors.New("JSON string contains invalid UTF-8")
+		}
+		appendCanonicalJSONString(output, value)
+	case json.Number:
+		encoded, err := encodeNumber(value.String())
+		if err != nil {
+			return err
+		}
+		*output = append(*output, encoded...)
+	case int:
+		*output = strconv.AppendInt(*output, int64(value), 10)
+	case int32:
+		*output = strconv.AppendInt(*output, int64(value), 10)
+	case int64:
+		*output = strconv.AppendInt(*output, value, 10)
+	case uint:
+		*output = strconv.AppendUint(*output, uint64(value), 10)
+	case uint32:
+		*output = strconv.AppendUint(*output, uint64(value), 10)
+	case uint64:
+		*output = strconv.AppendUint(*output, value, 10)
+	case float64:
+		encoded, err := encodeNumber(strconv.FormatFloat(value, 'g', -1, 64))
+		if err != nil {
+			return err
+		}
+		*output = append(*output, encoded...)
+	case []any:
+		*output = append(*output, '[')
+		for index, element := range value {
+			if index > 0 {
+				*output = append(*output, ',')
+			}
+			if err := appendCanonicalJSON(output, element, encodeNumber); err != nil {
+				return err
+			}
+		}
+		*output = append(*output, ']')
+	case map[string]any:
+		keys := make([]string, 0, len(value))
+		for key := range value {
+			if !utf8.ValidString(key) {
+				return errors.New("JSON object member name contains invalid UTF-8")
+			}
+			keys = append(keys, key)
+		}
+		sortJSONKeys(keys)
+		*output = append(*output, '{')
+		for index, key := range keys {
+			if index > 0 {
+				*output = append(*output, ',')
+			}
+			appendCanonicalJSONString(output, key)
+			*output = append(*output, ':')
+			if err := appendCanonicalJSON(output, value[key], encodeNumber); err != nil {
+				return err
+			}
+		}
+		*output = append(*output, '}')
+	default:
+		return fmt.Errorf("JSON value has unsupported type %T", value)
+	}
+	return nil
+}
+
+func appendCanonicalJSONString(output *[]byte, value string) {
+	*output = append(*output, '"')
+	for _, character := range value {
+		switch character {
+		case '"':
+			*output = append(*output, '\\', '"')
+		case '\\':
+			*output = append(*output, '\\', '\\')
+		case '\b':
+			*output = append(*output, '\\', 'b')
+		case '\f':
+			*output = append(*output, '\\', 'f')
+		case '\n':
+			*output = append(*output, '\\', 'n')
+		case '\r':
+			*output = append(*output, '\\', 'r')
+		case '\t':
+			*output = append(*output, '\\', 't')
+		default:
+			if character < 0x20 {
+				*output = append(*output, '\\', 'u', '0', '0', "0123456789abcdef"[character>>4], "0123456789abcdef"[character&0x0f])
+				continue
+			}
+			*output = append(*output, string(character)...)
+		}
+	}
+	*output = append(*output, '"')
+}
+
+func sortJSONKeys(keys []string) {
+	sort.Slice(keys, func(i, j int) bool { return compareUTF16(keys[i], keys[j]) < 0 })
+}
+
+func compareUTF16(left, right string) int {
+	leftUnits := utf16.Encode([]rune(left))
+	rightUnits := utf16.Encode([]rune(right))
+	for index := 0; index < len(leftUnits) && index < len(rightUnits); index++ {
+		if leftUnits[index] < rightUnits[index] {
+			return -1
+		}
+		if leftUnits[index] > rightUnits[index] {
+			return 1
+		}
+	}
+	if len(leftUnits) < len(rightUnits) {
+		return -1
+	}
+	if len(leftUnits) > len(rightUnits) {
+		return 1
+	}
+	return 0
 }

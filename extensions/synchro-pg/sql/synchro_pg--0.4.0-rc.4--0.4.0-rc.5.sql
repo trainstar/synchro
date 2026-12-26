@@ -804,6 +804,140 @@ ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) SECURITY DEFINER 
 REVOKE ALL ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) TO synchro_adapter;
 
+ALTER TABLE synchro.sync_rebuild_sessions
+    ADD COLUMN IF NOT EXISTS storage_version SMALLINT NOT NULL DEFAULT 1 CHECK (storage_version IN (1, 2)),
+    ADD COLUMN IF NOT EXISTS last_issued_ordinal BIGINT CHECK (last_issued_ordinal >= 0);
+
+CREATE TABLE IF NOT EXISTS synchro.sync_rebuild_chunks (
+    session_id UUID NOT NULL
+        REFERENCES synchro.sync_rebuild_sessions (session_id) ON DELETE RESTRICT,
+    first_ordinal BIGINT NOT NULL CHECK (first_ordinal >= 0),
+    row_count INTEGER NOT NULL CHECK (row_count > 0),
+    format SMALLINT NOT NULL CHECK (format = 1),
+    records BYTEA NOT NULL,
+    content_sha256 BYTEA NOT NULL CHECK (octet_length(content_sha256) = 32),
+    PRIMARY KEY (session_id, first_ordinal)
+);
+
+DO $compression$
+BEGIN
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_settings
+        WHERE name = 'default_toast_compression' AND 'lz4' = ANY(enumvals)
+    ) THEN
+        ALTER TABLE synchro.sync_rebuild_chunks ALTER COLUMN records SET COMPRESSION lz4;
+    END IF;
+END
+$compression$;
+
+ALTER TABLE synchro.sync_rebuild_chunks OWNER TO synchro_owner;
+REVOKE ALL ON TABLE synchro.sync_rebuild_chunks FROM PUBLIC;
+GRANT SELECT, DELETE ON synchro.sync_rebuild_chunks TO synchro_worker;
+
+ALTER TABLE synchro.sync_rebuild_pages
+    ALTER COLUMN response DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS page_meta JSONB,
+    ADD COLUMN IF NOT EXISTS record_count INTEGER,
+    ADD COLUMN IF NOT EXISTS response_sha256 BYTEA;
+
+DO $envelope$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'synchro.sync_rebuild_pages'::regclass
+          AND conname = 'sync_rebuild_pages_envelope'
+    ) THEN
+        ALTER TABLE synchro.sync_rebuild_pages ADD CONSTRAINT sync_rebuild_pages_envelope CHECK (
+        (response IS NOT NULL AND page_meta IS NULL
+         AND record_count IS NULL AND response_sha256 IS NULL)
+        OR
+        (response IS NULL AND page_meta IS NOT NULL
+         AND jsonb_typeof(page_meta) = 'object'
+         AND page_meta ? 'records' AND page_meta->'records' = '[]'::jsonb
+         AND record_count IS NOT NULL AND record_count BETWEEN 0 AND 1000
+         AND response_sha256 IS NOT NULL AND octet_length(response_sha256) = 32)
+    );
+    END IF;
+END
+$envelope$;
+
+CREATE OR REPLACE TRIGGER synchro_rebuild_chunks_immutable
+BEFORE UPDATE OR DELETE ON synchro.sync_rebuild_chunks
+FOR EACH ROW EXECUTE FUNCTION synchro.synchro_reject_rebuild_child_mutation();
+
+CREATE OR REPLACE FUNCTION synchro.synchro_reject_rebuild_session_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.storage_version = 2
+       AND NEW.last_issued_ordinal = COALESCE(OLD.last_issued_ordinal + OLD.page_limit, 0)
+       AND EXISTS (
+           SELECT FROM synchro.sync_rebuild_pages page
+           WHERE page.session_id = OLD.session_id
+             AND page.next_row_ordinal = NEW.last_issued_ordinal
+             AND page.page_meta IS NOT NULL
+       ) THEN
+        OLD.last_issued_ordinal := NEW.last_issued_ordinal;
+        IF NEW IS NOT DISTINCT FROM OLD THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE'
+       AND EXISTS (
+           SELECT 1
+           FROM sync_stream_resets reset
+           WHERE reset.reset_id::text = NULLIF(current_setting('synchro.stream_reset_id', true), '')
+             AND (
+                 reset.lifecycle = 'baseline_staged'
+                 OR (
+                     reset.operation_kind = 'projection_bootstrap'
+                     AND reset.lifecycle = 'catching_up'
+                 )
+             )
+       ) THEN
+        RETURN OLD;
+    END IF;
+    IF TG_OP = 'DELETE'
+       AND EXISTS (
+           SELECT 1
+           FROM sync_registry_membership_stages stage
+           WHERE stage.registry_generation::text = NULLIF(
+                     current_setting('synchro.membership_activation_generation', true), ''
+                 )
+             AND stage.state = 'pending'
+       ) THEN
+        RETURN OLD;
+    END IF;
+    IF TG_OP = 'DELETE'
+       AND (
+           OLD.expires_at <= now()
+           OR EXISTS (
+               SELECT 1
+               FROM sync_client_retirements retirement
+               WHERE retirement.user_id = OLD.user_id
+                 AND retirement.client_id = OLD.client_id
+           )
+       ) THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'rebuild sessions are immutable before expiry or client retirement'
+        USING ERRCODE = '55000';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION synchro.synchro_rebuild_wire(p_user_id text, p_request jsonb)
+RETURNS bytea
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'synchro_rebuild_wire_wrapper';
+ALTER FUNCTION synchro.synchro_rebuild_wire(text, jsonb) OWNER TO synchro_owner;
+ALTER FUNCTION synchro.synchro_rebuild_wire(text, jsonb) SECURITY DEFINER SET search_path = '';
+REVOKE ALL ON FUNCTION synchro.synchro_rebuild_wire(text, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.synchro_rebuild_wire(text, jsonb) TO synchro_adapter;
+
 UPDATE synchro.sync_extension_build
 SET installed_fingerprint = synchro.synchro_build_fingerprint(),
     installed_at = pg_catalog.now()

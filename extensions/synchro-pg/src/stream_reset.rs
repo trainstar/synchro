@@ -3765,6 +3765,9 @@ fn invalidate_client_state(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
         .update("DELETE FROM synchro.sync_rebuild_pages", None, &[])
         .map_err(|_| "invalidating rebuild pages failed".to_string())?;
     client
+        .update("DELETE FROM synchro.sync_rebuild_chunks", None, &[])
+        .map_err(|_| "invalidating rebuild chunks failed".to_string())?;
+    client
         .update("DELETE FROM synchro.sync_rebuild_staged_rows", None, &[])
         .map_err(|_| "invalidating rebuild rows failed".to_string())?;
     client

@@ -1392,7 +1392,8 @@ pub struct RebuildRecord {
 }
 
 impl RebuildRecord {
-    fn validate(&self) -> Result<(), ContractViolation> {
+    /// Validates one record before it is encoded into durable snapshot storage.
+    pub fn validate(&self) -> Result<(), ContractViolation> {
         require_nonempty(&self.table)?;
         validate_one_field_pk(&self.pk)?;
         validate_row(&self.row)?;

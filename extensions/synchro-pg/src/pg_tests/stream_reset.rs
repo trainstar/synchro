@@ -185,6 +185,9 @@
         )
         .expect("insert reset baseline source row");
         insert_changelog("user:u1", "test_orders", record_id, 1);
+        insert_edge("test_orders", record_id, "user:u1");
+        let page = rebuild_client("u1", "c1", "user:u1", None, 1);
+        assert_eq!(page["records"].as_array().unwrap().len(), 1);
         let checkpoint_count: i64 = Spi::get_one(
             "SELECT count(*) FROM synchro.sync_client_checkpoints
              WHERE user_id = 'u1' AND client_id = 'c1'",
@@ -219,6 +222,11 @@
         })
         .expect("activate staged reset");
         assert_eq!(activated["stream_generation"], target_generation);
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT NOT EXISTS (SELECT FROM sync_rebuild_pages)
+                AND NOT EXISTS (SELECT FROM sync_rebuild_chunks)
+                AND NOT EXISTS (SELECT FROM sync_rebuild_sessions)"
+        ).unwrap(), Some(true));
         assert_eq!(activated["active_slot_name"], "synchro_reset_candidate");
 
         let state: pgrx::JsonB = Spi::get_one_with_args(

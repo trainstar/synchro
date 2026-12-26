@@ -1592,7 +1592,7 @@ func TestRealIssue49AdapterDelegationAndServerScopes(t *testing.T) {
 		},
 		{
 			name:     "rebuild",
-			function: "synchro.synchro_rebuild(pg_catalog.text,pg_catalog.jsonb)",
+			function: "synchro.synchro_rebuild_wire(pg_catalog.text,pg_catalog.jsonb)",
 			path:     "/sync/rebuild",
 			payload: map[string]any{
 				"client_id":         client.ID,

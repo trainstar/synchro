@@ -1702,6 +1702,8 @@ CREATE TABLE IF NOT EXISTS sync_rebuild_sessions (
     staged_row_count BIGINT NOT NULL CHECK (staged_row_count >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '24 hours'),
+    storage_version SMALLINT NOT NULL DEFAULT 1 CHECK (storage_version IN (1, 2)),
+    last_issued_ordinal BIGINT CHECK (last_issued_ordinal >= 0),
     UNIQUE (user_id, client_id, rebuild_id),
     FOREIGN KEY (user_id, client_id)
         REFERENCES sync_clients (user_id, client_id) ON DELETE RESTRICT,
@@ -1737,11 +1739,46 @@ CREATE TABLE IF NOT EXISTS sync_rebuild_staged_rows (
     UNIQUE (session_id, row_identity)
 );
 
+CREATE TABLE IF NOT EXISTS synchro.sync_rebuild_chunks (
+    session_id UUID NOT NULL
+        REFERENCES synchro.sync_rebuild_sessions (session_id) ON DELETE RESTRICT,
+    first_ordinal BIGINT NOT NULL CHECK (first_ordinal >= 0),
+    row_count INTEGER NOT NULL CHECK (row_count > 0),
+    format SMALLINT NOT NULL CHECK (format = 1),
+    records BYTEA NOT NULL,
+    content_sha256 BYTEA NOT NULL CHECK (octet_length(content_sha256) = 32),
+    PRIMARY KEY (session_id, first_ordinal)
+);
+
+DO $compression$
+BEGIN
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_settings
+        WHERE name = 'default_toast_compression' AND 'lz4' = ANY(enumvals)
+    ) THEN
+        ALTER TABLE synchro.sync_rebuild_chunks ALTER COLUMN records SET COMPRESSION lz4;
+    END IF;
+END
+$compression$;
+
 CREATE TABLE IF NOT EXISTS sync_rebuild_pages (
     session_id UUID NOT NULL
         REFERENCES sync_rebuild_sessions (session_id) ON DELETE RESTRICT,
     next_row_ordinal BIGINT NOT NULL CHECK (next_row_ordinal >= 0),
-    response JSONB NOT NULL,
+    response JSONB,
+    page_meta JSONB,
+    record_count INTEGER,
+    response_sha256 BYTEA,
+    CONSTRAINT sync_rebuild_pages_envelope CHECK (
+        (response IS NOT NULL AND page_meta IS NULL
+         AND record_count IS NULL AND response_sha256 IS NULL)
+        OR
+        (response IS NULL AND page_meta IS NOT NULL
+         AND jsonb_typeof(page_meta) = 'object'
+         AND page_meta ? 'records' AND page_meta->'records' = '[]'::jsonb
+         AND record_count IS NOT NULL AND record_count BETWEEN 0 AND 1000
+         AND response_sha256 IS NOT NULL AND octet_length(response_sha256) = 32)
+    ),
     PRIMARY KEY (session_id, next_row_ordinal)
 );
 
@@ -1750,6 +1787,19 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.storage_version = 2
+       AND NEW.last_issued_ordinal = COALESCE(OLD.last_issued_ordinal + OLD.page_limit, 0)
+       AND EXISTS (
+           SELECT FROM synchro.sync_rebuild_pages page
+           WHERE page.session_id = OLD.session_id
+             AND page.next_row_ordinal = NEW.last_issued_ordinal
+             AND page.page_meta IS NOT NULL
+       ) THEN
+        OLD.last_issued_ordinal := NEW.last_issued_ordinal;
+        IF NEW IS NOT DISTINCT FROM OLD THEN
+            RETURN NEW;
+        END IF;
+    END IF;
     IF TG_OP = 'DELETE'
        AND EXISTS (
            SELECT 1
@@ -1852,6 +1902,9 @@ FOR EACH ROW EXECUTE FUNCTION synchro_reject_rebuild_session_mutation();
 CREATE TRIGGER synchro_rebuild_staged_rows_immutable
 BEFORE UPDATE OR DELETE ON sync_rebuild_staged_rows
 FOR EACH ROW EXECUTE FUNCTION synchro_reject_rebuild_child_mutation();
+CREATE OR REPLACE TRIGGER synchro_rebuild_chunks_immutable
+BEFORE UPDATE OR DELETE ON synchro.sync_rebuild_chunks
+FOR EACH ROW EXECUTE FUNCTION synchro.synchro_reject_rebuild_child_mutation();
 CREATE TRIGGER synchro_rebuild_pages_immutable
 BEFORE UPDATE OR DELETE ON sync_rebuild_pages
 FOR EACH ROW EXECUTE FUNCTION synchro_reject_rebuild_child_mutation();
@@ -2229,6 +2282,7 @@ BEGIN
 END
 $ownership$;
 
+ALTER FUNCTION synchro.synchro_rebuild_wire(text, jsonb) SET search_path = '';
 ALTER SCHEMA synchro OWNER TO synchro_owner;
 
 REVOKE ALL ON SCHEMA synchro FROM PUBLIC;
@@ -2262,7 +2316,7 @@ BEGIN
             ) THEN 'synchro_worker'
             WHEN function_record.proname IN (
                 'synchro_contract_info', 'synchro_connect', 'synchro_pull', 'synchro_push',
-                'synchro_rebuild', 'synchro_schema_manifest', 'synchro_tables', 'synchro_readiness',
+                'synchro_rebuild', 'synchro_rebuild_wire', 'synchro_schema_manifest', 'synchro_tables', 'synchro_readiness',
                 'synchro_build_fingerprint', 'synchro_wakeup_routing_keys'
             ) THEN 'synchro_adapter'
              WHEN function_record.proname IN (
@@ -2380,7 +2434,8 @@ GRANT SELECT ON synchro.sync_stream_reset_fence_coverage TO synchro_worker;
 -- scope. The worker performs that invalidation, so it deletes rebuild pages
 -- and staged rows through their sessions, and then the sessions themselves.
 GRANT SELECT, DELETE ON synchro.sync_rebuild_sessions,
-    synchro.sync_rebuild_pages, synchro.sync_rebuild_staged_rows TO synchro_worker;
+    synchro.sync_rebuild_pages, synchro.sync_rebuild_chunks,
+    synchro.sync_rebuild_staged_rows TO synchro_worker;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA synchro TO synchro_worker;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE synchro_owner IN SCHEMA synchro REVOKE ALL ON TABLES FROM PUBLIC;

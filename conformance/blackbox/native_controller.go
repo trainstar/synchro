@@ -4214,15 +4214,15 @@ func captureNativeCountsAndRebuilds(ctx context.Context, tx *sql.Tx, installatio
 		       session.page_limit, session.staged_row_count,
 		       (SELECT count(*) FROM synchro.sync_rebuild_pages page
 		        WHERE page.session_id = session.session_id),
-		       COALESCE((SELECT max(page.next_row_ordinal + jsonb_array_length(page.response->'records') + 1)
+		       COALESCE((SELECT max(page.next_row_ordinal + COALESCE(page.record_count, jsonb_array_length(page.response->'records')) + 1)
 		                 FROM synchro.sync_rebuild_pages page
 		                 WHERE page.session_id = session.session_id), 1),
 		       EXISTS (SELECT 1 FROM synchro.sync_rebuild_pages page
 		               WHERE page.session_id = session.session_id
-		                 AND NULLIF(page.response->>'cursor', '') IS NOT NULL),
+		                 AND NULLIF(COALESCE(page.page_meta, page.response)->>'cursor', '') IS NOT NULL),
 		       EXISTS (SELECT 1 FROM synchro.sync_rebuild_pages page
 		               WHERE page.session_id = session.session_id
-		                 AND NULLIF(page.response->>'final_scope_cursor', '') IS NOT NULL),
+		                 AND NULLIF(COALESCE(page.page_meta, page.response)->>'final_scope_cursor', '') IS NOT NULL),
 		       CASE WHEN expires_at <= now() THEN 'expired' ELSE 'staged' END
 		FROM synchro.sync_rebuild_sessions session
 		ORDER BY session.user_id, session.client_id, session.scope_id, session.rebuild_id`)
