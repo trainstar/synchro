@@ -2216,6 +2216,7 @@
         );
     }
 
+    #[cfg(feature = "pg18")]
     fn create_generated_column_fixture() {
         Spi::run(
             "CREATE TABLE public.test_generated_items (
@@ -2230,12 +2231,30 @@
         .expect("create generated column fixture");
     }
 
+    #[cfg(not(feature = "pg18"))]
+    fn create_generated_column_fixture() {
+        Spi::run(
+            "CREATE TABLE public.test_generated_items (
+                 id UUID PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 value_length INTEGER GENERATED ALWAYS AS (length(value)) STORED,
+                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 deleted_at TIMESTAMPTZ
+             )",
+        )
+        .expect("create generated column fixture");
+    }
+
+    #[cfg(feature = "pg18")]
     fn set_test_publication_generated_columns(mode: &str) {
         Spi::run(&format!(
             "ALTER PUBLICATION synchro_pub SET (publish_generated_columns = {mode})"
         ))
         .expect("set test publication generated column mode");
     }
+
+    #[cfg(not(feature = "pg18"))]
+    fn set_test_publication_generated_columns(_mode: &str) {}
 
     fn generated_fixture_registration(exclude_columns: &str) -> String {
         format!(
@@ -2297,6 +2316,7 @@
         .0
     }
 
+    #[cfg(feature = "pg18")]
     #[pg_test]
     fn test_register_table_rejects_synced_virtual_generated_column() {
         setup_test_tables();
@@ -2316,6 +2336,7 @@
         assert_eq!(generated_fixture_registry_count(), 1);
     }
 
+    #[cfg(feature = "pg18")]
     #[pg_test]
     fn test_register_table_rejects_unpublished_stored_generated_column() {
         setup_test_tables();
@@ -2338,9 +2359,14 @@
         set_test_publication_generated_columns("none");
         create_generated_column_fixture();
 
+        #[cfg(feature = "pg18")]
+        let excluded = "ARRAY['value_length', 'value_upper']";
+        #[cfg(not(feature = "pg18"))]
+        let excluded = "ARRAY['value_length']";
+
         Spi::run(&format!(
             "SELECT {}",
-            generated_fixture_registration("ARRAY['value_length', 'value_upper']")
+            generated_fixture_registration(excluded)
         ))
         .expect("register fixture with excluded generated columns");
 
@@ -2355,6 +2381,7 @@
         );
     }
 
+    #[cfg(feature = "pg18")]
     #[pg_test]
     fn test_register_table_accepts_published_stored_generated_column() {
         setup_test_tables();
@@ -2377,6 +2404,15 @@
                 "deleted_at": false
             })
         );
+    }
+
+    #[cfg(not(feature = "pg18"))]
+    #[pg_test]
+    fn test_register_table_rejects_stored_generated_column_pre_pg18() {
+        setup_test_tables();
+        create_generated_column_fixture();
+        expect_registration_rejected(&generated_fixture_registration("'{}'::text[]"));
+        assert_eq!(generated_fixture_registry_count(), 0);
     }
 
     #[pg_test]

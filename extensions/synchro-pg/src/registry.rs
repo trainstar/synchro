@@ -4161,10 +4161,10 @@ fn validate_registered_columns_are_published(
                 .map(|field| field.physical_column.clone()),
         )
         .collect::<Vec<_>>();
-    let rows = client.select(
+    let generated_cols_sql = format!(
         "SELECT attribute.attname::text AS column_name,
                 attribute.attgenerated::text AS generated,
-                publication.pubgencols::text AS published_generated
+                {}::text AS published_generated
          FROM pg_catalog.pg_attribute attribute
          LEFT JOIN pg_catalog.pg_publication publication
            ON publication.pubname = $3
@@ -4174,6 +4174,10 @@ fn validate_registered_columns_are_published(
            AND attribute.attgenerated <> ''
            AND attribute.attname::text = ANY($2::text[])
          ORDER BY attribute.attnum",
+        crate::PUBLICATION_PUBGENCOLS_EXPR
+    );
+    let rows = client.select(
+        &generated_cols_sql,
         None,
         &[
             i64::from(registration.physical_relation_oid).into(),

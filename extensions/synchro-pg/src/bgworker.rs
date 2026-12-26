@@ -527,7 +527,10 @@ pub extern "C-unwind" fn synchro_wal_worker_main(_arg: pg_sys::Datum) {
         unsafe { pg_sys::die(signal) };
     }
     unsafe {
+        #[cfg(feature = "pg18")]
         pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(worker_die));
+        #[cfg(not(feature = "pg18"))]
+        pg_sys::pqsignal(pg_sys::SIGTERM as i32, Some(worker_die));
     }
     // PostgreSQL restarts this worker only after a nonzero exit status.
     // Self-heal paths must raise errors. Shutdown returns cleanly.
@@ -3482,24 +3485,28 @@ fn preload_relations(
 ) -> Result<Vec<(RelationKey, Vec<ColumnInfo>)>, String> {
     let mut relations = Vec::with_capacity(registry.len());
     for registration in registry {
+        let relation_columns_sql = format!(
+            "SELECT a.attname::text AS name,
+                    (a.attnum = ANY((i.indkey::int2[])[0:i.indnkeyatts - 1])) AS is_key
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_index i
+               ON i.indrelid = a.attrelid AND i.indisprimary
+             JOIN synchro.sync_runtime_state runtime ON runtime.singleton
+             JOIN pg_catalog.pg_publication publication
+               ON publication.pubname = runtime.active_publication_name
+             WHERE a.attrelid = $1::oid
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+               AND (
+                   a.attgenerated = ''
+                   OR (a.attgenerated = 's' AND {} = 's')
+               )
+             ORDER BY a.attnum",
+            crate::PUBLICATION_PUBGENCOLS_EXPR
+        );
         let rows = client
             .select(
-                "SELECT a.attname::text AS name,
-                        (a.attnum = ANY((i.indkey::int2[])[0:i.indnkeyatts - 1])) AS is_key
-                 FROM pg_catalog.pg_attribute a
-                 JOIN pg_catalog.pg_index i
-                   ON i.indrelid = a.attrelid AND i.indisprimary
-                 JOIN synchro.sync_runtime_state runtime ON runtime.singleton
-                 JOIN pg_catalog.pg_publication publication
-                   ON publication.pubname = runtime.active_publication_name
-                 WHERE a.attrelid = $1::oid
-                   AND a.attnum > 0
-                   AND NOT a.attisdropped
-                   AND (
-                       a.attgenerated = ''
-                       OR (a.attgenerated = 's' AND publication.pubgencols = 's')
-                   )
-                 ORDER BY a.attnum",
+                &relation_columns_sql,
                 None,
                 &[i64::from(registration.physical_relation_oid).into()],
             )

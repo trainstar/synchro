@@ -35,6 +35,11 @@ pub(crate) const WAL_WORKER_GATE_LOCK_KEY: i64 = 0x7761_6c72;
 pub(crate) const STREAM_RESET_OPERATION_LOCK_KEY: i64 = 0x7273_746f;
 pub(crate) const MEMBERSHIP_BACKFILL_LOCK_KEY: i64 = 0x6d65_6d62;
 
+#[cfg(feature = "pg18")]
+pub(crate) const PUBLICATION_PUBGENCOLS_EXPR: &str = "publication.pubgencols";
+#[cfg(not(feature = "pg18"))]
+pub(crate) const PUBLICATION_PUBGENCOLS_EXPR: &str = "'n'::\"char\"";
+
 // ---------------------------------------------------------------------------
 // Infrastructure tables (included in generated extension SQL)
 // ---------------------------------------------------------------------------
