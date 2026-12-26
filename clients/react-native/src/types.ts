@@ -220,6 +220,7 @@ export interface PendingMutationInspection {
   sealedBatchID: string | null;
   sealedOrdinal: number | null;
   authoredFields: AuthoredMutationField[];
+  atomicGroupID?: string | null;
 }
 
 /**

@@ -42,7 +42,8 @@ class SchemaManagerTests {
             triggers.map { it.getValue("name") }.toSet(),
         )
         val guardSQL = triggers.single { it["name"] == "_synchro_cdc_pk_guard_$tableName" }["sql"] as String
-        assertTrue(guardSQL.contains("BEFORE UPDATE OF"))
+        assertTrue(guardSQL.contains("BEFORE UPDATE ON"))
+        assertFalse(guardSQL.contains("BEFORE UPDATE OF"))
         assertTrue(guardSQL.contains("NEW.\"id\" IS NOT OLD.\"id\""))
         assertTrue(guardSQL.contains("RAISE(ABORT, 'synced primary key cannot change')"))
     }

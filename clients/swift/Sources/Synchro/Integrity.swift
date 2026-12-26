@@ -246,7 +246,9 @@ package enum Integrity {
     ) throws -> Data {
         let fieldIDs = Set(table.columns.map(\.fieldID))
         guard Set(row.keys) == fieldIDs,
-              row[table.primaryKeyFieldID] == pk[table.primaryKeyFieldID] else {
+              let rowPK = row[table.primaryKeyFieldID],
+              let expectedPK = pk[table.primaryKeyFieldID],
+              typedPrimaryKeysByteEqual([table.primaryKeyFieldID: rowPK], [table.primaryKeyFieldID: expectedPK]) else {
             throw IntegrityError.invalidValue("row field set or primary key is invalid for \(table.tableID)")
         }
         let ordered = table.columns.sorted {

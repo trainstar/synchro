@@ -438,6 +438,9 @@ function parsePendingMutationInspection(
     sealedBatchID: nullableString(value.sealedBatchID, `${name} sealed batch ID`),
     sealedOrdinal: nullableSafeInteger(value.sealedOrdinal, `${name} sealed ordinal`),
     authoredFields,
+    ...(value.atomicGroupID !== undefined
+      ? { atomicGroupID: nullableString(value.atomicGroupID, `${name} atomic group ID`) }
+      : {}),
   };
 }
 
@@ -1220,6 +1223,14 @@ export class SynchroClient {
   async clearRejectedMutations(): Promise<void> {
     try {
       await this.native.clearRejectedMutations();
+    } catch (error) {
+      throw mapNativeError(error);
+    }
+  }
+
+  async discardBlockedMutations(expectedMutationIDs: readonly string[]): Promise<void> {
+    try {
+      await this.native.discardBlockedMutations([...expectedMutationIDs]);
     } catch (error) {
       throw mapNativeError(error);
     }

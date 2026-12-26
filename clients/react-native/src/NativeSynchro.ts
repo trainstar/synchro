@@ -161,6 +161,7 @@ export interface Spec extends TurboModule {
   resumeTransportPause(): Promise<void>;
   getProcessIdentity(): Promise<string>;
   clearRejectedMutations(): Promise<void>;
+  discardBlockedMutations(expectedMutationIDs: ReadonlyArray<string>): Promise<void>;
 
   // Bidirectional responses
   resolveAuthRequest(requestID: string, token: string): void;

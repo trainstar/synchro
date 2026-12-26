@@ -243,6 +243,17 @@ or exceeds a push limit, the dependent intent becomes inspectable
 `blocked_by_predecessor`. These local
 states are never encoded as push operations and never fabricate a base version.
 
+Applications can explicitly discard a closed set of `blocked_by_predecessor` or
+`exceeds_push_limit` mutations via `discardBlockedMutations(expectedMutationIDs)`.
+The operation requires a nonempty deduplicated set of mutation UUIDs that
+matches the complete connected component of blocked dependents and atomic group
+siblings in one local transaction. On success, each selected mutation
+transitions to durable `cancelled_before_send` linked to a shared resolution
+UUID, any terminal predecessor whose blocked dependents were all resolved stops
+protecting the stale local row, unprotected affected local rows are removed,
+and every contributing assigned scope is marked for rebuild while preserving
+scope-row provenance. No blocked mutation is ever silently discarded.
+
 ## Sealed immutable batches
 
 ### Batch creation
@@ -1057,8 +1068,12 @@ semantics:
 - `observeSyncStatus(...)` for typed state changes
 - `observeSyncEvents(...)` for typed sync events
 - `inspectRetainedMutationRecords()` for all durable queue records, which include
-  local terminal states such as `exceeds_push_limit`
+  local terminal states such as `exceeds_push_limit` and `blocked_by_predecessor`,
+  together with `atomicGroupID` when a mutation belongs to an atomic group
 - `inspectRejectedMutationRecords()` for durable terminal outcomes and authored data
+- `discardBlockedMutations(expectedMutationIDs)` to atomically cancel a closed
+  set of `blocked_by_predecessor` or `exceeds_push_limit` mutations, release
+  stale local row protection, and schedule rebuilds for affected scopes
 - an explicit policy operation to clear retained rejected records
 
 The deprecated `inspectPendingMutations()`, `inspectRetainedMutations()`, and

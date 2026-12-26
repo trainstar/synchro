@@ -103,7 +103,7 @@ object SQLiteSchema {
         // before the application write commits or the capture trigger can run.
         triggers.add("""
             CREATE TRIGGER $quotedTriggerPrimaryKey
-            BEFORE UPDATE OF $quotedPK ON $quoted
+            BEFORE UPDATE ON $quoted
             WHEN $lockCheck AND NEW.$quotedPK IS NOT OLD.$quotedPK
             BEGIN
                 SELECT RAISE(ABORT, 'synced primary key cannot change');
@@ -121,6 +121,10 @@ object SQLiteSchema {
             timestampExpression = tsNow,
         )
 
+        val pkInsertValidation = storageValidationSQL(primaryKey, "NEW.$quotedPK")
+        val pkUpdateValidation = storageValidationSQL(primaryKey, "NEW.$quotedPK")
+        val pkDeleteValidation = storageValidationSQL(primaryKey, "OLD.$quotedPK")
+
         // Inserts have no server base. They retain every authored writable field.
         // An insert that authors no writable field is a key-only create with empty columns.
         // An insert without its own context did not come through the SDK, so its
@@ -132,6 +136,7 @@ object SQLiteSchema {
             BEGIN
                 $schemaGuard
                 SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM _synchro_capture_context AS context WHERE context.singleton = 1 AND context.table_name = '$safeName') THEN RAISE(ABORT, 'synced insert has no authored capture context') END;
+                $pkInsertValidation
                 $insertMutation
                 ${writable.joinToString("\n") {
                     valueInsertSQL(
@@ -173,6 +178,7 @@ object SQLiteSchema {
             WHEN $lockCheck AND ($deleteTransition OR $changedWritable)
             BEGIN
                 $schemaGuard
+                $pkUpdateValidation
                 $updateMutation
                 ${writable.joinToString("\n") { column ->
                     valueInsertSQL(
@@ -217,6 +223,7 @@ object SQLiteSchema {
                 WHEN $lockCheck
                 BEGIN
                     $schemaGuard
+                    $pkDeleteValidation
                     $hardDeleteMutation
                 END
             """.trimIndent())
@@ -316,6 +323,27 @@ object SQLiteSchema {
         """.trimIndent()
     }
 
+    private fun storageValidationSQL(
+        column: LocalSchemaColumn,
+        valueExpression: String,
+        captureCondition: String? = null,
+        changedCondition: String? = null,
+    ): String {
+        val invalidStorage = when (column.logicalType) {
+            "boolean" -> "typeof($valueExpression) <> 'integer' OR $valueExpression NOT IN (0, 1)"
+            "int" -> "typeof($valueExpression) <> 'integer' OR $valueExpression < -2147483648 OR $valueExpression > 2147483647"
+            "int64" -> "typeof($valueExpression) <> 'integer'"
+            "float" -> "typeof($valueExpression) NOT IN ('integer', 'real') OR $valueExpression = 9e999 OR $valueExpression = -9e999"
+            "bytes" -> "typeof($valueExpression) <> 'blob'"
+            else -> "typeof($valueExpression) <> 'text'"
+        }
+        val guardConditions = buildString {
+            captureCondition?.let { append(" AND ($it)") }
+            changedCondition?.let { append(" AND ($it)") }
+        }
+        return "SELECT CASE WHEN $valueExpression IS NOT NULL AND ($invalidStorage)$guardConditions THEN RAISE(ABORT, 'synchro capture storage type is invalid') END;"
+    }
+
     private fun valueInsertSQL(
         column: LocalSchemaColumn,
         valueExpression: String,
@@ -339,11 +367,13 @@ object SQLiteSchema {
             captureCondition?.let { append(" AND ($it)") }
             changedCondition?.let { append(" AND ($it)") }
         }
+        val validation = storageValidationSQL(column, valueExpression, captureCondition, changedCondition)
         val integerValue = if (valueKind == "boolean" || valueKind == "integer") valueExpression else "NULL"
         val realValue = if (valueKind == "real") valueExpression else "NULL"
-        val textValue = if (valueKind == "text") "CAST($valueExpression AS TEXT)" else "NULL"
+        val textValue = if (valueKind == "text") valueExpression else "NULL"
         val blobValue = if (valueKind == "blob") valueExpression else "NULL"
         return """
+            $validation
             INSERT INTO _synchro_mutation_values (
                 mutation_id, field_id, logical_type, value_kind, value_integer, value_real, value_text, value_blob
             )

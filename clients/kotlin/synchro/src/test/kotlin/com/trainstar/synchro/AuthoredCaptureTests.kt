@@ -4,6 +4,9 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import java.util.UUID
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -309,6 +312,182 @@ class AuthoredCaptureTests {
                 expectedOperations = listOf("insert"),
                 expectedFields = listOf(emptyList()),
             )
+        } finally {
+            client.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun storageClassValidationAndUnconditionalPrimaryKeyGuardRejectCorruptWrites() {
+        val databaseName = databaseName()
+        val typedTable = LocalSchemaTable(
+            tableID = "table-typed-guard",
+            relationID = "relation-typed-guard",
+            tableName = "typed_guard",
+            primaryKeyFieldID = "tg-id",
+            primaryKey = listOf("id"),
+            updatedAtColumn = "updated_at",
+            deletedAtColumn = "deleted_at",
+            columns = listOf(
+                LocalSchemaColumn("tg-id", "id", "int", nullable = false, writable = false, isPrimaryKey = true),
+                LocalSchemaColumn("tg-qty", "quantity", "int", nullable = true, writable = true, isPrimaryKey = false),
+                LocalSchemaColumn("tg-flag", "flag", "boolean", nullable = true, writable = true, isPrimaryKey = false),
+                LocalSchemaColumn("tg-label", "label", "string", nullable = true, writable = true, isPrimaryKey = false),
+                LocalSchemaColumn("tg-blob", "payload", "bytes", nullable = true, writable = true, isPrimaryKey = false),
+                LocalSchemaColumn("tg-updated", "updated_at", "datetime", nullable = false, writable = false, isPrimaryKey = false),
+                LocalSchemaColumn("tg-deleted", "deleted_at", "datetime", nullable = true, writable = false, isPrimaryKey = false),
+            ),
+        )
+        val client = clientWithSchema(databaseName, listOf(typedTable))
+        try {
+            // Fractional REAL in integer-affinity column must abort before ledger insert.
+            assertThrows(Exception::class.java) {
+                client.authoredWriteTransaction("typed_guard", Operation.INSERT, listOf("id", "quantity")) { tx ->
+                    tx.execute(
+                        "INSERT INTO typed_guard (id, quantity, updated_at) VALUES (?, ?, ?)",
+                        arrayOf<Any?>(1L, 1.5, "2026-01-01T00:00:00.000000Z"),
+                    )
+                }
+            }
+            // Out-of-range int32 must abort.
+            assertThrows(Exception::class.java) {
+                client.authoredWriteTransaction("typed_guard", Operation.INSERT, listOf("id", "quantity")) { tx ->
+                    tx.execute(
+                        "INSERT INTO typed_guard (id, quantity, updated_at) VALUES (?, ?, ?)",
+                        arrayOf<Any?>(2L, 3_000_000_000L, "2026-01-01T00:00:00.000000Z"),
+                    )
+                }
+            }
+            // Invalid boolean (2) must abort.
+            assertThrows(Exception::class.java) {
+                client.authoredWriteTransaction("typed_guard", Operation.INSERT, listOf("id", "flag")) { tx ->
+                    tx.execute(
+                        "INSERT INTO typed_guard (id, flag, updated_at) VALUES (?, ?, ?)",
+                        arrayOf<Any?>(3L, 2L, "2026-01-01T00:00:00.000000Z"),
+                    )
+                }
+            }
+            // BLOB in text column must abort.
+            assertThrows(Exception::class.java) {
+                client.authoredWriteTransaction("typed_guard", Operation.INSERT, listOf("id", "label")) { tx ->
+                    tx.execute(
+                        "INSERT INTO typed_guard (id, label, updated_at) VALUES (?, ?, ?)",
+                        arrayOf<Any?>(4L, byteArrayOf(1, 2, 3), "2026-01-01T00:00:00.000000Z"),
+                    )
+                }
+            }
+            // Text in bytes (blob) column must abort.
+            assertThrows(Exception::class.java) {
+                client.authoredWriteTransaction("typed_guard", Operation.INSERT, listOf("id", "payload")) { tx ->
+                    tx.execute(
+                        "INSERT INTO typed_guard (id, payload, updated_at) VALUES (?, ?, ?)",
+                        arrayOf<Any?>(5L, "not-a-blob", "2026-01-01T00:00:00.000000Z"),
+                    )
+                }
+            }
+            assertTrue(client.inspectRetainedMutations().isEmpty())
+
+            // Valid row succeeds.
+            client.authoredWriteTransaction("typed_guard", Operation.INSERT, listOf("id", "quantity", "flag", "label", "payload")) { tx ->
+                tx.execute(
+                    "INSERT INTO typed_guard (id, quantity, flag, label, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    arrayOf<Any?>(10L, 42L, 1L, "ok", byteArrayOf(0x0a, 0x0b), "2026-01-01T00:00:00.000000Z"),
+                )
+            }
+
+            // Direct PK update and every rowid alias (rowid, _rowid_, oid) must abort unconditionally.
+            for (alias in listOf("id", "rowid", "_rowid_", "oid")) {
+                assertThrows(Exception::class.java) {
+                    client.execute("UPDATE typed_guard SET $alias = 99 WHERE id = 10")
+                }
+            }
+            assertEquals(10L, client.queryOne("SELECT id FROM typed_guard WHERE id = 10")?.get("id"))
+
+            // No-op PK assignment combined with a valid writable column update succeeds.
+            client.execute("UPDATE typed_guard SET id = 10, quantity = 43 WHERE id = 10")
+            assertEquals(43L, client.queryOne("SELECT quantity FROM typed_guard WHERE id = 10")?.get("quantity"))
+
+            // Corrupt ledger storage (fractional real injected directly into value_integer) must fail closed on read.
+            val path = context.getDatabasePath(databaseName).absolutePath
+            android.database.sqlite.SQLiteDatabase.openDatabase(
+                path,
+                null,
+                android.database.sqlite.SQLiteDatabase.OPEN_READWRITE,
+            ).use { raw ->
+                raw.execSQL("UPDATE _synchro_mutation_values SET value_integer = 1.5 WHERE field_id = 'tg-qty'")
+            }
+            assertThrows(SynchroError.InvalidResponse::class.java) {
+                client.inspectRetainedMutations()
+            }
+        } finally {
+            client.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun discardBlockedMutationsCancelsConnectedChainReleasesProtectionAndSchedulesRefresh() {
+        val databaseName = databaseName()
+        val client = clientWithSchema(databaseName)
+        try {
+            // Seed a synced row with provenance in scope orders:u1, then simulate a terminal rejection
+            // followed by two blocked descendants (including an atomic group).
+            val db = SynchroDatabase.open(context, databaseName)
+            try {
+                db.writeSyncLockedTransaction { conn ->
+                    conn.execSQL(
+                        "INSERT INTO authored_rows (id, body, updated_at) VALUES (?, ?, ?)",
+                        arrayOf("row-1", "stale-local", "2026-01-01T00:00:00.000000Z"),
+                    )
+                    SynchroMeta.upsertScope(conn, "scope:main", cursor = "cursor-live", checksum = null)
+                    SynchroMeta.upsertScopeRow(conn, "scope:main", "authored_rows", "row-1", "a".repeat(64), 1L)
+                    conn.execSQL(
+                        """
+                        INSERT INTO _synchro_pending_changes (
+                            mutation_id, table_id, table_name, record_id, pk_field_id, pk_logical_type,
+                            operation, authored_schema_version, authored_schema_hash, base_version,
+                            client_version, lifecycle_state, source_kind, depends_on_mutation_id,
+                            atomic_group_id, created_at, updated_at
+                        ) VALUES
+                            ('m-rej', 'table-authored', 'authored_rows', 'row-1', 'field-id', 'string', 'update', 1, '$PROTOCOL_TEST_SCHEMA_HASH', 'v1', '2026-01-01T00:00:01.000000Z', 'rejected_terminal', 'capture', NULL, NULL, '2026-01-01T00:00:01.000000Z', '2026-01-01T00:00:01.000000Z'),
+                            ('m-blk-1', 'table-authored', 'authored_rows', 'row-1', 'field-id', 'string', 'update', 1, '$PROTOCOL_TEST_SCHEMA_HASH', NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', 'm-rej', 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z'),
+                            ('m-blk-2', 'table-authored', 'authored_rows', 'row-2', 'field-id', 'string', 'insert', 1, '$PROTOCOL_TEST_SCHEMA_HASH', NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', NULL, 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z')
+                        """.trimIndent(),
+                    )
+                }
+
+                // Inspection must expose atomicGroupID so caller can compute the full connected set.
+                val retained = client.inspectRetainedMutations()
+                assertEquals("grp-1", retained.single { it.mutationID == "m-blk-1" }.atomicGroupID)
+                assertEquals("grp-1", retained.single { it.mutationID == "m-blk-2" }.atomicGroupID)
+
+                // Empty, duplicate, incomplete, and terminal selections must fail closed without changing state.
+                assertThrows(SynchroError.InvalidResponse::class.java) { client.discardBlockedMutations(emptyList()) }
+                assertThrows(SynchroError.InvalidResponse::class.java) { client.discardBlockedMutations(listOf("m-blk-1", "m-blk-1")) }
+                assertThrows(SynchroError.InvalidResponse::class.java) { client.discardBlockedMutations(listOf("m-blk-1")) }
+                assertThrows(SynchroError.InvalidResponse::class.java) { client.discardBlockedMutations(listOf("m-rej")) }
+                assertTrue(db.readTransaction { isApplicationRowProtected(it, "authored_rows", "row-1") })
+
+                // Complete connected set succeeds atomically.
+                client.discardBlockedMutations(listOf("m-blk-1", "m-blk-2"))
+
+                val after = client.inspectRetainedMutations().associateBy { it.mutationID }
+                assertEquals(LocalMutationStatus.CANCELLED_BEFORE_SEND, after.getValue("m-blk-1").status)
+                assertEquals(LocalMutationStatus.CANCELLED_BEFORE_SEND, after.getValue("m-blk-2").status)
+                assertEquals(after.getValue("m-blk-1").normalizedMutationID, after.getValue("m-blk-2").normalizedMutationID)
+                assertNotNull(after.getValue("m-blk-1").normalizedMutationID)
+                // Historical terminal predecessor stays retained but no longer protects stale row.
+                assertEquals(LocalMutationStatus.SERVER_REJECTED, after.getValue("m-rej").status)
+                assertFalse(db.readTransaction { isApplicationRowProtected(it, "authored_rows", "row-1") })
+                // Stale local row removed and contributing scope invalidated for rebuild (preserving provenance).
+                assertNull(client.queryOne("SELECT id FROM authored_rows WHERE id = ?", arrayOf("row-1")))
+                val scope = db.readTransaction { SynchroMeta.getScope(it, "scope:main") }
+                assertNull(scope?.cursor)
+                assertTrue(db.readTransaction { SynchroMeta.hasScopeRows(it, "authored_rows", "row-1") })
+            } finally {
+                db.close()
+            }
         } finally {
             client.close()
             context.deleteDatabase(databaseName)

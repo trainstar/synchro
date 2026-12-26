@@ -501,7 +501,10 @@ final class PushProcessor: @unchecked Sendable {
                 cache: &historicalSchemas
             )
             try validateCapturedMutation(pending, schema: authoredTable)
-            guard try self.mutation(from: pending, schema: authoredTable) == mutation else {
+            let expectedMutation = try self.mutation(from: pending, schema: authoredTable)
+            guard expectedMutation == mutation,
+                  utf8BytesEqual(expectedMutation.table, mutation.table),
+                  typedPrimaryKeysByteEqual(expectedMutation.pk, mutation.pk) else {
                 throw SynchroError.invalidResponse(message: "stored push mutation payload is invalid")
             }
         }
@@ -531,7 +534,9 @@ final class PushProcessor: @unchecked Sendable {
             )
             try validateCapturedMutation(source, schema: authoredTable)
             let expected = try self.mutation(from: source, schema: authoredTable)
-            guard expected == mutation else {
+            guard expected == mutation,
+                  utf8BytesEqual(expected.table, mutation.table),
+                  typedPrimaryKeysByteEqual(expected.pk, mutation.pk) else {
                 throw SynchroError.invalidResponse(message: "renewed mutation changed its authored payload")
             }
         }
@@ -1220,10 +1225,10 @@ final class PushProcessor: @unchecked Sendable {
         }
         if let expected, let stored {
             guard expected.localOrder == stored.localOrder,
-                  expected.tableID == stored.tableID,
-                  expected.pkFieldID == stored.pkFieldID,
-                  expected.pkLogicalType == stored.pkLogicalType,
-                  expected.recordID == stored.recordID else {
+                  utf8BytesEqual(expected.tableID, stored.tableID),
+                  utf8BytesEqual(expected.pkFieldID, stored.pkFieldID),
+                  utf8BytesEqual(expected.pkLogicalType, stored.pkLogicalType),
+                  utf8BytesEqual(expected.recordID, stored.recordID) else {
                 throw SynchroError.invalidResponse(message: "push outcome does not match sealed membership")
             }
         }
@@ -1248,7 +1253,7 @@ final class PushProcessor: @unchecked Sendable {
             throw SynchroError.invalidResponse(message: "push outcome does not match the local mutation identity")
         }
         let result = try recordID(from: value, logicalType: pkLogicalType, tableName: source.tableName)
-        guard result == source.recordID else {
+        guard utf8BytesEqual(result, source.recordID) else {
             throw SynchroError.invalidResponse(message: "push outcome has a different typed primary key")
         }
         return result
@@ -1351,10 +1356,10 @@ final class PushProcessor: @unchecked Sendable {
         let columnsByID = Dictionary(uniqueKeysWithValues: current.columns.map { ($0.fieldID, $0) })
         var patches: [LocalPatch] = []
         for intent in later {
-            guard intent.tableID == source.tableID,
-                  intent.pkFieldID == source.pkFieldID,
-                  intent.pkLogicalType == source.pkLogicalType,
-                  intent.recordID == source.recordID else {
+            guard utf8BytesEqual(intent.tableID, source.tableID),
+                  utf8BytesEqual(intent.pkFieldID, source.pkFieldID),
+                  utf8BytesEqual(intent.pkLogicalType, source.pkLogicalType),
+                  utf8BytesEqual(intent.recordID, source.recordID) else {
                 return nil
             }
             switch intent.operation {

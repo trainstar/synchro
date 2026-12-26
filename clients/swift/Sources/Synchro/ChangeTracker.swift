@@ -252,15 +252,66 @@ struct PendingChange: Codable, Sendable, Equatable {
     }
 }
 
+struct ByteExactStringKey: Hashable, Sendable {
+    let utf8: Data
+
+    init(_ value: String) {
+        self.utf8 = Data(value.utf8)
+    }
+}
+
+func utf8BytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.utf8.elementsEqual(rhs.utf8)
+}
+
+func utf8BytesEqual(_ lhs: String?, _ rhs: String?) -> Bool {
+    switch (lhs, rhs) {
+    case (nil, nil):
+        return true
+    case let (l?, r?):
+        return l.utf8.elementsEqual(r.utf8)
+    default:
+        return false
+    }
+}
+
+func typedPrimaryKeysByteEqual(_ lhs: [String: AnyCodable], _ rhs: [String: AnyCodable]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    for (key, leftValue) in lhs {
+        guard let rightEntry = rhs.first(where: { utf8BytesEqual($0.key, key) }) else {
+            return false
+        }
+        if let leftString = leftValue.value as? String,
+           let rightString = rightEntry.value.value as? String {
+            guard utf8BytesEqual(leftString, rightString) else { return false }
+        } else {
+            guard leftValue == rightEntry.value else { return false }
+        }
+    }
+    return true
+}
+
+struct LogicalRowIdentity: Hashable, Sendable {
+    let tableID: Data
+    let pkFieldID: Data
+    let pkLogicalType: Data
+    let recordID: Data
+
+    init(
+        tableID: String,
+        pkFieldID: String,
+        pkLogicalType: String,
+        recordID: String
+    ) {
+        self.tableID = Data(tableID.utf8)
+        self.pkFieldID = Data(pkFieldID.utf8)
+        self.pkLogicalType = Data(pkLogicalType.utf8)
+        self.recordID = Data(recordID.utf8)
+    }
+}
+
 final class ChangeTracker: @unchecked Sendable {
     private let database: SynchroDatabase
-
-    private struct LogicalRowIdentity: Hashable {
-        let tableID: String
-        let pkFieldID: String
-        let pkLogicalType: String
-        let recordID: String
-    }
 
     init(database: SynchroDatabase) {
         self.database = database
@@ -295,7 +346,8 @@ final class ChangeTracker: @unchecked Sendable {
                 SELECT mutation_id, local_order, table_id, record_id, table_name, pk_field_id,
                        pk_logical_type, operation, base_version, client_version,
                        authored_schema_version, authored_schema_hash, lifecycle_state, source_kind,
-                       dependency_mutation_id, normalized_mutation_id, sealed_batch_id, sealed_ordinal
+                       dependency_mutation_id, normalized_mutation_id, sealed_batch_id, sealed_ordinal,
+                       atomic_group_id
                 FROM _synchro_pending_changes
                 WHERE lifecycle_state IN (
                     'unsealed', 'sealed', 'legacy_blocked', 'blocked_by_predecessor',
@@ -349,7 +401,8 @@ final class ChangeTracker: @unchecked Sendable {
                 normalizedMutationID: change.normalizedMutationID,
                 sealedBatchID: change.sealedBatchID,
                 sealedOrdinal: change.sealedOrdinal.flatMap(Int.init),
-                authoredFields: authoredFields
+                authoredFields: authoredFields,
+                atomicGroupID: change.atomicGroupID
             ))
         }
     }
@@ -790,6 +843,217 @@ final class ChangeTracker: @unchecked Sendable {
             db,
             sql: "SELECT COUNT(*) FROM _synchro_pending_changes WHERE lifecycle_state NOT IN ('accepted', 'rejected', 'exceeds_push_limit', 'superseded_before_send', 'cancelled_before_send')"
         ) ?? 0
+    }
+
+    /// Atomically cancels a complete connected blocked-mutation chain (including
+    /// all unsent dependents and atomic group members), releases stale local
+    /// projection protection on its affected terminal predecessors, and schedules
+    /// authoritative scope refresh.
+    func discardBlockedMutations(expectedMutationIDs: [String]) throws {
+        guard !expectedMutationIDs.isEmpty else {
+            throw SynchroError.invalidResponse(message: "expectedMutationIDs must not be empty")
+        }
+        var expectedSet = Set<String>()
+        for id in expectedMutationIDs {
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, expectedSet.insert(id).inserted else {
+                throw SynchroError.invalidResponse(message: "expectedMutationIDs contains blank or duplicate mutation IDs")
+            }
+        }
+
+        try database.writeSyncLockedTransaction { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT mutation_id, local_order, table_id, record_id, table_name, pk_field_id,
+                           pk_logical_type, operation, base_version, client_version,
+                           authored_schema_version, authored_schema_hash, lifecycle_state, source_kind,
+                           dependency_mutation_id, normalized_mutation_id, sealed_batch_id, sealed_ordinal,
+                           atomic_group_id
+                    FROM _synchro_pending_changes
+                    WHERE lifecycle_state IN ('unsealed', 'sealed', 'blocked_by_predecessor', 'legacy_blocked')
+                    ORDER BY local_order
+                    """
+            )
+            let allUnresolved = rows.map { PendingChange(row: $0) }
+            let unresolvedByID = Dictionary(uniqueKeysWithValues: allUnresolved.map { ($0.mutationID, $0) })
+
+            var selected: [PendingChange] = []
+            selected.reserveCapacity(expectedSet.count)
+            for id in expectedMutationIDs {
+                guard let entry = unresolvedByID[id] else {
+                    throw SynchroError.invalidResponse(message: "mutation \(id) is not an unresolved discardable mutation")
+                }
+                selected.append(entry)
+            }
+            guard selected.contains(where: { $0.lifecycleState == "blocked_by_predecessor" }) else {
+                throw SynchroError.invalidResponse(message: "discardBlockedMutations requires at least one blocked mutation")
+            }
+            for entry in selected {
+                guard entry.lifecycleState != "sealed",
+                      entry.sealedBatchID == nil,
+                      entry.lifecycleState != "legacy_blocked",
+                      rowIdentity(entry) != nil else {
+                    throw SynchroError.invalidResponse(message: "mutation \(entry.mutationID) cannot be discarded in state \(entry.lifecycleState)")
+                }
+            }
+
+            var closure = Dictionary(uniqueKeysWithValues: selected.map { ($0.mutationID, $0) })
+            var changed = true
+            while changed {
+                changed = false
+                let groupIDs = Set(closure.values.compactMap(\.atomicGroupID))
+                var minOrderByIdentity: [LogicalRowIdentity: Int64] = [:]
+                for entry in closure.values {
+                    guard let identity = rowIdentity(entry) else { continue }
+                    if let existing = minOrderByIdentity[identity] {
+                        if entry.localOrder < existing {
+                            minOrderByIdentity[identity] = entry.localOrder
+                        }
+                    } else {
+                        minOrderByIdentity[identity] = entry.localOrder
+                    }
+                }
+                for candidate in allUnresolved where closure[candidate.mutationID] == nil {
+                    let dependsOnClosure = candidate.dependencyMutationID.map { closure[$0] != nil } ?? false
+                    let ancestorOfClosure = candidate.lifecycleState == "blocked_by_predecessor"
+                        && closure.values.contains { $0.dependencyMutationID == candidate.mutationID }
+                    let sameGroup = candidate.atomicGroupID.map { groupIDs.contains($0) } ?? false
+                    let identity = rowIdentity(candidate)
+                    let minOrder = identity.flatMap { minOrderByIdentity[$0] }
+                    let laterOnSameRow = minOrder.map { candidate.localOrder > $0 } ?? false
+                    let blockedEarlierOnSameRow = candidate.lifecycleState == "blocked_by_predecessor"
+                        && (minOrder.map { candidate.localOrder < $0 } ?? false)
+                    if dependsOnClosure || ancestorOfClosure || sameGroup || laterOnSameRow || blockedEarlierOnSameRow {
+                        closure[candidate.mutationID] = candidate
+                        changed = true
+                    }
+                }
+            }
+
+            for entry in closure.values {
+                guard entry.lifecycleState != "sealed",
+                      entry.sealedBatchID == nil,
+                      entry.lifecycleState != "legacy_blocked",
+                      rowIdentity(entry) != nil else {
+                    throw SynchroError.invalidResponse(message: "connected mutation \(entry.mutationID) cannot be discarded in state \(entry.lifecycleState)")
+                }
+            }
+            guard Set(closure.keys) == expectedSet else {
+                throw SynchroError.invalidResponse(message: "expectedMutationIDs does not match the complete connected blocked chain")
+            }
+
+            let resolutionID = UUID().uuidString.lowercased()
+            let now = SynchroDateCoding.now()
+
+            for entry in closure.values {
+                try db.execute(
+                    sql: """
+                        UPDATE _synchro_pending_changes
+                        SET lifecycle_state = 'cancelled_before_send',
+                            normalized_mutation_id = ?,
+                            updated_at = ?
+                        WHERE mutation_id = ?
+                        """,
+                    arguments: [resolutionID, now, entry.mutationID]
+                )
+            }
+
+            struct AffectedRowKey: Hashable {
+                let tableName: ByteExactStringKey
+                let recordID: ByteExactStringKey
+            }
+            var affectedRows: [AffectedRowKey: (tableName: String, recordID: String, maxOrder: Int64)] = [:]
+            for entry in closure.values {
+                let key = AffectedRowKey(
+                    tableName: ByteExactStringKey(entry.tableName),
+                    recordID: ByteExactStringKey(entry.recordID)
+                )
+                if let existing = affectedRows[key] {
+                    if entry.localOrder > existing.maxOrder {
+                        affectedRows[key] = (entry.tableName, entry.recordID, entry.localOrder)
+                    }
+                } else {
+                    affectedRows[key] = (entry.tableName, entry.recordID, entry.localOrder)
+                }
+            }
+
+            for (_, info) in affectedRows {
+                try db.execute(
+                    sql: """
+                        UPDATE _synchro_pending_changes
+                        SET discarded_by_resolution_id = ?,
+                            updated_at = ?
+                        WHERE table_name = ?
+                          AND record_id = ?
+                          AND local_order < ?
+                          AND lifecycle_state IN ('rejected', 'exceeds_push_limit')
+                          AND discarded_by_resolution_id IS NULL
+                        """,
+                    arguments: [resolutionID, now, info.tableName, info.recordID, info.maxOrder]
+                )
+            }
+            for depID in Set(closure.values.compactMap(\.dependencyMutationID)) {
+                try db.execute(
+                    sql: """
+                        UPDATE _synchro_pending_changes
+                        SET discarded_by_resolution_id = ?,
+                            updated_at = ?
+                        WHERE mutation_id = ?
+                          AND lifecycle_state IN ('rejected', 'exceeds_push_limit')
+                          AND discarded_by_resolution_id IS NULL
+                        """,
+                    arguments: [resolutionID, now, depID]
+                )
+            }
+
+            let storedTablesByName: [String: LocalSchemaTable]
+            if let encoded = try SynchroMeta.get(db, key: .localSchema),
+               let decoded = try? JSONDecoder().decode([LocalSchemaTable].self, from: Data(encoded.utf8)) {
+                storedTablesByName = Dictionary(uniqueKeysWithValues: decoded.map { ($0.tableName, $0) })
+            } else {
+                storedTablesByName = [:]
+            }
+
+            var invalidatedScopes = Set<String>()
+            for (_, info) in affectedRows {
+                let scopes = try String.fetchAll(
+                    db,
+                    sql: "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
+                    arguments: [info.tableName, info.recordID]
+                )
+                invalidatedScopes.formUnion(scopes)
+                if try !PullProcessor.isProtectedApplicationRow(db: db, tableName: info.tableName, recordID: info.recordID) {
+                    let pkCol = storedTablesByName[info.tableName]?.primaryKey.first ?? "id"
+                    let quotedTable = SQLiteHelpers.quoteIdentifier(info.tableName)
+                    let quotedPK = SQLiteHelpers.quoteIdentifier(pkCol)
+                    try db.execute(
+                        sql: "DELETE FROM \(quotedTable) WHERE \(quotedPK) = ?",
+                        arguments: [info.recordID]
+                    )
+                    if try !SynchroMeta.hasScopeRows(db, tableName: info.tableName, recordID: info.recordID) {
+                        try db.execute(
+                            sql: "DELETE FROM _synchro_row_versions WHERE table_name = ? AND record_id = ?",
+                            arguments: [info.tableName, info.recordID]
+                        )
+                    }
+                }
+            }
+
+            for scopeID in invalidatedScopes {
+                guard let existing = try SynchroMeta.getScope(db, scopeID: scopeID) else { continue }
+                try SynchroMeta.deleteRebuildPageReceipts(db, scopeID: scopeID)
+                try SynchroMeta.deleteRebuildAttempt(db, scopeID: scopeID)
+                try SynchroMeta.upsertScope(
+                    db,
+                    scopeID: scopeID,
+                    cursor: nil,
+                    checksum: nil,
+                    generation: existing.generation,
+                    localChecksum: ""
+                )
+            }
+        }
     }
 
     // MARK: - Immutable capture normalization

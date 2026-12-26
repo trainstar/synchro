@@ -24,6 +24,7 @@ private val PROTECTED_APPLICATION_ROWS_SQL = """
         pending.lifecycle_state IN ('captured', 'sealed', 'blocked_by_predecessor', 'legacy_blocked')
         OR (
             pending.lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
+            AND pending.discarded_by_resolution_id IS NULL
             AND NOT EXISTS (
                 SELECT 1
                 FROM _synchro_pending_changes AS replacement
@@ -928,6 +929,7 @@ internal class PullProcessor(private val database: SynchroDatabase) {
             dataColumns = dataIndexes.map { SQLiteHelpers.quoteIdentifier(columns[it]) },
             dataValues = dataIndexes.map(dbValues::get),
         )
+        SynchroDatabase.recordTableChange(db, schema.tableName)
     }
 
     private fun buildDatabaseValues(
@@ -1263,11 +1265,14 @@ internal class PullProcessor(private val database: SynchroDatabase) {
         val stmt = db.compileStatement(
             "DELETE FROM $quoted WHERE $quotedPK = ?"
         )
-        try {
+        val deletedRows = try {
             stmt.bindString(1, recordId)
             stmt.executeUpdateDelete()
         } finally {
             stmt.close()
+        }
+        if (deletedRows > 0) {
+            SynchroDatabase.recordTableChange(db, tableName)
         }
         if (removeRowVersion) {
             db.delete(

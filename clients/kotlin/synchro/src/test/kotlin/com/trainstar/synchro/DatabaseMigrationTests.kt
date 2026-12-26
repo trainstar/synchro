@@ -573,6 +573,97 @@ class DatabaseMigrationTests {
     }
 
     @Test
+    fun versionFifteenUpgradeAddsDiscardedResolutionAndRebuildsTriggers() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val path = context.getDatabasePath("synchro_v15_upgrade_${UUID.randomUUID()}.sqlite").absolutePath
+        val table = LocalSchemaTable(
+            tableID = "table-orders",
+            relationID = "relation-orders",
+            tableName = "orders",
+            primaryKeyFieldID = "field-id",
+            updatedAtColumn = "updated_at",
+            deletedAtColumn = "deleted_at",
+            primaryKey = listOf("id"),
+            columns = listOf(
+                LocalSchemaColumn("field-id", "id", "string", nullable = false, writable = false, isPrimaryKey = true),
+                LocalSchemaColumn("field-count", "count", "int", nullable = true, writable = true, isPrimaryKey = false),
+                LocalSchemaColumn("field-updated-at", "updated_at", "datetime", nullable = false, writable = false, isPrimaryKey = false),
+                LocalSchemaColumn("field-deleted-at", "deleted_at", "datetime", nullable = true, writable = false, isPrimaryKey = false),
+            ),
+        )
+        val initial = SynchroDatabase.open(context, path)
+        try {
+            installTestSchema(initial, 1, "1".repeat(64), listOf(table))
+            initial.execute(
+                "INSERT INTO orders (id, count, updated_at) VALUES (?, ?, ?)",
+                arrayOf<Any?>("o1", 7, "2026-01-01T00:00:00.000000Z"),
+            )
+        } finally {
+            initial.close()
+        }
+
+        val legacyColumns = mutableListOf<String>()
+        lateinit var rowsBefore: List<List<String?>>
+        SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE).use { legacy ->
+            fun strings(sql: String): List<List<String?>> = legacy.rawQuery(sql, null).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add((0 until cursor.columnCount).map(cursor::getString))
+                }
+            }
+            strings("PRAGMA table_info(_synchro_pending_changes)").map { it[1]!! }
+                .filterTo(legacyColumns) { it != "discarded_by_resolution_id" }
+            val columns = legacyColumns.joinToString()
+            val tableSQL = strings("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '_synchro_pending_changes'")
+                .single().single()!!
+            val legacyTableSQL = tableSQL.replace(Regex("""\s*discarded_by_resolution_id TEXT,"""), "")
+            val dependents = strings(
+                "SELECT sql FROM sqlite_master WHERE tbl_name = '_synchro_pending_changes' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+            ).map { it.single()!! }
+            rowsBefore = strings("SELECT $columns FROM _synchro_pending_changes ORDER BY local_order")
+
+            legacy.execSQL("DROP TRIGGER \"_synchro_cdc_pk_guard_orders\"")
+            legacy.execSQL(
+                """
+                CREATE TRIGGER "_synchro_cdc_pk_guard_orders"
+                BEFORE UPDATE OF "id" ON "orders"
+                WHEN (SELECT value FROM _synchro_meta WHERE key = 'sync_lock') = '0'
+                AND NEW."id" IS NOT OLD."id"
+                BEGIN
+                    SELECT RAISE(ABORT, 'synced primary key cannot change');
+                END
+                """.trimIndent(),
+            )
+            legacy.execSQL("CREATE TABLE _synchro_pending_v15 AS SELECT $columns FROM _synchro_pending_changes")
+            legacy.execSQL("DROP TABLE _synchro_pending_changes")
+            legacy.execSQL(legacyTableSQL)
+            legacy.execSQL("INSERT INTO _synchro_pending_changes ($columns) SELECT $columns FROM _synchro_pending_v15")
+            legacy.execSQL("DROP TABLE _synchro_pending_v15")
+            dependents.forEach(legacy::execSQL)
+            legacy.execSQL("PRAGMA user_version = 15")
+        }
+
+        val database = databases.open(context, path)
+        val columns = legacyColumns.joinToString()
+        assertEquals(
+            SynchroDatabase.DATABASE_VERSION.toLong(),
+            database.queryOne("PRAGMA user_version")?.get("user_version"),
+        )
+        fun strings(sql: String): List<List<String?>> =
+            database.query(sql).map { row -> row.values.map { it?.toString() } }
+        assertEquals(rowsBefore, strings("SELECT $columns FROM _synchro_pending_changes ORDER BY local_order"))
+        assertEquals(listOf(listOf<String?>(null)), strings("SELECT discarded_by_resolution_id FROM _synchro_pending_changes"))
+
+        val installed = database.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_synchro_cdc_*'")
+            .associate { it.getValue("name") as String to SQLiteSchema.canonicalDDL(it.getValue("sql") as String) }
+        assertEquals(SQLiteSchema.expectedCDCTriggerSQL(table).mapValues { SQLiteSchema.canonicalDDL(it.value) }, installed)
+
+        // Post-migration triggers reject rowid/PK mutation and corrupt column storage types.
+        assertThrows(android.database.SQLException::class.java) {
+            database.execute("UPDATE orders SET count = 'not-an-int' WHERE id = 'o1'")
+        }
+    }
+
+    @Test
     fun versionTwelveUpgradeRollsBackWhenScopeStateIsIncomplete() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "synchro_scope_affinity_failure_${UUID.randomUUID()}.sqlite"

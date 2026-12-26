@@ -488,4 +488,68 @@ final class ChangeTrackerTests: XCTestCase {
         XCTAssertNil(try db.queryOne("SELECT id FROM orders WHERE id = 'archive-mismatch'", params: nil))
         XCTAssertEqual(try tracker.pendingChangeCount(), 0)
     }
+
+    func testByteExactLogicalRowIdentityDistinguishesComposedAndDecomposedUnicode() throws {
+        let composed = "\u{00E9}"
+        let decomposed = "e\u{0301}"
+        XCTAssertEqual(composed, decomposed) // Swift String canonical equivalence
+        XCTAssertFalse(utf8BytesEqual(composed, decomposed))
+
+        let idA = LogicalRowIdentity(tableID: "t1", pkFieldID: "id", pkLogicalType: "string", recordID: composed)
+        let idB = LogicalRowIdentity(tableID: "t1", pkFieldID: "id", pkLogicalType: "string", recordID: decomposed)
+        XCTAssertNotEqual(idA, idB)
+        XCTAssertEqual(Set([idA, idB]).count, 2)
+
+        XCTAssertFalse(typedPrimaryKeysByteEqual(["id": AnyCodable(composed)], ["id": AnyCodable(decomposed)]))
+        XCTAssertTrue(typedPrimaryKeysByteEqual(["id": AnyCodable(composed)], ["id": AnyCodable(composed)]))
+    }
+
+    func testDiscardBlockedMutationsCancelsChainAndReleasesProtection() throws {
+        let (db, tracker, _) = try makeTestEnv()
+        try db.writeSyncLockedTransaction { conn in
+            try conn.execute(
+                sql: "INSERT INTO orders (id, ship_address, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                arguments: ["row-1", "stale", "u1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]
+            )
+            try SynchroMeta.upsertScope(conn, scopeID: "orders:u1", cursor: "cursor-1", checksum: nil)
+            try SynchroMeta.upsertScopeRow(conn, scopeID: "orders:u1", tableName: "orders", recordID: "row-1", checksum: String(repeating: "a", count: 64), generation: 1)
+            try conn.execute(
+                sql: """
+                    INSERT INTO _synchro_pending_changes (
+                        mutation_id, capture_uuid, table_id, table_name, record_id, pk_field_id, pk_logical_type,
+                        operation, authored_schema_version, authored_schema_hash, base_version, client_version,
+                        lifecycle_state, source_kind, dependency_mutation_id, atomic_group_id, created_at, updated_at
+                    ) VALUES
+                        ('m-rej', 'm-rej', 'table-orders', 'orders', 'row-1', 'field-id', 'string', 'update', 1, ?, 'v1', '2026-01-01T00:00:01.000000Z', 'rejected', 'capture', NULL, NULL, '2026-01-01T00:00:01.000000Z', '2026-01-01T00:00:01.000000Z'),
+                        ('m-blk-1', 'm-blk-1', 'table-orders', 'orders', 'row-1', 'field-id', 'string', 'update', 1, ?, NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', 'm-rej', 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z'),
+                        ('m-blk-2', 'm-blk-2', 'table-orders', 'orders', 'row-2', 'field-id', 'string', 'insert', 1, ?, NULL, '2026-01-01T00:00:02.000000Z', 'blocked_by_predecessor', 'capture', NULL, 'grp-1', '2026-01-01T00:00:02.000000Z', '2026-01-01T00:00:02.000000Z')
+                    """,
+                arguments: [protocolTestSchemaHash, protocolTestSchemaHash, protocolTestSchemaHash]
+            )
+            try conn.execute(
+                sql: """
+                    INSERT INTO _synchro_rejected_mutations (
+                        mutation_id, table_name, record_id, status, code, message, created_at, updated_at
+                    ) VALUES ('m-rej', 'orders', 'row-1', 'rejected_terminal', 'policy_rejected', 'denied', '2026-01-01T00:00:01.000000Z', '2026-01-01T00:00:01.000000Z')
+                    """
+            )
+        }
+
+        let inspected = try tracker.inspectRetainedMutations()
+        XCTAssertEqual(inspected.first(where: { $0.mutationID == "m-blk-1" })?.atomicGroupID, "grp-1")
+        XCTAssertThrowsError(try tracker.discardBlockedMutations(expectedMutationIDs: ["m-blk-1"]))
+        XCTAssertThrowsError(try tracker.discardBlockedMutations(expectedMutationIDs: []))
+
+        try tracker.discardBlockedMutations(expectedMutationIDs: ["m-blk-1", "m-blk-2"])
+
+        let after = Dictionary(uniqueKeysWithValues: try tracker.inspectRetainedMutations().map { ($0.mutationID, $0) })
+        XCTAssertEqual(after["m-blk-1"]?.status, .cancelledBeforeSend)
+        XCTAssertEqual(after["m-blk-2"]?.status, .cancelledBeforeSend)
+        XCTAssertNotNil(after["m-blk-1"]?.normalizedMutationID)
+        XCTAssertEqual(after["m-blk-1"]?.normalizedMutationID, after["m-blk-2"]?.normalizedMutationID)
+        XCTAssertFalse(try db.readTransaction { try PullProcessor.isProtectedApplicationRow(db: $0, tableName: "orders", recordID: "row-1") })
+        XCTAssertNil(try db.queryOne("SELECT id FROM orders WHERE id = 'row-1'", params: nil))
+        let scope = try db.readTransaction { try SynchroMeta.getScope($0, scopeID: "orders:u1") }
+        XCTAssertNil(scope?.cursor)
+    }
 }

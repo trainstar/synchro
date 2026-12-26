@@ -489,14 +489,16 @@ final class PullProcessor: @unchecked Sendable {
                 ))
             }
 
-            var protectedRecordIDsByTable: [String: Set<String>] = [:]
-            var protectedDeletesByTable: [String: Set<String>] = [:]
-            var requestedRecordIDsByTable: [String: Set<String>] = [:]
+            var protectedRecordIDsByTable: [ByteExactStringKey: Set<ByteExactStringKey>] = [:]
+            var protectedDeletesByTable: [ByteExactStringKey: Set<ByteExactStringKey>] = [:]
+            var requestedRecordIDsByTable: [ByteExactStringKey: Set<ByteExactStringKey>] = [:]
             var protectionKeys: [(tableName: String, recordID: String)] = []
             protectionKeys.reserveCapacity(pageRecords.count)
             for pageRecord in pageRecords {
                 let tableName = pageRecord.schema.tableName
-                if requestedRecordIDsByTable[tableName, default: []].insert(pageRecord.recordID).inserted {
+                let tableKey = ByteExactStringKey(tableName)
+                let recordKey = ByteExactStringKey(pageRecord.recordID)
+                if requestedRecordIDsByTable[tableKey, default: []].insert(recordKey).inserted {
                     protectionKeys.append((tableName: tableName, recordID: pageRecord.recordID))
                 }
             }
@@ -534,20 +536,22 @@ final class PullProcessor: @unchecked Sendable {
                     arguments: StatementArguments(arguments)
                 )
                 for row in protectedRows {
-                    let tableName: String = row["table_name"]
-                    let recordID: String = row["record_id"]
-                    protectedRecordIDsByTable[tableName, default: []].insert(recordID)
+                    let tableKey = ByteExactStringKey(row["table_name"])
+                    let recordKey = ByteExactStringKey(row["record_id"])
+                    protectedRecordIDsByTable[tableKey, default: []].insert(recordKey)
                     if row["operation"] as String? == "delete" {
-                        protectedDeletesByTable[tableName, default: []].insert(recordID)
+                        protectedDeletesByTable[tableKey, default: []].insert(recordKey)
                     }
                 }
             }
 
             var upsertStatements: [String: Statement] = [:]
             for pageRecord in pageRecords {
+                let tableKey = ByteExactStringKey(pageRecord.schema.tableName)
+                let recordKey = ByteExactStringKey(pageRecord.recordID)
                 // A delete protects absence. A reset-dropped write still needs its server row.
-                let protected = try protectedRecordIDsByTable[pageRecord.schema.tableName]?.contains(pageRecord.recordID) == true
-                    && (protectedDeletesByTable[pageRecord.schema.tableName]?.contains(pageRecord.recordID) == true
+                let protected = try protectedRecordIDsByTable[tableKey]?.contains(recordKey) == true
+                    && (protectedDeletesByTable[tableKey]?.contains(recordKey) == true
                         || Self.hasLocalRow(db, schema: pageRecord.schema, recordID: pageRecord.recordID))
                 if !protected {
                     let statement: Statement
@@ -1453,6 +1457,7 @@ final class PullProcessor: @unchecked Sendable {
         WHERE rejected.status = 'rejected_terminal'
           AND rejected.server_row_json IS NULL
           AND rejected.server_version IS NULL
+          AND (pending.mutation_id IS NULL OR pending.discarded_by_resolution_id IS NULL)
           AND NOT EXISTS (
             SELECT 1 FROM _synchro_pending_changes AS replacement
             LEFT JOIN _synchro_rejected_mutations AS outcome ON outcome.mutation_id = replacement.mutation_id

@@ -1447,6 +1447,7 @@ internal class PushProcessor(
             dataColumns = dataIndexes.map { SQLiteHelpers.quoteIdentifier(columns[it]) },
             dataValues = dataIndexes.map(values::get),
         )
+        SynchroDatabase.recordTableChange(db, table.tableName)
     }
 
     private fun applyAuthoritativeAbsence(
@@ -1462,6 +1463,7 @@ internal class PushProcessor(
             "DELETE FROM ${SQLiteHelpers.quoteIdentifier(table.tableName)} WHERE ${SQLiteHelpers.quoteIdentifier(pkColumn)} = ?",
             listOf(primaryKeyDatabaseValue(recordID, pkLogicalType)),
         )
+        SynchroDatabase.recordTableChange(db, table.tableName)
     }
 
     private fun applyLocalPatches(
@@ -1486,6 +1488,7 @@ internal class PushProcessor(
                             patch.values.map { (column, value) -> databaseValue(value, column) } +
                                 primaryKeyDatabaseValue(recordID, pkLogicalType),
                         )
+                        SynchroDatabase.recordTableChange(db, table.tableName)
                     }
                 }
                 "delete" -> {
@@ -1495,6 +1498,7 @@ internal class PushProcessor(
                             "UPDATE ${SQLiteHelpers.quoteIdentifier(table.tableName)} SET ${SQLiteHelpers.quoteIdentifier(table.deletedAtColumn)} = ? WHERE ${SQLiteHelpers.quoteIdentifier(pkColumn)} = ?",
                             listOf(patch.deletedAtValue, primaryKeyDatabaseValue(recordID, pkLogicalType)),
                         )
+                        SynchroDatabase.recordTableChange(db, table.tableName)
                     } else {
                         applyAuthoritativeAbsence(db, table, recordID, pkLogicalType)
                     }

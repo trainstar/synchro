@@ -273,8 +273,8 @@ public final class SynchroClient: @unchecked Sendable {
             }
             guard mutation.mutationID == rejected.mutationID,
                   rejection.mutationID == rejected.mutationID,
-                  mutation.table == rejection.table,
-                  mutation.pk == rejection.pk,
+                  utf8BytesEqual(mutation.table, rejection.table),
+                  typedPrimaryKeysByteEqual(mutation.pk, rejection.pk),
                   rejection.status == status,
                   rejection.code == code else {
                 throw SynchroError.invalidResponse(message: "retained rejection identity is inconsistent")
@@ -770,6 +770,13 @@ public final class SynchroClient: @unchecked Sendable {
         try database.writeTransaction { db in
             try SynchroMeta.clearRejectedMutations(db)
         }
+    }
+
+    /// Atomically discards a complete connected chain of blocked local mutations,
+    /// releases stale projection protection for affected terminal predecessors,
+    /// and schedules authoritative scope refresh.
+    public func discardBlockedMutations(expectedMutationIDs: [String]) throws {
+        try changeTracker.discardBlockedMutations(expectedMutationIDs: expectedMutationIDs)
     }
 
     // MARK: - Sync Control

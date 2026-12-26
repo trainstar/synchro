@@ -1959,6 +1959,34 @@ public class SynchroModuleImpl: NSObject {
         )
     }
 
+    @objc
+    public func discardBlockedMutations(
+        _ expectedMutationIDs: NSArray,
+        resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock
+    ) {
+        var ids: [String] = []
+        ids.reserveCapacity(expectedMutationIDs.count)
+        for element in expectedMutationIDs {
+            guard let id = element as? String else {
+                rejectWithError(
+                    reject,
+                    SynchroError.invalidResponse(message: "expectedMutationIDs must contain only strings")
+                )
+                return
+            }
+            ids.append(id)
+        }
+        submitDatabaseOperation(
+            resolve: resolve,
+            reject: reject,
+            operation: { client in
+                try client.discardBlockedMutations(expectedMutationIDs: ids)
+                return .void
+            }
+        )
+    }
+
     // MARK: - Helpers
 
     private static func clientStatePayload(_ capture: ClientStateCaptureInspection) -> [String: Any] {
@@ -2188,6 +2216,7 @@ public class SynchroModuleImpl: NSObject {
             "normalizedMutationID": mutation.normalizedMutationID ?? NSNull(),
             "sealedBatchID": mutation.sealedBatchID ?? NSNull(),
             "sealedOrdinal": mutation.sealedOrdinal ?? NSNull(),
+            "atomicGroupID": mutation.atomicGroupID ?? NSNull(),
             "authoredFields": mutation.authoredFields.map { field in
                 [
                     "fieldID": field.fieldID,

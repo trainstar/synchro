@@ -138,6 +138,7 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                     authoredFields = valuesForMutation(db, change.mutationID).map { value ->
                         AuthoredMutationField(value.fieldID, value.logicalType, value.asAnyCodable())
                     },
+                    atomicGroupID = change.atomicGroupID,
                 ),
             )
         }
@@ -202,14 +203,123 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             arrayOf(mutationID),
         ).use { cursor ->
             while (cursor.moveToNext()) {
+                val fieldID = cursor.getString(0)
+                val logicalType = cursor.getString(1)
+                val valueKind = cursor.getString(2)
+                val intType = cursor.getType(3)
+                val realType = cursor.getType(4)
+                val textType = cursor.getType(5)
+                val blobType = cursor.getType(6)
+                val integerValue: Long?
+                val realValue: Double?
+                val textValue: String?
+                val blobValue: ByteArray?
+                when (valueKind) {
+                    "null" -> {
+                        if (intType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            realType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            textType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            blobType != android.database.Cursor.FIELD_TYPE_NULL
+                        ) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger null value for field $fieldID")
+                        }
+                        integerValue = null
+                        realValue = null
+                        textValue = null
+                        blobValue = null
+                    }
+                    "boolean" -> {
+                        if (logicalType != "boolean" ||
+                            intType != android.database.Cursor.FIELD_TYPE_INTEGER ||
+                            realType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            textType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            blobType != android.database.Cursor.FIELD_TYPE_NULL
+                        ) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger boolean storage for field $fieldID")
+                        }
+                        val v = cursor.getLong(3)
+                        if (v != 0L && v != 1L) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger boolean range for field $fieldID")
+                        }
+                        integerValue = v
+                        realValue = null
+                        textValue = null
+                        blobValue = null
+                    }
+                    "integer" -> {
+                        if ((logicalType != "int" && logicalType != "int64") ||
+                            intType != android.database.Cursor.FIELD_TYPE_INTEGER ||
+                            realType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            textType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            blobType != android.database.Cursor.FIELD_TYPE_NULL
+                        ) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger integer storage for field $fieldID")
+                        }
+                        val v = cursor.getLong(3)
+                        if (logicalType == "int" && (v < Int.MIN_VALUE.toLong() || v > Int.MAX_VALUE.toLong())) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger int32 range for field $fieldID")
+                        }
+                        integerValue = v
+                        realValue = null
+                        textValue = null
+                        blobValue = null
+                    }
+                    "real" -> {
+                        if (logicalType != "float" ||
+                            (realType != android.database.Cursor.FIELD_TYPE_FLOAT && realType != android.database.Cursor.FIELD_TYPE_INTEGER) ||
+                            intType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            textType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            blobType != android.database.Cursor.FIELD_TYPE_NULL
+                        ) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger real storage for field $fieldID")
+                        }
+                        val v = cursor.getDouble(4)
+                        if (!v.isFinite()) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger non-finite float for field $fieldID")
+                        }
+                        integerValue = null
+                        realValue = v
+                        textValue = null
+                        blobValue = null
+                    }
+                    "text" -> {
+                        if (logicalType in setOf("boolean", "int", "int64", "float", "bytes") ||
+                            textType != android.database.Cursor.FIELD_TYPE_STRING ||
+                            intType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            realType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            blobType != android.database.Cursor.FIELD_TYPE_NULL
+                        ) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger text storage for field $fieldID")
+                        }
+                        integerValue = null
+                        realValue = null
+                        textValue = cursor.getString(5)
+                        blobValue = null
+                    }
+                    "blob" -> {
+                        if (logicalType != "bytes" ||
+                            blobType != android.database.Cursor.FIELD_TYPE_BLOB ||
+                            intType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            realType != android.database.Cursor.FIELD_TYPE_NULL ||
+                            textType != android.database.Cursor.FIELD_TYPE_NULL
+                        ) {
+                            throw SynchroError.InvalidResponse("corrupt mutation ledger blob storage for field $fieldID")
+                        }
+                        integerValue = null
+                        realValue = null
+                        textValue = null
+                        blobValue = cursor.getBlob(6)
+                    }
+                    else -> throw SynchroError.InvalidResponse("unknown mutation ledger value kind $valueKind for field $fieldID")
+                }
                 values += LedgerValue(
-                    fieldID = cursor.getString(0),
-                    logicalType = cursor.getString(1),
-                    valueKind = cursor.getString(2),
-                    integerValue = if (cursor.isNull(3)) null else cursor.getLong(3),
-                    realValue = if (cursor.isNull(4)) null else cursor.getDouble(4),
-                    textValue = if (cursor.isNull(5)) null else cursor.getString(5),
-                    blobValue = if (cursor.isNull(6)) null else cursor.getBlob(6),
+                    fieldID = fieldID,
+                    logicalType = logicalType,
+                    valueKind = valueKind,
+                    integerValue = integerValue,
+                    realValue = realValue,
+                    textValue = textValue,
+                    blobValue = blobValue,
                 )
             }
         }
@@ -252,6 +362,204 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 baseUpdatedAt = change.baseUpdatedAt,
                 localRevision = change.localOrder,
             )
+        }
+    }
+
+    /**
+     * Atomically cancels a complete connected blocked-mutation chain (including
+     * all unsent dependents and atomic group members), releases stale local
+     * projection protection on its affected terminal predecessors, and schedules
+     * authoritative scope refresh.
+     */
+    internal fun discardBlockedMutations(expectedMutationIDs: List<String>) {
+        if (expectedMutationIDs.isEmpty()) {
+            throw SynchroError.InvalidResponse("expectedMutationIDs must not be empty")
+        }
+        val expectedSet = linkedSetOf<String>()
+        for (id in expectedMutationIDs) {
+            if (id.isBlank() || !expectedSet.add(id)) {
+                throw SynchroError.InvalidResponse("expectedMutationIDs contains blank or duplicate mutation IDs")
+            }
+        }
+
+        database.writeSyncLockedTransaction { db ->
+            val allUnresolved = queryChanges(
+                db,
+                """
+                SELECT $CHANGE_COLUMNS
+                FROM _synchro_pending_changes
+                WHERE lifecycle_state IN ('captured', 'sealed', 'blocked_by_predecessor', 'legacy_blocked')
+                ORDER BY local_order
+                """.trimIndent(),
+                emptyArray(),
+            )
+            val unresolvedByID = allUnresolved.associateBy { it.mutationID }
+            val selected = expectedSet.map { id ->
+                unresolvedByID[id]
+                    ?: throw SynchroError.InvalidResponse("mutation $id is not an unresolved discardable mutation")
+            }
+            if (selected.none { it.lifecycleState == "blocked_by_predecessor" }) {
+                throw SynchroError.InvalidResponse("discardBlockedMutations requires at least one blocked mutation")
+            }
+            for (entry in selected) {
+                if (entry.lifecycleState == "sealed" || entry.sealedBatchID != null || entry.lifecycleState == "legacy_blocked") {
+                    throw SynchroError.InvalidResponse("mutation ${entry.mutationID} cannot be discarded in state ${entry.lifecycleState}")
+                }
+            }
+
+            // Compute full connected closure across dependency links, atomic groups,
+            // and same-row ordering (both blocked ancestors and unsent descendants).
+            val closure = selected.associateByTo(linkedMapOf()) { it.mutationID }
+            var changed = true
+            while (changed) {
+                changed = false
+                val groupIDs = closure.values.mapNotNull { it.atomicGroupID }.toSet()
+                val minOrderByRow = mutableMapOf<List<String>, Long>()
+                val rowKeys = mutableSetOf<List<String>>()
+                for (entry in closure.values) {
+                    val key = listOf(entry.tableID, entry.pkFieldID, entry.pkLogicalType, entry.recordID)
+                    rowKeys += key
+                    val existingMin = minOrderByRow[key]
+                    if (existingMin == null || entry.localOrder < existingMin) {
+                        minOrderByRow[key] = entry.localOrder
+                    }
+                }
+                for (candidate in allUnresolved) {
+                    if (candidate.mutationID in closure) continue
+                    val key = listOf(candidate.tableID, candidate.pkFieldID, candidate.pkLogicalType, candidate.recordID)
+                    val dependsOnClosure = candidate.dependsOnMutationID != null && candidate.dependsOnMutationID in closure
+                    val ancestorOfClosure = candidate.lifecycleState == "blocked_by_predecessor" &&
+                        closure.values.any { it.dependsOnMutationID == candidate.mutationID }
+                    val sameGroup = candidate.atomicGroupID != null && candidate.atomicGroupID in groupIDs
+                    val laterOnSameRow = key in rowKeys && candidate.localOrder > (minOrderByRow[key] ?: Long.MAX_VALUE)
+                    val blockedEarlierOnSameRow = key in rowKeys &&
+                        candidate.lifecycleState == "blocked_by_predecessor" &&
+                        candidate.localOrder < (minOrderByRow[key] ?: Long.MIN_VALUE)
+                    if (dependsOnClosure || ancestorOfClosure || sameGroup || laterOnSameRow || blockedEarlierOnSameRow) {
+                        closure[candidate.mutationID] = candidate
+                        changed = true
+                    }
+                }
+            }
+
+            for (entry in closure.values) {
+                if (entry.lifecycleState == "sealed" || entry.sealedBatchID != null || entry.lifecycleState == "legacy_blocked") {
+                    throw SynchroError.InvalidResponse("connected mutation ${entry.mutationID} cannot be discarded in state ${entry.lifecycleState}")
+                }
+            }
+            if (closure.keys != expectedSet) {
+                throw SynchroError.InvalidResponse("expectedMutationIDs does not match the complete connected blocked chain")
+            }
+
+            val resolutionID = java.util.UUID.randomUUID().toString().lowercase(java.util.Locale.US)
+            val now = SQLiteHelpers.timestampNow()
+
+            for (entry in closure.values) {
+                db.execSQL(
+                    """
+                    UPDATE _synchro_pending_changes
+                    SET lifecycle_state = 'cancelled_before_send',
+                        normalized_mutation_id = ?,
+                        updated_at = ?
+                    WHERE mutation_id = ?
+                    """.trimIndent(),
+                    arrayOf<Any>(resolutionID, now, entry.mutationID),
+                )
+            }
+
+            val affectedRows = linkedMapOf<Pair<String, String>, Long>()
+            for (entry in closure.values) {
+                val rowKey = entry.tableName to entry.recordID
+                val maxOrder = affectedRows[rowKey]
+                if (maxOrder == null || entry.localOrder > maxOrder) {
+                    affectedRows[rowKey] = entry.localOrder
+                }
+            }
+            for ((rowKey, maxOrder) in affectedRows) {
+                val (tableName, recordID) = rowKey
+                db.execSQL(
+                    """
+                    UPDATE _synchro_pending_changes
+                    SET discarded_by_resolution_id = ?,
+                        updated_at = ?
+                    WHERE table_name = ?
+                      AND record_id = ?
+                      AND local_order < ?
+                      AND lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
+                      AND discarded_by_resolution_id IS NULL
+                    """.trimIndent(),
+                    arrayOf<Any>(resolutionID, now, tableName, recordID, maxOrder),
+                )
+            }
+            for (depID in closure.values.mapNotNull { it.dependsOnMutationID }.distinct()) {
+                db.execSQL(
+                    """
+                    UPDATE _synchro_pending_changes
+                    SET discarded_by_resolution_id = ?,
+                        updated_at = ?
+                    WHERE mutation_id = ?
+                      AND lifecycle_state IN ('rejected_terminal', 'exceeds_push_limit')
+                      AND discarded_by_resolution_id IS NULL
+                    """.trimIndent(),
+                    arrayOf<Any>(resolutionID, now, depID),
+                )
+            }
+
+            val storedTables = SynchroMeta.get(db, MetaKey.LOCAL_SCHEMA)?.let { encoded ->
+                runCatching {
+                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                        .decodeFromString<List<LocalSchemaTable>>(encoded)
+                }.getOrNull()
+            }?.associateBy { it.tableName }.orEmpty()
+
+            val invalidatedScopes = linkedSetOf<String>()
+            for ((tableName, recordID) in affectedRows.keys) {
+                db.rawQuery(
+                    "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
+                    arrayOf(tableName, recordID),
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        invalidatedScopes += cursor.getString(0)
+                    }
+                }
+                if (!isApplicationRowProtected(db, tableName, recordID)) {
+                    val schema = storedTables[tableName]
+                    val pkCol = schema?.primaryKey?.firstOrNull() ?: "id"
+                    val quotedTable = SQLiteHelpers.quoteIdentifier(tableName)
+                    val quotedPK = SQLiteHelpers.quoteIdentifier(pkCol)
+                    val stmt = db.compileStatement("DELETE FROM $quotedTable WHERE $quotedPK = ?")
+                    val deleted = try {
+                        stmt.bindString(1, recordID)
+                        stmt.executeUpdateDelete()
+                    } finally {
+                        stmt.close()
+                    }
+                    if (deleted > 0) {
+                        SynchroDatabase.recordTableChange(db, tableName)
+                    }
+                    if (!SynchroMeta.hasScopeRows(db, tableName, recordID)) {
+                        db.delete(
+                            "_synchro_row_versions",
+                            "table_name = ? AND record_id = ?",
+                            arrayOf(tableName, recordID),
+                        )
+                    }
+                }
+            }
+
+            for (scopeID in invalidatedScopes) {
+                val existing = SynchroMeta.getScope(db, scopeID) ?: continue
+                SynchroMeta.deleteAllRebuildPageReceipts(db, scopeID)
+                SynchroMeta.deleteRebuildAttempt(db, scopeID)
+                SynchroMeta.upsertScope(
+                    db,
+                    scopeId = scopeID,
+                    cursor = null,
+                    checksum = null,
+                    generation = existing.generation,
+                    localChecksum = "",
+                )
+            }
         }
     }
 

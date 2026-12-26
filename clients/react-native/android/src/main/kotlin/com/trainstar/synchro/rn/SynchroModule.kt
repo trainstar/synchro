@@ -1277,6 +1277,26 @@ class SynchroModule(reactContext: ReactApplicationContext) :
         }
     }
 
+    @ReactMethod
+    override fun discardBlockedMutations(expectedMutationIDs: ReadableArray, promise: Promise) {
+        val c = client ?: run {
+            promise.reject("NOT_CONNECTED", "Client not initialized")
+            return
+        }
+        try {
+            val ids = mutableListOf<String>()
+            for (i in 0 until expectedMutationIDs.size()) {
+                val id = expectedMutationIDs.getString(i)
+                    ?: throw SynchroError.InvalidResponse("expectedMutationIDs contains a null entry")
+                ids += id
+            }
+            c.discardBlockedMutations(ids)
+            promise.resolve(null)
+        } catch (e: Exception) {
+            rejectWithError(promise, e)
+        }
+    }
+
     // Event listener registration (required by RN)
     @ReactMethod
     override fun addListener(eventName: String) { /* no-op */ }
@@ -1604,6 +1624,7 @@ class SynchroModule(reactContext: ReactApplicationContext) :
         put("normalizedMutationID", mutation.normalizedMutationID ?: JSONObject.NULL)
         put("sealedBatchID", mutation.sealedBatchID ?: JSONObject.NULL)
         put("sealedOrdinal", mutation.sealedOrdinal ?: JSONObject.NULL)
+        put("atomicGroupID", mutation.atomicGroupID ?: JSONObject.NULL)
         put("authoredFields", JSONArray(mutation.authoredFields.map { field ->
             JSONObject().apply {
                 put("fieldID", field.fieldID)

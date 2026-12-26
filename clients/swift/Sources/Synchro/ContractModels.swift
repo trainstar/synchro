@@ -928,8 +928,8 @@ public struct PushResponse: Codable, Sendable, Equatable {
 
     private func validateOutcome(_ outcome: AcceptedMutation, request: Mutation?, schema: SchemaRef) throws {
         guard let request,
-               outcome.table == request.table,
-               outcome.pk == request.pk else {
+               utf8BytesEqual(outcome.table, request.table),
+               typedPrimaryKeysByteEqual(outcome.pk, request.pk) else {
             throw ContractViolation.pushOutcomeMismatch("accepted outcome does not match request")
         }
         try outcome.outcomeSchema.validate()
@@ -947,8 +947,8 @@ public struct PushResponse: Codable, Sendable, Equatable {
 
     private func validateOutcome(_ outcome: RejectedMutation, request: Mutation?, schema: SchemaRef) throws {
         guard let request,
-               outcome.table == request.table,
-               outcome.pk == request.pk else {
+               utf8BytesEqual(outcome.table, request.table),
+               typedPrimaryKeysByteEqual(outcome.pk, request.pk) else {
             throw ContractViolation.pushOutcomeMismatch("rejected outcome does not match request")
         }
         try outcome.outcomeSchema.validate()
