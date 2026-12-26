@@ -1301,9 +1301,9 @@ final class PullProcessor: @unchecked Sendable {
         let updateClauses = nonPKColumns
             .map { "\(SQLiteHelpers.quoteIdentifier($0)) = excluded.\(SQLiteHelpers.quoteIdentifier($0))" }
             .joined(separator: ", ")
-        let changePredicates = nonPKColumns
-            .map {
-                let q = SQLiteHelpers.quoteIdentifier($0)
+        let changePredicates: String = nonPKColumns
+            .map { (column: String) -> String in
+                let q = SQLiteHelpers.quoteIdentifier(column)
                 return "\(quoted).\(q) IS NOT excluded.\(q)"
             }
             .joined(separator: " OR ")
