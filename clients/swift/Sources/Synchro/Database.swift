@@ -170,7 +170,13 @@ final class SynchroDatabase: @unchecked Sendable {
         }
         // A notification restarts the push debounce. A write that changed no rows must not delay the push.
         if changedRows {
-            notifyDatabaseChange(changes, externalToPool: false)
+            let effectiveChanges: CommittedTableChanges
+            if case .none = changes {
+                effectiveChanges = .fullDatabase
+            } else {
+                effectiveChanges = changes
+            }
+            notifyDatabaseChange(effectiveChanges, externalToPool: false)
         }
         return result
     }
@@ -179,14 +185,17 @@ final class SynchroDatabase: @unchecked Sendable {
         syncWriteDrainLock.lock()
         syncTableChangeObserver.resetPendingAndCommitted()
         let result: T
+        let changedRows: Bool
         let changes: CommittedTableChanges
         do {
-            result = try dbPool.write { db in
+            (result, changedRows) = try dbPool.write { db in
                 try SynchroMeta.setSyncLock(db, locked: true)
                 do {
+                    let changesBefore = db.totalChangesCount
                     let result = try block(db)
+                    let blockChanged = db.totalChangesCount != changesBefore
                     try SynchroMeta.setSyncLock(db, locked: false)
-                    return result
+                    return (result, blockChanged)
                 } catch {
                     try? SynchroMeta.setSyncLock(db, locked: false)
                     throw error
@@ -199,7 +208,15 @@ final class SynchroDatabase: @unchecked Sendable {
             syncWriteDrainLock.unlock()
             throw error
         }
-        notifyDatabaseChange(changes, externalToPool: false)
+        if changedRows {
+            let effectiveChanges: CommittedTableChanges
+            if case .none = changes {
+                effectiveChanges = .fullDatabase
+            } else {
+                effectiveChanges = changes
+            }
+            notifyDatabaseChange(effectiveChanges, externalToPool: false)
+        }
         return result
     }
 
@@ -439,10 +456,13 @@ final class SynchroDatabase: @unchecked Sendable {
                     .error("Database observation notification failed")
             }
         }
+        let normalizedChangedTables: Set<String>? = changedTables.map { tables in
+            Set(tables.map { $0.lowercased(with: Locale(identifier: "en_US_POSIX")) })
+        }
         let entries = changeObservers.withLock { Array($0.values) }
         for entry in entries {
-            if let watchedTables = entry.tables, let changedTables {
-                guard !watchedTables.isDisjoint(with: changedTables) else { continue }
+            if let watchedTables = entry.tables, let normalizedChangedTables {
+                guard !watchedTables.isDisjoint(with: normalizedChangedTables) else { continue }
             }
             entry.callback()
         }

@@ -118,6 +118,43 @@ func TestLiveEventsEndToEndWithPostgresListenNotify(t *testing.T) {
 	waitForLine(linesA, "event: ready\n", 3*time.Second)
 	waitForLine(linesB, "event: ready\n", 3*time.Second)
 
+	// Drain any notifications emitted by the background WAL worker for writes
+	// committed by earlier tests in this package until both streams are quiet.
+	quietDeadline := time.After(5 * time.Second)
+	quietTimer := time.NewTimer(350 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case _, ok := <-linesA:
+			if !ok {
+				t.Fatal("SSE stream A closed while waiting for WAL quiescence")
+			}
+			if !quietTimer.Stop() {
+				select {
+				case <-quietTimer.C:
+				default:
+				}
+			}
+			quietTimer.Reset(350 * time.Millisecond)
+		case _, ok := <-linesB:
+			if !ok {
+				t.Fatal("SSE stream B closed while waiting for WAL quiescence")
+			}
+			if !quietTimer.Stop() {
+				select {
+				case <-quietTimer.C:
+				default:
+				}
+			}
+			quietTimer.Reset(350 * time.Millisecond)
+		case <-quietTimer.C:
+			break drainLoop
+		case <-quietDeadline:
+			quietTimer.Stop()
+			t.Fatal("timed out waiting for background WAL notifications to settle")
+		}
+	}
+
 	// Query userA's exact opaque routing key from PostgreSQL.
 	var routingRaw []byte
 	if err := db.QueryRowContext(

@@ -637,6 +637,7 @@ enum SynchroMeta {
 
     // MARK: - Scope Rows
 
+    @discardableResult
     static func upsertScopeRow(
         _ db: GRDB.Database,
         scopeID: String,
@@ -644,17 +645,23 @@ enum SynchroMeta {
         recordID: String,
         checksum: String,
         generation: Int64
-    ) throws {
+    ) throws -> Bool {
         try db.execute(
             sql: """
                 INSERT INTO _synchro_scope_rows (scope_id, table_name, record_id, checksum, generation) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (scope_id, table_name, record_id) DO UPDATE SET
                     checksum = excluded.checksum,
                     generation = excluded.generation
+                WHERE _synchro_scope_rows.checksum IS NOT excluded.checksum
+                   OR _synchro_scope_rows.generation IS NOT excluded.generation
                 """,
             arguments: [scopeID, tableName, recordID, checksum, generation]
         )
-        _ = try bumpIntegrityEpoch(db)
+        let changed = db.changesCount > 0
+        if changed {
+            _ = try bumpIntegrityEpoch(db)
+        }
+        return changed
     }
 
     static func deleteScopeRow(_ db: GRDB.Database, scopeID: String, tableName: String, recordID: String) throws {
@@ -766,13 +773,14 @@ enum SynchroMeta {
         }
     }
 
+    @discardableResult
     static func upsertRowVersion(
         _ db: GRDB.Database,
         tableName: String,
         recordID: String,
         serverVersion: String,
         rowChecksum: ChecksumObject?
-    ) throws {
+    ) throws -> Bool {
         let checksumJSON: String?
         if let rowChecksum {
             let encoded = try JSONEncoder.synchroEncoder().encode(rowChecksum)
@@ -790,9 +798,12 @@ enum SynchroMeta {
                 ON CONFLICT (table_name, record_id) DO UPDATE SET
                     server_version = excluded.server_version,
                     row_checksum = excluded.row_checksum
+                WHERE _synchro_row_versions.server_version IS NOT excluded.server_version
+                   OR _synchro_row_versions.row_checksum IS NOT excluded.row_checksum
                 """,
             arguments: [tableName, recordID, serverVersion, checksumJSON]
         )
+        return db.changesCount > 0
     }
 
     static func getRowVersion(_ db: GRDB.Database, tableName: String, recordID: String) throws -> String? {

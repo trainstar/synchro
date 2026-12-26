@@ -110,6 +110,50 @@ private func applicationSQLiteAuthorizer(
         )
 }
 
+private func applicationSQLiteUpdateHook(
+    _ context: UnsafeMutableRawPointer?,
+    _ operation: CInt,
+    _ databaseName: UnsafePointer<CChar>?,
+    _ tableName: UnsafePointer<CChar>?,
+    _ rowID: sqlite3_int64
+) {
+    _ = operation
+    _ = databaseName
+    _ = rowID
+    guard let context, let tableName else { return }
+    Unmanaged<SQLiteUpdateHookTracker>
+        .fromOpaque(context)
+        .takeUnretainedValue()
+        .record(tableName: String(cString: tableName))
+}
+
+private final class SQLiteUpdateHookTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tables: Set<String> = []
+    private var eventCount: Int = 0
+
+    func reset() {
+        lock.lock()
+        tables.removeAll(keepingCapacity: true)
+        eventCount = 0
+        lock.unlock()
+    }
+
+    func record(tableName: String) {
+        lock.lock()
+        tables.insert(tableName)
+        eventCount += 1
+        lock.unlock()
+    }
+
+    func snapshot() -> (tables: Set<String>, eventCount: Int) {
+        lock.lock()
+        let copy = (tables, eventCount)
+        lock.unlock()
+        return copy
+    }
+}
+
 /// Enforces the application SQLite boundary at statement compilation time.
 ///
 /// SQLite reports resolved target objects to the authorizer. Aliases, CTEs,
@@ -364,9 +408,8 @@ final class CommittedTableChangeObserver: TransactionObserver, @unchecked Sendab
     }
 
     func databaseDidChange(with event: DatabaseEvent) {
-        let name = event.tableName.lowercased(with: Locale(identifier: "en_US_POSIX"))
         lock.lock()
-        pendingTables.insert(name)
+        pendingTables.insert(event.tableName)
         lock.unlock()
     }
 
@@ -424,7 +467,7 @@ final class ApplicationDatabase: @unchecked Sendable {
 
     private let queue: DatabaseQueue
     private let policy: ApplicationSQLPolicy
-    private let tableChangeObserver = CommittedTableChangeObserver()
+    private let updateHookTracker = SQLiteUpdateHookTracker()
     private let writeDrainLock = NSLock()
     private let writableColumnsLock = NSLock()
     private var syncedTablesByName: [String: LocalSchemaTable] = [:]
@@ -432,12 +475,19 @@ final class ApplicationDatabase: @unchecked Sendable {
 
     init(path: String, policy: ApplicationSQLPolicy) throws {
         self.policy = policy
-        let tableChangeObserver = self.tableChangeObserver
+        let updateHookTracker = self.updateHookTracker
         var configuration = Configuration()
         configuration.busyMode = .timeout(5)
         configuration.prepareDatabase { database in
-            database.add(transactionObserver: tableChangeObserver, extent: .databaseLifetime)
             try policy.install(on: database)
+            // ApplicationSQLPolicy installs sqlite3_set_authorizer, which replaces
+            // GRDB's statement authorizer. Track rowid mutations directly through
+            // sqlite3_update_hook so committed table-scoped notifications remain exact.
+            sqlite3_update_hook(
+                database.sqliteConnection,
+                applicationSQLiteUpdateHook,
+                Unmanaged.passUnretained(updateHookTracker).toOpaque()
+            )
         }
         queue = try DatabaseQueue(path: path, configuration: configuration)
     }
@@ -513,26 +563,36 @@ final class ApplicationDatabase: @unchecked Sendable {
     private func managedWrite<T>(_ body: (GRDB.Database) throws -> T) throws -> (result: T, changes: CommittedTableChanges) {
         writeDrainLock.lock()
         defer { writeDrainLock.unlock() }
-        tableChangeObserver.resetPendingAndCommitted()
-        let (result, hadChanges): (T, Bool) = try queue.write { database in
+        updateHookTracker.reset()
+        let (result, changeDelta, schemaChanged, hookSnapshot): (T, Int, Bool, (tables: Set<String>, eventCount: Int)) = try queue.write { database in
             policy.openManagedWriteScope()
             defer { policy.closeManagedWriteScope() }
             try verifyInstalledCaptureTriggersIfNeeded(database)
+            let schemaBefore = try Int64.fetchOne(database, sql: "PRAGMA schema_version") ?? -1
             let changesBefore = database.totalChangesCount
+            updateHookTracker.reset()
             let result = try body(database)
             try requireNoCaptureContext(database)
-            let changed = database.totalChangesCount != changesBefore
-            if changed {
+            let delta = database.totalChangesCount - changesBefore
+            let schemaAfter = try Int64.fetchOne(database, sql: "PRAGMA schema_version") ?? -1
+            let snapshot = updateHookTracker.snapshot()
+            if delta > 0 {
                 try sdkWrite {
                     _ = try SynchroMeta.bumpIntegrityEpoch(database)
                 }
             }
-            return (result, changed)
+            return (result, delta, schemaAfter != schemaBefore, snapshot)
         }
-        var changes = tableChangeObserver.takeCommittedChanges()
-        if hadChanges, case .tables(let changedTables) = changes, changedTables.isEmpty {
-            // WITHOUT ROWID tables do not fire SQLite's rowid update hook; fall back to full notification.
+        let changes: CommittedTableChanges
+        if schemaChanged || changeDelta > hookSnapshot.eventCount {
+            // DDL or WITHOUT ROWID row writes do not fire sqlite3_update_hook for every change.
             changes = .fullDatabase
+        } else if !hookSnapshot.tables.isEmpty {
+            changes = .tables(hookSnapshot.tables)
+        } else if changeDelta > 0 {
+            changes = .fullDatabase
+        } else {
+            changes = .none
         }
         return (result, changes)
     }

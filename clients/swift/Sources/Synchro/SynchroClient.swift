@@ -239,7 +239,12 @@ public final class SynchroClient: @unchecked Sendable {
         let tables = try String.fetchAll(
             db,
             sql: "SELECT name FROM sqlite_master WHERE type = 'table'"
-        ).filter { !$0.hasPrefix("sqlite_") && !$0.hasPrefix("_synchro_") }
+        ).filter {
+            !$0.hasPrefix("sqlite_") &&
+            !$0.hasPrefix("_synchro_") &&
+            $0 != "grdb_migrations" &&
+            $0 != "_grdb_migrations"
+        }
         for table in tables {
             let hasRow = try Int.fetchOne(
                 db,

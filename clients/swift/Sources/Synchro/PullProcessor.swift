@@ -157,6 +157,7 @@ final class PullProcessor: @unchecked Sendable {
                 }
             }
 
+            var anyDataStateChanged = false
             for validated in validatedChanges {
                 let change = validated.change
                 if invalidatedScopes.contains(change.scope) {
@@ -169,6 +170,7 @@ final class PullProcessor: @unchecked Sendable {
                 case .insert, .update:
                     throw SynchroError.invalidResponse(message: "invalid pull operation \(change.op.rawValue)")
                 case .delete:
+                    anyDataStateChanged = true
                     try applyScopeDeleteChange(
                         db: db,
                         change: change,
@@ -193,20 +195,24 @@ final class PullProcessor: @unchecked Sendable {
                         recordID: recordID
                     )
                     if !protected {
-                        try upsertRecord(db: db, recordID: recordID, data: localRow, schema: schema)
+                        if try upsertRecordChanged(db: db, recordID: recordID, data: localRow, schema: schema) {
+                            anyDataStateChanged = true
+                        }
                     }
                     guard let rowChecksum = change.rowChecksum else {
                         throw SynchroError.invalidResponse(message: "missing row checksum for \(change.table)/\(recordID)")
                     }
-                    try SynchroMeta.upsertRowVersion(
+                    if try SynchroMeta.upsertRowVersion(
                         db,
                         tableName: schema.tableName,
                         recordID: recordID,
                         serverVersion: change.serverVersion,
                         rowChecksum: rowChecksum
-                    )
+                    ) {
+                        anyDataStateChanged = true
+                    }
                     let generation = try SynchroMeta.getScopeGeneration(db, scopeID: change.scope)
-                    try SynchroMeta.upsertScopeRow(
+                    if try SynchroMeta.upsertScopeRow(
                         db,
                         scopeID: change.scope,
                         tableName: schema.tableName,
@@ -217,14 +223,18 @@ final class PullProcessor: @unchecked Sendable {
                             recordID: recordID
                         ),
                         generation: generation
-                    )
+                    ) {
+                        anyDataStateChanged = true
+                    }
                 }
             }
 
             for scopeID in scopeUpdates.remove {
+                anyDataStateChanged = true
                 try removeScope(db: db, scopeID: scopeID, tablesByName: tablesByName)
             }
             for scope in scopeUpdates.add {
+                anyDataStateChanged = true
                 try SynchroMeta.upsertScope(
                     db,
                     scopeID: scope.id,
@@ -233,9 +243,7 @@ final class PullProcessor: @unchecked Sendable {
                 )
             }
 
-            let hadIntegrityChanges = !validatedChanges.isEmpty ||
-                !scopeUpdates.add.isEmpty ||
-                !scopeUpdates.remove.isEmpty
+            let hadIntegrityChanges = anyDataStateChanged
             if hadIntegrityChanges {
                 _ = try SynchroMeta.bumpIntegrityEpoch(db)
             }
@@ -314,14 +322,18 @@ final class PullProcessor: @unchecked Sendable {
                        verification.verifiedChecksum == serverChecksumJSON,
                        nowMS >= verification.lastFullAuditAtMS,
                        (nowMS - verification.lastFullAuditAtMS) < Self.fullAuditIntervalMS {
-                        try SynchroMeta.upsertScope(
-                            db,
-                            scopeID: scopeID,
-                            cursor: nextCursor,
-                            checksum: serverChecksumJSON,
-                            generation: existingScope.generation,
-                            localChecksum: serverChecksumJSON
-                        )
+                        if existingScope.cursor != nextCursor ||
+                           existingScope.checksum != serverChecksumJSON ||
+                           existingScope.localChecksum != serverChecksumJSON {
+                            try SynchroMeta.upsertScope(
+                                db,
+                                scopeID: scopeID,
+                                cursor: nextCursor,
+                                checksum: serverChecksumJSON,
+                                generation: existingScope.generation,
+                                localChecksum: serverChecksumJSON
+                            )
+                        }
                         newlyVerifiedScopes.append(scopeID)
                         continue
                     }
@@ -1250,12 +1262,13 @@ final class PullProcessor: @unchecked Sendable {
 
     // MARK: - Private
 
-    private func upsertRecord(
+    @discardableResult
+    private func upsertRecordChanged(
         db: GRDB.Database,
         recordID: String,
         data: [String: AnyCodable],
         schema: LocalSchemaTable
-    ) throws {
+    ) throws -> Bool {
         let columns = schema.columns.map(\.name)
         let dbValues = try buildDatabaseValues(
             columns: columns,
@@ -1265,6 +1278,16 @@ final class PullProcessor: @unchecked Sendable {
             schema: schema
         )
         try db.execute(sql: upsertSQL(schema: schema), arguments: StatementArguments(dbValues))
+        return db.changesCount > 0
+    }
+
+    private func upsertRecord(
+        db: GRDB.Database,
+        recordID: String,
+        data: [String: AnyCodable],
+        schema: LocalSchemaTable
+    ) throws {
+        _ = try upsertRecordChanged(db: db, recordID: recordID, data: data, schema: schema)
     }
 
     private func upsertSQL(schema: LocalSchemaTable) -> String {
@@ -1274,12 +1297,20 @@ final class PullProcessor: @unchecked Sendable {
         let columns = schema.columns.map(\.name)
         let quotedColumns = columns.map { SQLiteHelpers.quoteIdentifier($0) }.joined(separator: ", ")
         let placeholders = SQLiteHelpers.placeholders(count: columns.count)
-        let updateClauses = columns
-            .filter { $0 != pkCol }
+        let nonPKColumns = columns.filter { $0 != pkCol }
+        let updateClauses = nonPKColumns
             .map { "\(SQLiteHelpers.quoteIdentifier($0)) = excluded.\(SQLiteHelpers.quoteIdentifier($0))" }
             .joined(separator: ", ")
+        let changePredicates = nonPKColumns
+            .map {
+                let q = SQLiteHelpers.quoteIdentifier($0)
+                return "\(quoted).\(q) IS NOT excluded.\(q)"
+            }
+            .joined(separator: " OR ")
 
-        let conflictAction = updateClauses.isEmpty ? "DO NOTHING" : "DO UPDATE SET \(updateClauses)"
+        let conflictAction = updateClauses.isEmpty
+            ? "DO NOTHING"
+            : "DO UPDATE SET \(updateClauses) WHERE \(changePredicates)"
         return "INSERT INTO \(quoted) (\(quotedColumns)) VALUES (\(placeholders)) ON CONFLICT (\(quotedPK)) \(conflictAction)"
     }
 
