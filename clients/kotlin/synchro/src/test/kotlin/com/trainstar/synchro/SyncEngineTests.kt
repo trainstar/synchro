@@ -73,6 +73,7 @@ import kotlin.time.Duration.Companion.seconds
 @OptIn(com.trainstar.synchro.inspection.SynchroProofApi::class)
 class SyncEngineTests {
 
+    private val responseJson = Json { ignoreUnknownKeys = true }
     private var server: MockWebServer? = null
     private val databases = TestDatabaseTracker()
 
@@ -816,7 +817,7 @@ class SyncEngineTests {
             assertEquals(SyncFailureCode.INVALID_RESPONSE, durable.failure?.code)
             assertEquals(SyncOperationKind.CONNECTING, durable.failure?.operation)
             assertFalse(requireNotNull(durable.failure).retryable)
-            assertEquals(SyncRecoveryAction.RETRY, durable.failure?.recoveryAction)
+            assertEquals(SyncRecoveryAction.RETRY, durable.failure.recoveryAction)
         } finally {
             engine.stop()
         }
@@ -1299,7 +1300,7 @@ class SyncEngineTests {
             )
         }
 
-        val response = Json { ignoreUnknownKeys = true }
+        val response = responseJson
             .decodeFromString<ConnectResponse>(connectRebuildLocalJSON)
             .copy(
                 scopes = ScopeAssignmentDelta(
@@ -1598,7 +1599,7 @@ class SyncEngineTests {
             scopeSetVersion = 1,
             knownScopes = emptyMap(),
         )
-        val requestJSON = Json { encodeDefaults = true }.encodeToString(request)
+        val requestJSON = testJsonWithDefaults.encodeToString(request)
         val response = Json.decodeFromString<ConnectResponse>(
             connectNoneJSON(2, 1, PROTOCOL_TEST_SCHEMA_HASH),
         )
@@ -1960,7 +1961,7 @@ class SyncEngineTests {
             finalCursor = finalCursor,
             checksum = rebuiltChecksum,
         )
-        val response = Json { ignoreUnknownKeys = true }.decodeFromString<RebuildResponse>(responseJSON)
+        val response = responseJson.decodeFromString<RebuildResponse>(responseJSON)
 
         val (engine1, db1) = makeIntegrationEnv(dbName = dbName, clientID = clientID) { request ->
             mockResponse("""{"error":"unexpected: ${request.path}"}""", 500)
@@ -2125,7 +2126,7 @@ class SyncEngineTests {
             assertEquals(SyncFailureCode.IDEMPOTENCY_CONFLICT, durable.failure?.code)
             assertEquals(SyncOperationKind.PUSHING, durable.failure?.operation)
             assertFalse(requireNotNull(durable.failure).retryable)
-            assertEquals(SyncRecoveryAction.NONE, durable.failure?.recoveryAction)
+            assertEquals(SyncRecoveryAction.NONE, durable.failure.recoveryAction)
             val batch = requireNotNull(
                 db.queryOne("SELECT state, request_json FROM _synchro_push_batches"),
             )
@@ -3052,7 +3053,7 @@ class SyncEngineTests {
                         2 -> MockResponse().setResponseCode(503).setHeader("Retry-After", "0.01")
                             .setBody(RETRYABLE_503_ERROR_JSON)
                         else -> mockResponse(
-                            connectNoneJSON(2, 1, PROTOCOL_TEST_SCHEMA_HASH, invalidateScope = true)
+                            connectNoneJSON(connectCallCount - 1L, 1, PROTOCOL_TEST_SCHEMA_HASH, invalidateScope = true)
                         )
                     }
                 }
@@ -3061,7 +3062,7 @@ class SyncEngineTests {
                     if (rebuildCallCount <= 2) {
                         mockResponse(
                             """
-                            {"error":{"code":"client_generation_expired","message":"generation expired","retryable":false,"current_client_generation":2}}
+                            {"error":{"code":"client_generation_expired","message":"generation expired","retryable":false,"current_client_generation":${rebuildCallCount + 1}}}
                             """.trimIndent(),
                             409,
                         )
@@ -3083,7 +3084,117 @@ class SyncEngineTests {
             assertEquals(4, connectCallCount)
             assertEquals(3, rebuildCallCount)
             assertEquals(1, pullCallCount)
-            assertEquals(2L, db.readTransaction { SynchroMeta.getInt64(it, MetaKey.CLIENT_GENERATION) })
+            assertEquals(3L, db.readTransaction { SynchroMeta.getInt64(it, MetaKey.CLIENT_GENERATION) })
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun expiredLiveStreamIsReinstalledWithRenewedGeneration() = runBlocking {
+        val expired = """{"error":{"code":"client_generation_expired","message":"expired","retryable":false,"current_client_generation":2}}"""
+        val generations = CopyOnWriteArrayList<String>()
+        val renewed = CountDownLatch(1)
+        val (engine, _) = makeIntegrationEnv(
+            serverCapabilities = setOf("live_events_v1"),
+            liveEventsClient = OkHttpClient(),
+        ) { request ->
+            when (request.path) {
+                "/sync/connect" -> mockResponse(
+                    if (generations.isEmpty()) connectJSON else connectNoneJSON(2, 1, PROTOCOL_TEST_SCHEMA_HASH),
+                )
+                "/sync/rebuild" -> mockResponse(rebuildJSON(finalCursor = "initial"))
+                "/sync/pull" -> {
+                    val generation = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        .getValue("client_generation").jsonPrimitive.content
+                    if (generations.isNotEmpty() && generation == "1") mockResponse(expired, 409)
+                    else mockResponse(scopePullJSON(cursor = "next"))
+                }
+                "/sync/events" -> {
+                    val generation = request.getHeader("X-Synchro-Client-Generation").orEmpty()
+                    generations.add(generation)
+                    if (generation == "1") {
+                        mockResponse(expired, 409)
+                    } else {
+                        renewed.countDown()
+                        MockResponse().setResponseCode(503)
+                    }
+                }
+                else -> mockResponse("{}", 500)
+            }
+        }
+        try {
+            engine.start()
+            assertTrue(renewed.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("1", "2"), generations.take(2))
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun unchangedBindingAfterPullRejectionStopsBeforeResending() = runTest {
+        var connects = 0
+        var pulls = 0
+        val (engine, _) = makeIntegrationEnv { request ->
+            when (request.path) {
+                "/sync/connect" -> when (++connects) {
+                    1 -> mockResponse(connectJSON)
+                    2 -> mockResponse(connectNoneJSON(1, 1, PROTOCOL_TEST_SCHEMA_HASH))
+                    else -> mockResponse("{}", 500)
+                }
+                "/sync/rebuild" -> mockResponse(rebuildJSON(finalCursor = "initial"))
+                "/sync/pull" -> {
+                    pulls++
+                    mockResponse(
+                        """{"error":{"code":"client_generation_expired","message":"expired","retryable":false,"current_client_generation":2}}""",
+                        409,
+                    )
+                }
+                else -> mockResponse("{}", 500)
+            }
+        }
+        try {
+            val failure = runCatching { engine.start() }.exceptionOrNull()
+            assertTrue(failure is SynchroError.InvalidResponse)
+            assertEquals(2, connects)
+            assertEquals(1, pulls)
+            assertTrue(engine.getSyncStatus() is SyncStatus.Error)
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
+    fun unchangedBindingAfterRebuildReconnectBackoffStopsBeforeResending() = runTest {
+        var connects = 0
+        var rebuilds = 0
+        val blocked = CountDownLatch(1)
+        val (engine, _) = makeIntegrationEnv(maxRetryAttempts = 0) { request ->
+            when (request.path) {
+                "/sync/connect" -> when (++connects) {
+                    1 -> mockResponse(connectJSON)
+                    2 -> mockResponse(RETRYABLE_503_ERROR_JSON, 503).addHeader("Retry-After", "0.01")
+                    3 -> mockResponse(connectNoneJSON(1, 1, PROTOCOL_TEST_SCHEMA_HASH))
+                    else -> mockResponse("{}", 500)
+                }
+                "/sync/rebuild" -> {
+                    rebuilds++
+                    mockResponse(
+                        """{"error":{"code":"client_generation_expired","message":"expired","retryable":false,"current_client_generation":2}}""",
+                        409,
+                    )
+                }
+                else -> mockResponse("{}", 500)
+            }
+        }
+        engine.onStatusChange { if (it is SyncStatus.Error) blocked.countDown() }
+        try {
+            engine.start()
+            assertTrue(blocked.await(5, TimeUnit.SECONDS))
+            assertEquals(SyncFailureCode.INVALID_RESPONSE, (engine.getSyncStatus() as SyncStatus.Error).failure.code)
+            assertEquals(3, connects)
+            assertEquals(1, rebuilds)
         } finally {
             engine.stop()
         }
@@ -4162,7 +4273,7 @@ class SyncEngineTests {
             compatibilityFloor = 2,
         )
         val target = targetDraft.copy(schemaHash = Integrity.schemaManifestHash(targetDraft))
-        val resetResponse = Json { encodeDefaults = true }.encodeToString(
+        val resetResponse = testJsonWithDefaults.encodeToString(
             ConnectResponse.serializer(),
             ConnectResponse(
                 serverTime = "2026-01-01T12:00:00.000Z",
@@ -4673,6 +4784,7 @@ class SyncEngineTests {
         transportObservationCollector: com.trainstar.synchro.inspection.TransportObservationCollector? = null,
         managedDispatcher: CoroutineDispatcher = Dispatchers.Default,
         serverCapabilities: Set<String>? = null,
+        liveEventsClient: OkHttpClient? = null,
         handler: (RecordedRequest) -> MockResponse
     ): Pair<SyncEngine, SynchroDatabase> {
         server?.shutdown()
@@ -4702,7 +4814,7 @@ class SyncEngineTests {
         val pullProcessor = PullProcessor(db)
         val pushProcessor = PushProcessor(db, changeTracker)
 
-        val engine = SyncEngine(observedConfig, db, httpClient, schemaManager, changeTracker, pullProcessor, pushProcessor, managedDispatcher)
+        val engine = SyncEngine(observedConfig, db, httpClient, schemaManager, changeTracker, pullProcessor, pushProcessor, managedDispatcher, liveEventsClient)
         retryTiming?.let { engine.retryTiming = it }
         return Pair(engine, db)
     }
@@ -4910,10 +5022,12 @@ class SyncEngineTests {
         Json.encodeToString(ChecksumObject.serializer(), checksum)
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun rebuildRequestJSON(request: RebuildRequest): String = Json {
+    private val requestJson = Json {
         encodeDefaults = true
         explicitNulls = false
-    }.encodeToString(request)
+    }
+
+    private fun rebuildRequestJSON(request: RebuildRequest): String = requestJson.encodeToString(request)
 
     private fun emptyScopeChecksumJSON(): String = checksumJSON(emptyScopeChecksum())
 

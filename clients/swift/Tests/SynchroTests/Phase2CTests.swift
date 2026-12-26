@@ -208,6 +208,34 @@ final class Phase2CTests: XCTestCase {
         }
     }
 
+    func testRoutineCompactionTakesOneCompleteLargeAtomicGroup() throws {
+        let db = try SynchroDatabase(path: makeTempDBPath("large_group"))
+        defer { try? db.close() }
+        let old = "2025-01-01T00:00:00.000000Z"
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-01T00:00:00Z"))
+        try db.writeTransaction { conn in
+            for i in 0...300 {
+                let id = "m\(i)"
+                let group: String? = i == 0 ? nil : "group"
+                try conn.execute(
+                    sql: """
+                        INSERT INTO _synchro_pending_changes
+                            (mutation_id, capture_uuid, table_id, table_name, record_id, pk_field_id,
+                             pk_logical_type, operation, authored_schema_version, authored_schema_hash,
+                             client_version, lifecycle_state, source_kind, atomic_group_id, created_at, updated_at)
+                        VALUES (?, ?, 'table-orders', 'orders', ?, 'field-id', 'string', 'insert',
+                                1, ?, ?, 'accepted', 'application', ?, ?, ?)
+                        """,
+                    arguments: [id, id, id, protocolTestSchemaHash, old, group, old, old]
+                )
+            }
+        }
+        let result = try db.writeTransaction { try LedgerCompactor.compactEligibleHistory($0, now: now) }
+        XCTAssertEqual(result.compactedMutations, 300)
+        let remaining = try db.readTransaction { try String.fetchAll($0, sql: "SELECT mutation_id FROM _synchro_pending_changes") }
+        XCTAssertEqual(remaining, ["m0"])
+    }
+
     func testLedgerCompactorDoesNotStarveOlderEligibleHistoryBehindRetainedPrefix() throws {
         let db = try SynchroDatabase(path: makeTempDBPath("p2c_starve"))
         defer { try? db.close() }

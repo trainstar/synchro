@@ -733,7 +733,7 @@ data class PushResponse(
                 throw ContractException("schema incompatible outcome has an invalid field ID")
             }
             val current = fieldID.toByteArray(Charsets.UTF_8)
-            if (previous != null && compareUnsignedUTF8(previous!!, current) >= 0) {
+            if (previous != null && compareUnsignedUTF8(previous, current) >= 0) {
                 throw ContractException("schema incompatible field IDs are not unsigned-UTF8 sorted")
             }
             previous = current
@@ -788,6 +788,10 @@ data class PullResponse(
 
     fun validate() {
         scopeUpdates.validate()
+        val rebuilding = rebuild.toSet()
+        if (changes.any { it.scope in rebuilding }) {
+            throw ContractException("rebuild scope received an incremental change")
+        }
         changes.forEach { change ->
             if (change.op != Operation.UPSERT && change.op != Operation.DELETE) {
                 throw ContractException("invalid pull operation ${change.op}")
@@ -798,6 +802,12 @@ data class PullResponse(
         }
         if (!hasMore && checksums == null) {
             throw ContractException("final pull page must include checksums")
+        }
+        if (checksums != null) {
+            checksums.values.forEach { it.validate() }
+            if (scopeCursors.keys != checksums.keys - rebuilding) {
+                throw ContractException("terminal cursors do not match incremental scopes")
+            }
         }
     }
 
@@ -871,14 +881,14 @@ data class RebuildResponse(
     @SerialName("final_scope_cursor") val finalScopeCursor: String? = null,
     val checksum: ChecksumObject? = null,
 ) {
-    fun isFinalPage(): Boolean = !hasMore && finalScopeCursor != null
+    fun isFinalPage(): Boolean = !hasMore && !finalScopeCursor.isNullOrEmpty()
 
     fun validate() {
         if (scope.isEmpty()) {
             throw ContractException("rebuild response scope must be nonempty")
         }
         if (hasMore) {
-            if (cursor == null) {
+            if (cursor.isNullOrEmpty()) {
                 throw ContractException("partial rebuild must include a cursor")
             }
             if (finalScopeCursor != null) {
@@ -891,7 +901,7 @@ data class RebuildResponse(
             if (cursor != null) {
                 throw ContractException("final rebuild must omit its continuation cursor")
             }
-            if (finalScopeCursor == null) {
+            if (finalScopeCursor.isNullOrEmpty()) {
                 throw ContractException("final rebuild page must include final scope cursor")
             }
             if (checksum == null) {

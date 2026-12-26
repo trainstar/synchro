@@ -41,6 +41,7 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(ExperimentalCoroutinesApi::class, ExperimentalSerializationApi::class)
@@ -188,18 +189,20 @@ class SynchroModule(reactContext: ReactApplicationContext) :
                 dbPath = dbPath,
                 serverURL = serverURL,
                 authProvider = {
-                    suspendCancellableCoroutine { continuation ->
-                        val requestID = UUID.randomUUID().toString()
-                        // Store continuation BEFORE emitting event to avoid race condition
-                        pendingAuthContinuations[requestID] = continuation
-                        continuation.invokeOnCancellation {
-                            pendingAuthContinuations.remove(requestID)
+                    withTimeoutOrNull(30_000L) {
+                        suspendCancellableCoroutine<String> { continuation ->
+                            val requestID = UUID.randomUUID().toString()
+                            // Store continuation BEFORE emitting event to avoid race condition
+                            pendingAuthContinuations[requestID] = continuation
+                            continuation.invokeOnCancellation {
+                                pendingAuthContinuations.remove(requestID)
+                            }
+                            val params = Arguments.createMap().apply {
+                                putString("requestID", requestID)
+                            }
+                            emitOnAuthRequest(params)
                         }
-                        val params = Arguments.createMap().apply {
-                            putString("requestID", requestID)
-                        }
-                        emitOnAuthRequest(params)
-                    }
+                    } ?: throw TimeoutException("Authentication request timed out")
                 },
                 clientID = clientID,
                 platform = platform,
@@ -1362,7 +1365,7 @@ class SynchroModule(reactContext: ReactApplicationContext) :
                 put("pk", jsonObjectToJsonObject(result.pk))
                 put("status", mutationStatusWireValue(result.status))
                 put("code", mutationRejectionCodeWireValue(result.code))
-                put("message", result.message ?: JSONObject.NULL)
+                put("message", result.message)
                 put("serverRow", result.serverRow?.let { jsonObjectToJsonObject(it) } ?: JSONObject.NULL)
                 put("serverVersion", result.serverVersion ?: JSONObject.NULL)
             }

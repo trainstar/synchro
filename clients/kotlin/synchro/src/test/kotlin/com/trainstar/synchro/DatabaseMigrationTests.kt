@@ -9,7 +9,6 @@ import com.trainstar.synchro.inspection.SynchroInspection
 import java.util.UUID
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.mockwebserver.MockResponse
@@ -37,7 +36,7 @@ class DatabaseMigrationTests {
         val path = context.getDatabasePath("synchro_mutation_ledger_${UUID.randomUUID()}.sqlite").absolutePath
         val batchID = "00000000-0000-4000-8000-000000000001"
         val mutationID = "00000000-0000-4000-8000-000000000002"
-        val requestJSON = Json { encodeDefaults = true }.encodeToString(
+        val requestJSON = testJsonWithDefaults.encodeToString(
             PushRequest(
                 clientID = "device-1",
                 clientGeneration = 1,

@@ -9,7 +9,7 @@ buildscript {
     }
     repositories {
         mavenLocal()
-        maven { url("$rootDir/../node_modules/detox/Detox-android") }
+        maven { url = "$rootDir/../node_modules/detox/Detox-android" }
         google()
         mavenCentral()
     }
@@ -30,7 +30,7 @@ allprojects {
             forRepository { mavenLocal() }
             filter { includeGroup("fit.trainstar") }
         }
-        maven { url("$rootDir/../node_modules/detox/Detox-android") }
+        maven { url = "$rootDir/../node_modules/detox/Detox-android" }
         google()
         mavenCentral()
     }

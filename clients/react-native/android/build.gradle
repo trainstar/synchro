@@ -37,7 +37,7 @@ def defaultSynchroVersion = "0.4.0-rc.5"
 def resolvedSynchroVersion = findProperty("synchroVersion")?.toString() ?: defaultSynchroVersion
 
 android {
-  namespace "com.trainstar.synchro.rn"
+  namespace = "com.trainstar.synchro.rn"
 
   compileSdkVersion getExtOrDefault("compileSdkVersion")
 
@@ -54,7 +54,7 @@ android {
   }
 
   buildFeatures {
-    buildConfig true
+    buildConfig = true
   }
 
   buildTypes {
@@ -70,7 +70,7 @@ android {
   compileOptions {
     sourceCompatibility JavaVersion.VERSION_1_8
     targetCompatibility JavaVersion.VERSION_1_8
-    coreLibraryDesugaringEnabled true
+    coreLibraryDesugaringEnabled = true
   }
 }
 

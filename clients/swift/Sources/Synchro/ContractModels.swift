@@ -1099,6 +1099,10 @@ public struct PullResponse: Codable, Sendable, Equatable {
 
     public func validate() throws {
         try scopeUpdates.validate()
+        let rebuilding = Set(rebuild)
+        guard changes.allSatisfy({ !rebuilding.contains($0.scope) }) else {
+            throw ContractViolation.invalidPullScope("rebuild scope received an incremental change")
+        }
         for change in changes {
             switch change.op {
             case .upsert, .delete:
@@ -1112,6 +1116,14 @@ public struct PullResponse: Codable, Sendable, Equatable {
         }
         if !hasMore && checksums == nil {
             throw ContractViolation.finalPullChecksumsMissing
+        }
+        if let checksums {
+            for checksum in checksums.values {
+                try checksum.validate()
+            }
+            guard Set(scopeCursors.keys) == Set(checksums.keys).subtracting(rebuilding) else {
+                throw ContractViolation.invalidPullScope("terminal cursors do not match incremental scopes")
+            }
         }
     }
 
@@ -1225,7 +1237,7 @@ public struct RebuildResponse: Codable, Sendable, Equatable {
     }
 
     public func isFinalPage() -> Bool {
-        !hasMore && finalScopeCursor != nil
+        !hasMore && finalScopeCursor?.isEmpty == false
     }
 
     public func validate() throws {
@@ -1233,7 +1245,7 @@ public struct RebuildResponse: Codable, Sendable, Equatable {
             throw ContractViolation.invalidRebuildScope(expected: "nonempty", received: scope)
         }
         if hasMore {
-            if cursor == nil {
+            guard let cursor, !cursor.isEmpty else {
                 throw ContractViolation.partialRebuildCursorMissing
             }
             if finalScopeCursor != nil {
@@ -1246,7 +1258,7 @@ public struct RebuildResponse: Codable, Sendable, Equatable {
             if cursor != nil {
                 throw ContractViolation.finalRebuildHasCursor
             }
-            if finalScopeCursor == nil {
+            guard let finalScopeCursor, !finalScopeCursor.isEmpty else {
                 throw ContractViolation.finalRebuildCursorMissing
             }
             if checksum == nil {

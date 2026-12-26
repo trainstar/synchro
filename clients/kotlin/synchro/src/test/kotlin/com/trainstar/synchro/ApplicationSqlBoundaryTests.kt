@@ -102,6 +102,33 @@ class ApplicationSqlBoundaryTests {
     }
 
     @Test
+    fun preservedViewTriggerDoesNotPreventCapturedTableWrites() {
+        val name = databaseName()
+        createSyncedDatabase(name) { database ->
+            database.execute("CREATE VIEW order_addresses AS SELECT id, ship_address FROM orders")
+            database.execute(
+                """
+                CREATE TRIGGER update_address INSTEAD OF UPDATE ON order_addresses
+                BEGIN
+                    UPDATE orders SET ship_address = NEW.ship_address WHERE id = OLD.id;
+                END
+                """.trimIndent(),
+            )
+        }
+        val db = SynchroDatabase.open(context, name)
+        try {
+            db.applicationExecute("INSERT INTO orders (id, user_id, updated_at) VALUES ('o1', 'u1', '2026-01-01T00:00:00.000000Z')")
+            assertEquals("o1", db.queryOne("SELECT record_id FROM _synchro_pending_changes")?.get("record_id"))
+            assertThrows(IllegalArgumentException::class.java) {
+                db.applicationExecute("UPDATE order_addresses SET ship_address = 'blocked'")
+            }
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun applicationWritesRejectViewsAndTamperedCaptureTriggers() {
         val viewDBName = databaseName()
         createSyncedDatabase(viewDBName) { database ->

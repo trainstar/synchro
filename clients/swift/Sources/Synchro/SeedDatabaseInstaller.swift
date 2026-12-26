@@ -101,6 +101,7 @@ private enum SeedDatabaseValidator {
         "synchro_v18_key_only_insert_capture",
         "synchro_v19_blocked_mutation_resolution",
         "synchro_v20_integrity_verification_and_retry",
+        "synchro_v21_primary_key_storage_validation",
     ]
 
     private static let emptyWorkTables = [

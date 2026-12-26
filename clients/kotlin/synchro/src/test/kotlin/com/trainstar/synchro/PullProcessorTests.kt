@@ -176,10 +176,10 @@ class PullProcessorTests {
     }
 
     private fun rebuildRequestJSON(request: RebuildRequest): String =
-        Json { encodeDefaults = true }.encodeToString(request)
+        testJsonWithDefaults.encodeToString(request)
 
     private fun rebuildResponseJSON(response: RebuildResponse): String =
-        Json { encodeDefaults = true }.encodeToString(response)
+        testJsonWithDefaults.encodeToString(response)
 
     private fun scopeChecksum(
         scopeID: String,
@@ -1962,7 +1962,7 @@ class PullProcessorTests {
         val generation = db.readTransaction { SynchroMeta.getScope(it, scopeID)!!.generation }
         val storageVersion = db.query("PRAGMA user_version")
         assertEquals("", db.readTransaction { SynchroMeta.getScope(it, scopeID)!!.localChecksum })
-        val staleServerChecksum = Json.encodeToString(scopeChecksum(scopeID, listOf(recordID to previous.rowChecksum!!)))
+        val staleServerChecksum = Json.encodeToString(scopeChecksum(scopeID, listOf(recordID to previous.rowChecksum)))
         db.writeTransaction {
             SynchroMeta.upsertScope(it, scopeID, "target-cursor", staleServerChecksum, localChecksum = "")
         }
@@ -2008,7 +2008,7 @@ class PullProcessorTests {
         val request = RebuildRequest("test-client", attempt.clientGeneration, SchemaRef(2, targetHash), scopeID, attempt.rebuildID, attempt.cursor, attempt.pageLimit)
         val response = RebuildResponse(
             scope = scopeID,
-            records = listOf(RebuildRecord(localTestTable.tableID, historical.pk, historical.serverRow!!, targetDigest.checksum, historical.serverVersion)),
+            records = listOf(RebuildRecord(localTestTable.tableID, historical.pk, historical.serverRow, targetDigest.checksum, historical.serverVersion)),
             cursor = null, hasMore = false, finalScopeCursor = "verified-target-final", checksum = targetChecksum,
         )
         pullProcessor.applyScopeRebuildPage(attempt, request, rebuildRequestJSON(request), response, rebuildResponseJSON(response), listOf(localTestTable))
@@ -2131,7 +2131,7 @@ class PullProcessorTests {
         db.writeSyncLockedTransaction { conn ->
             val verified = scopeChecksum(scopeID, listOf(recordID to canonical.rowChecksum!!))
             SynchroMeta.upsertScope(conn, scopeID, "verified-cursor", Json.encodeToString(verified), 7, Json.encodeToString(verified))
-            SynchroMeta.upsertScopeRow(conn, scopeID, "orders", recordID, canonical.rowChecksum!!.digest, 7)
+            SynchroMeta.upsertScopeRow(conn, scopeID, "orders", recordID, canonical.rowChecksum.digest, 7)
             conn.execSQL(
                 "UPDATE orders SET ship_address = ? WHERE id = ?",
                 arrayOf("corrupt value", recordID),
@@ -2170,7 +2170,7 @@ class PullProcessorTests {
             processor.applyScopeChanges(
                 changes = emptyList(), syncedTables = listOf(localTestTable),
                 scopeCursors = mapOf(scopeID to "must-not-advance"),
-                checksums = mapOf(scopeID to scopeChecksum(scopeID, listOf(recordID to canonical.rowChecksum!!))),
+                checksums = mapOf(scopeID to scopeChecksum(scopeID, listOf(recordID to canonical.rowChecksum))),
                 schemaHash = PROTOCOL_TEST_SCHEMA_HASH,
             )
         }

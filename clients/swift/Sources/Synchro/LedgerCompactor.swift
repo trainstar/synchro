@@ -148,7 +148,7 @@ enum LedgerCompactor {
                         sql: "SELECT COUNT(*) FROM _synchro_pending_changes WHERE atomic_group_id = ?",
                         arguments: [groupID]
                     ) ?? 0
-                    guard totalMembers > 0, totalMembers <= maxMutations else {
+                    guard totalMembers > 0, totalMembers <= PushProcessor.maxAtomicGroupMutations else {
                         continue
                     }
                     let groupEligible: [CandidateRow] = try Row.fetchAll(
@@ -281,7 +281,8 @@ enum LedgerCompactor {
                         if let groupID = row.atomicGroupID {
                             guard trimmedGroups.insert(groupID).inserted else { continue }
                             let members = eligibleGroupMembers[groupID] ?? []
-                            if !members.isEmpty, trimmed.count + members.count <= maxMutations {
+                            // The first complete group may consume the run on its own.
+                            if trimmed.isEmpty || trimmed.count + members.count <= maxMutations {
                                 for member in members {
                                     trimmed.insert(member.mutationID)
                                 }

@@ -426,6 +426,50 @@ final class ContractTests: XCTestCase {
         ))
     }
 
+    func testTerminalPullValidatesIncrementalAndRebuildingScopesTogether() throws {
+        let scopes: Set<String> = ["a", "b"]
+        let checksum = ChecksumObject(
+            algorithm: "sha256", version: 1, encoding: "hex", digest: String(repeating: "0", count: 64)
+        )
+        let page = PullResponse(
+            changes: [],
+            scopeSetVersion: 1,
+            scopeCursors: ["a": "next"],
+            scopeUpdates: ScopeAssignmentDelta(add: [], remove: []),
+            rebuild: ["b"],
+            hasMore: false,
+            checksums: ["a": checksum, "b": checksum]
+        )
+        try page.validate(activeScopes: scopes)
+
+        var overlapping = page
+        overlapping.changes = [ChangeRecord(
+            scope: "b", table: "items", op: .delete, pk: ["id": AnyCodable("row")],
+            row: nil, rowChecksum: nil, serverVersion: "v1"
+        )]
+        XCTAssertThrowsError(try overlapping.validate(activeScopes: scopes))
+
+        var incomplete = page
+        incomplete.scopeCursors = [:]
+        XCTAssertThrowsError(try incomplete.validate(activeScopes: scopes))
+
+        var malformed = page
+        malformed.checksums?["b"]?.digest = "bad"
+        XCTAssertThrowsError(try malformed.validate(activeScopes: scopes))
+    }
+
+    func testRebuildRejectsEmptyContinuationAndFinalCursors() {
+        let partial = RebuildResponse(
+            scope: "a", records: [], cursor: "", hasMore: true, finalScopeCursor: nil, checksum: nil
+        )
+        let finalPage = RebuildResponse(
+            scope: "a", records: [], cursor: nil, hasMore: false, finalScopeCursor: "",
+            checksum: protocolEmptyScopeChecksum(scopeID: "a")
+        )
+        XCTAssertThrowsError(try partial.validate())
+        XCTAssertThrowsError(try finalPage.validate())
+    }
+
     func testPullScopeSetVersionMatchesAssignmentDelta() throws {
         let scopeID = "scope-a"
         let checksum = ChecksumObject(

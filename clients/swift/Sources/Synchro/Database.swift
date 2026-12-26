@@ -1122,6 +1122,9 @@ final class SynchroDatabase: @unchecked Sendable {
                     """)
             }
         }
+        migrator.registerMigration("synchro_v21_primary_key_storage_validation") { db in
+            try Self.regenerateCaptureTriggers(db)
+        }
         try migrator.migrate(dbPool)
     }
 

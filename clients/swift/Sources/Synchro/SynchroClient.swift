@@ -978,6 +978,8 @@ public final class SynchroClient: @unchecked Sendable {
         try await syncEngine.enterForeground()
     }
 
+    /// Acknowledges a blocking failure after remediation and retries with the stored queue.
+    /// Failures requiring a schema reset must use resetSchemaAndStart().
     public func retryAfterError() async throws {
         try await syncEngine.retryAfterError()
     }

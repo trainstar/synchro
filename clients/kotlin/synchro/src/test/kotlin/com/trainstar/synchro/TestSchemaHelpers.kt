@@ -1,6 +1,9 @@
 package com.trainstar.synchro
 
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
+
+internal val testJsonWithDefaults = Json { encodeDefaults = true }
 
 internal const val RETRYABLE_429_ERROR_JSON =
     "{\"error\":{\"code\":\"retry_later\",\"message\":\"retry later\",\"retryable\":true}}"

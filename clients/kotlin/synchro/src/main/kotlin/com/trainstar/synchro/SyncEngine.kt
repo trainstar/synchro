@@ -9,7 +9,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -93,7 +93,7 @@ internal class SyncEngine(
     private var connectionReady: Boolean = false
     private val clientID: String get() = config.clientID
     private val retryJSON = Json { ignoreUnknownKeys = false }
-    private val started = AtomicReference(false)
+    private val started = AtomicBoolean(false)
     private val cycleMutex = Mutex()
     internal var retryTiming: RetryTiming = SystemRetryTiming
     private val lifecycleLock = Any()
@@ -572,7 +572,7 @@ internal class SyncEngine(
             } catch (e: RetryableError) {
                 pendingBackoff = e.persistedBackoff ?: DurableBackoffStore.load(database)
             } catch (_: Exception) {
-                Unit
+                // The cycle already published the blocking failure.
             }
         }
     }
@@ -737,8 +737,8 @@ internal class SyncEngine(
                 }
                 awaitBackoffDeadline(backoff)
                 val active = revalidateBackoffAfterSleep(backoff)
-                if (active?.resumeState == RetryOperation.CONNECTING) {
-                    connected = false
+                // A reconnect during the initial cycle must still replace the rejected binding.
+                if (!connected && active?.resumeState == RetryOperation.CONNECTING) {
                     replayConnectBackoff = active
                 } else if (active != null) {
                     replayCycleBackoff = active
@@ -892,6 +892,7 @@ internal class SyncEngine(
                 installConnectResponse(
                     execution.response,
                     execution.requestJSON,
+                    requireBindingChange = true,
                     schemaReset = execution.schemaReset,
                     serverCapabilities = execution.serverCapabilities,
                 )
@@ -1087,6 +1088,7 @@ internal class SyncEngine(
         installConnectResponse(
             connectExecution.response,
             connectExecution.requestJSON,
+            requireBindingChange = true,
             obsoleteBackoff = obsoleteBackoff,
             schemaReset = connectExecution.schemaReset,
             serverCapabilities = connectExecution.serverCapabilities,
@@ -1522,8 +1524,15 @@ internal class SyncEngine(
         obsoleteBackoff: DurableBackoffRecord? = null,
         schemaReset: Boolean = false,
         serverCapabilities: Set<String>? = null,
+        requireBindingChange: Boolean = false,
     ) {
+        val renewing = connectionReady
         val connectSchema = resolveConnectSchema(response, resolvedRequestJSON, serverCapabilities)
+        if (requireBindingChange && response.clientGeneration == clientGeneration &&
+            connectSchema.second.first == schemaVersion && connectSchema.second.second == schemaHash
+        ) {
+            throw SynchroError.InvalidResponse("connect did not change the rejected request binding")
+        }
         if (schemaReset) validateSchemaResetResponse(response)
         val lifecycleManaged = synchronized(lifecycleLock) {
             started.get()
@@ -1614,11 +1623,24 @@ internal class SyncEngine(
         syncedTables = connectSchema.first
         schemaVersion = connectSchema.second.first
         schemaHash = connectSchema.second.second
-        clientGeneration = response.clientGeneration
-        connectionReady = true
+        val staleStream = synchronized(lifecycleLock) {
+            // The pull can renew the binding before the old stream reports expiry.
+            val stale = liveEventsClient.takeIf { clientGeneration != response.clientGeneration }
+            if (stale != null) {
+                liveEventsClient = null
+                liveStreamConnected = false
+            }
+            clientGeneration = response.clientGeneration
+            connectionReady = true
+            stale
+        }
+        staleStream?.stopAsync()
         schemaEvent?.let { fireEvent(SyncEvent.SchemaApplied(it)) }
         schemaManager.completeMigrationIfReady(authoritativeAssignmentsInstalled = true)
-        if (lifecycleManaged) transitionTo(SyncStatus.Ready)
+        if (lifecycleManaged) {
+            transitionTo(SyncStatus.Ready)
+            if (renewing) maybeStartLiveEvents()
+        }
     }
 
     /** A reset rebuilds every retained assignment and never reuses a cursor. */
@@ -2082,11 +2104,12 @@ internal class SyncEngine(
     }
 
     private inline fun insideCallback(callback: () -> Unit) {
-        callbackDepth.set(callbackDepth.get() + 1)
+        val depth = checkNotNull(callbackDepth.get())
+        callbackDepth.set(depth + 1)
         try {
             callback()
         } finally {
-            callbackDepth.set(callbackDepth.get() - 1)
+            callbackDepth.set(depth)
         }
     }
 

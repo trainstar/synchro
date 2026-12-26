@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
@@ -338,6 +339,42 @@ class ContractTests {
     }
 
     @Test
+    fun terminalPullValidatesIncrementalAndRebuildingScopesTogether() {
+        val scopes = setOf("a", "b")
+        val checksum = ChecksumObject("sha256", 1, "hex", "0".repeat(64))
+        val page = PullResponse(
+            changes = emptyList(),
+            scopeSetVersion = 1,
+            scopeCursors = mapOf("a" to "next"),
+            scopeUpdates = ScopeAssignmentDelta(emptyList(), emptyList()),
+            rebuild = listOf("b"),
+            hasMore = false,
+            checksums = mapOf("a" to checksum, "b" to checksum),
+        )
+        page.validate(scopes)
+        val change = ChangeRecord(
+            scope = "b", table = "items", op = Operation.DELETE,
+            pk = buildJsonObject { put("id", "row") }, serverVersion = "v1",
+        )
+        assertThrows(ContractException::class.java) { page.copy(changes = listOf(change)).validate(scopes) }
+        assertThrows(ContractException::class.java) { page.copy(scopeCursors = emptyMap()).validate(scopes) }
+        assertThrows(ContractException::class.java) {
+            page.copy(checksums = mapOf("a" to checksum, "b" to checksum.copy(digest = "bad"))).validate(scopes)
+        }
+    }
+
+    @Test
+    fun rebuildRejectsEmptyContinuationAndFinalCursors() {
+        val partial = RebuildResponse("a", emptyList(), cursor = "", hasMore = true)
+        val finalPage = RebuildResponse(
+            "a", emptyList(), hasMore = false, finalScopeCursor = "",
+            checksum = ChecksumObject("sha256", 1, "hex", "0".repeat(64)),
+        )
+        assertThrows(ContractException::class.java) { partial.validate() }
+        assertThrows(ContractException::class.java) { finalPage.validate() }
+    }
+
+    @Test
     fun testPullScopeSetVersionMatchesAssignmentDelta() {
         val scopeID = "scope-a"
         val checksum = ChecksumObject("sha256", 1, "hex", "0".repeat(64))
@@ -646,6 +683,7 @@ class ContractTests {
     }
 
     @Test
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     fun atomicFlagIsTheOnlyEncodedDifferenceFromANonAtomicRequest() {
         val wire = Json {
             encodeDefaults = true
@@ -727,7 +765,7 @@ class ContractTests {
             if (Files.exists(candidate)) {
                 return candidate
             }
-            current = current!!.parent
+            current = current.parent
         }
         error("fixture not found: $relativePath from ${Paths.get("").toAbsolutePath()}")
     }
