@@ -192,11 +192,17 @@
         )
         .unwrap()
         .expect("reevaluation projection batch inputs");
-        let mut projections = projections
-            .0
-            .as_array()
-            .expect("projection input array")
-            .clone();
+        let mut projections = projections.0.as_array().unwrap().iter().map(|p| {
+            crate::bgworker::ReevaluationProjection {
+                event_ordinal: p["event_ordinal"].as_i64().unwrap(),
+                relation_id: p["relation_id"].as_str().unwrap().to_owned(),
+                registry_generation: p["registry_generation"].as_i64().unwrap(),
+                record_id: p["record_id"].as_str().unwrap().to_owned(),
+                row_version: p["row_version"].as_str().unwrap().to_owned(),
+                checksum: synchro_core::checksum::Sha256Digest::from_lower_hex(p["checksum_hex"].as_str().unwrap()).unwrap(),
+                deleted: p["deleted"].as_bool().unwrap(),
+            }
+        }).collect::<Vec<_>>();
         let stream_generation: String = Spi::get_one(
             "SELECT stream_generation FROM sync_runtime_state WHERE singleton",
         )
@@ -204,17 +210,15 @@
         .expect("stream generation");
 
         Spi::connect_mut(|client| {
-            for (field, value) in [
-                ("registry_generation", json!(-1)),
-                (
-                    "row_version",
-                    json!("ffffffff-ffff-4fff-8fff-ffffffffffff"),
-                ),
-                ("checksum_hex", json!("f".repeat(64))),
-                ("deleted", json!(true)),
-            ] {
+            let corruptions: [fn(&mut crate::bgworker::ReevaluationProjection); 4] = [
+                |p| p.registry_generation = -1,
+                |p| p.row_version = "ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+                |p| p.checksum = synchro_core::checksum::Sha256Digest::from_bytes([255; 32]),
+                |p| p.deleted = true,
+            ];
+            for corrupt in corruptions {
                 let mut invalid = projections[..2].to_vec();
-                invalid[1][field] = value;
+                corrupt(&mut invalid[1]);
                 assert!(crate::bgworker::persist_reevaluation_projection_batch(
                     client,
                     &stream_generation,
@@ -986,6 +990,289 @@
             truncates: Vec::new(),
             messages,
         }
+    }
+
+    fn independent_wal_sources(sizes: &[u32]) -> Vec<WalTransaction> {
+        setup_test_tables();
+        bind_test_wal_progress();
+        let registration = Spi::connect(crate::registry::load_registry_from_client)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.table_name == "test_orders")
+            .unwrap();
+        let mut start = 1;
+        let mut sources = Vec::new();
+        for (index, &size) in (1u32..).zip(sizes) {
+            let mut tx = wal_counting_transaction(
+                &registration, u64::from(index) * 0x100, start, size,
+            );
+            // Give the simulated source commits distinct, matching full fence XIDs.
+            tx.xid += index;
+            tx.commit_timestamp = i64::from(index) * 1000;
+            let first = format!("32000000-0000-4000-8000-{start:012x}");
+            start += size;
+            let end = format!("32000000-0000-4000-8000-{start:012x}");
+            Spi::run_with_args(
+                "UPDATE synchro.sync_write_fences SET transaction_xid = $1::xid8
+                 WHERE fence_id >= $2::uuid AND fence_id < $3::uuid",
+                &[tx.xid.to_string().as_str().into(), first.as_str().into(), end.as_str().into()],
+            ).unwrap();
+            sources.push(tx);
+        }
+        sources
+    }
+
+    // Change an unrelated relation after writing the ledger. Sequence advances
+    // survive rollback, so the trigger can invalidate just the first attempt.
+    fn invalidate_wal_windows(attempts: usize) {
+        Spi::run(&format!(
+            "CREATE TEMP TABLE catalog_probe (id int);
+             CREATE TEMP SEQUENCE catalog_attempt;
+             CREATE FUNCTION pg_temp.invalidate_window() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('pg_temp.catalog_attempt') <= {attempts} THEN
+                     ALTER TABLE pg_temp.catalog_probe ADD COLUMN extra int;
+                 END IF;
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER invalidate_window AFTER INSERT ON synchro.sync_wal_transactions
+             FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.invalidate_window()"
+        )).unwrap();
+    }
+
+    #[pg_test]
+    fn wal_singletons_revalidate_ddl_and_metadata_changes() {
+        let sources = independent_wal_sources(&[1; 5]);
+        let materialize = |index| {
+            let (result, queries) = query_counts::measure(0, || {
+                crate::bgworker::materialize_batch_for_test(&sources[index..=index])
+            });
+            result.unwrap();
+            queries
+        };
+        let cold = materialize(0);
+        let warm = materialize(1);
+        assert!(warm < cold);
+        Spi::run("CREATE TEMP TABLE unrelated_catalog_change (id integer)").unwrap();
+        assert!(materialize(2) > warm);
+        assert_eq!(materialize(3), warm);
+        Spi::run("UPDATE synchro.sync_membership_limits SET max_scope_fanout = max_scope_fanout + 1").unwrap();
+        assert!(materialize(4) > warm);
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_changelog").unwrap(), Some(5));
+    }
+
+    #[pg_test]
+    fn wal_singleton_rejects_revoked_access_after_a_warm_batch() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        crate::bgworker::materialize_batch_for_test(&sources[..2]).unwrap();
+        Spi::run("REVOKE SELECT ON test_orders FROM synchro_owner").unwrap();
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources[2..]), (1, vec![], Some(0x300)));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/201' AND (SELECT count(*) FROM synchro.sync_changelog) = 2
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_batch_retries_one_invalidated_window_atomically() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        invalidate_wal_windows(1);
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (2, vec![3], None));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/301' AND acknowledged_end_lsn IS NULL
+                 AND (SELECT count(*) FROM synchro.sync_wal_transactions WHERE replay_count = 0) = 3
+                 AND (SELECT count(*) FROM synchro.sync_changelog) = 3
+                 AND (SELECT count(*) FROM synchro.sync_write_fences WHERE coverage = 'materialized') = 3
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_batch_repeated_invalidation_falls_back_in_order() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        invalidate_wal_windows(2);
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (2, vec![1, 2, 3], None));
+    }
+
+    #[pg_test]
+    fn wal_batch_live_drift_stops_at_first_source_without_window_retry() {
+        let sources = independent_wal_sources(&[1, 1, 1]);
+        Spi::run("ALTER TABLE test_orders DISABLE TRIGGER USER").unwrap();
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (1, vec![], Some(0x100)));
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_wal_transactions").unwrap(), Some(0));
+    }
+
+    #[pg_test]
+    fn wal_late_projection_failure_rolls_back_all_chunks() {
+        let mut sources = independent_wal_sources(&[501]);
+        sources[0].events[500].after.as_mut().unwrap().remove("amount");
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (0, vec![], Some(0x100)));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/1' AND materialized_end_lsn IS NULL
+                 AND NOT EXISTS (SELECT FROM synchro.sync_wal_transactions)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_wal_events)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_captured_rows)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_captured_projections)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_changelog)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_bucket_edges)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_write_fences WHERE coverage <> 'pending')
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_chunks_share_current_rows_and_preserve_each_image() {
+        let mut sources = independent_wal_sources(&[503]);
+        let tx = &mut sources[0];
+        let large_title = "quoted \"text\"".repeat(1024);
+        tx.events[0].after.as_mut().unwrap().insert(
+            "title".into(), TupleValue::Text(large_title.clone().into_bytes()),
+        );
+        // Follow the first page's inserts with two updates of one key and
+        // a physical delete of another. Preserve unchanged TOAST across both updates.
+        for (index, original, operation) in [(500, 0, "update"), (501, 0, "update"), (502, 1, "delete")] {
+            let before = tx.events[original].after.clone().unwrap();
+            let event = &mut tx.events[index];
+            event.before = Some(before.clone());
+            let id = format!("31000000-0000-4000-8000-{:012x}", original + 1);
+            let mut fence: Value = serde_json::from_slice(&tx.messages[index].content).unwrap();
+            fence["operation"] = json!(operation);
+            fence["old_record_id"] = json!(id);
+            if operation == "delete" {
+                event.operation = ChangeOperation::Delete;
+                event.after = None;
+                fence["new_record_id"] = Value::Null;
+            } else {
+                event.operation = ChangeOperation::Update;
+                let mut after = before;
+                after.insert("title".into(), TupleValue::Unchanged);
+                after.insert("user_id".into(), TupleValue::Text(format!("u{index}").into_bytes()));
+                event.after = Some(after);
+                fence["new_record_id"] = json!(id);
+            }
+            Spi::run_with_args(
+                "UPDATE synchro.sync_write_fences SET operation = $2, old_record_id = $3,
+                     new_record_id = CASE WHEN $2 = 'delete' THEN NULL ELSE $3 END
+                 WHERE fence_id = $1::uuid",
+                &[fence["fence_id"].as_str().unwrap().into(), operation.into(), id.as_str().into()],
+            ).unwrap();
+            tx.messages[index].content = serde_json::to_vec(&fence).unwrap();
+        }
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (0, vec![1], None));
+        assert_eq!(Spi::get_one_with_args::<bool>(
+            "SELECT (SELECT count(*) FROM synchro.sync_captured_rows) = 499
+                AND (SELECT count(*) FROM synchro.sync_captured_projections) = 505
+                AND (SELECT count(*) FROM synchro.sync_write_fences WHERE coverage = 'materialized') = 503
+                AND NOT EXISTS (SELECT FROM synchro.sync_captured_rows WHERE record_id = '31000000-0000-4000-8000-000000000002')
+                AND (SELECT count(*) FROM (VALUES (0,500), (500,501), (1,502)) AS pair(prev,following)
+                     JOIN synchro.sync_captured_projections a ON a.event_ordinal = pair.prev AND a.image_kind = 'after'
+                     JOIN synchro.sync_captured_projections b ON b.event_ordinal = pair.following AND b.image_kind = 'before'
+                     WHERE (a.record_id,a.row_version,a.row_data,a.checksum) = (b.record_id,b.row_version,b.row_data,b.checksum)) = 3
+                AND EXISTS (
+                    SELECT FROM synchro.sync_captured_rows c
+                    JOIN synchro.sync_bucket_edges e USING (relation_id,record_id,row_version,checksum)
+                    JOIN synchro.sync_registry_fields f USING (registry_generation,relation_id)
+                    WHERE c.source_event_ordinal = 501 AND e.bucket_id = 'user:u501'
+                      AND f.physical_column = 'title' AND c.row_data ->> f.field_id::text = $1
+                )",
+            &[large_title.as_str().into()],
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_batch_preserves_event_and_effect_ordinals_per_source() {
+        let sources = independent_wal_sources(&[2, 1, 3]);
+        crate::bgworker::materialize_batch_for_test(&sources).unwrap();
+        assert_eq!(Spi::get_one::<i64>(
+            "SELECT count(*) FROM (VALUES ('0/100'::pg_lsn, 2), ('0/200', 1), ('0/300', 3))
+                 AS expected(commit_lsn, n)
+             JOIN synchro.sync_wal_transactions tx USING (commit_lsn)
+             CROSS JOIN LATERAL generate_series(0, expected.n - 1) AS ordinal(i)
+             JOIN synchro.sync_changelog effect
+               ON effect.commit_lsn = tx.commit_lsn AND effect.event_ordinal = ordinal.i
+             JOIN synchro.sync_write_fences fence
+               ON fence.commit_lsn = tx.commit_lsn AND fence.event_ordinal = ordinal.i
+             WHERE tx.event_count = expected.n AND tx.effect_count = expected.n
+               AND effect.record_id = fence.new_record_id AND effect.row_version = fence.row_version
+               AND effect.effect_ordinal = 0 AND fence.dml_ordinal = ordinal.i + 1"
+        ).unwrap(), Some(6));
+    }
+
+    #[pg_test]
+    fn wal_batch_rejects_fence_bound_to_another_source_xid() {
+        let mut sources = independent_wal_sources(&[1, 1, 1]);
+        sources[1].xid = sources[0].xid;
+        let (attempts, committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert_eq!(attempts, 1);
+        assert_eq!(committed, [1]);
+        assert_eq!(poison, Some(0x200));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/101' AND acknowledged_end_lsn IS NULL
+                 AND (SELECT count(*) FROM synchro.sync_wal_transactions) = 1
+                 AND (SELECT count(*) FROM synchro.sync_changelog) = 1
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_batch_preserves_source_identities_and_coalesces_scopes() {
+        let sources = independent_wal_sources(&[1; 12]);
+        let (result, queries) = query_counts::measure(0, || {
+            crate::bgworker::materialize_batch_for_test(&sources)
+        });
+        let payloads = result.expect("materialize independent source transactions");
+        assert!(queries > 0 && queries <= 45 + 2 * sources.len(), "batch used {queries} queries");
+        assert_eq!(payloads.len(), 1);
+        let payload: Value = serde_json::from_str(&payloads[0]).unwrap();
+        let secret = Spi::get_one::<String>("SELECT cursor_secret FROM synchro.sync_runtime_state").unwrap().unwrap();
+        assert_eq!(payload, json!({"v":1,"keys":[crate::wakeup::compute_routing_key(&secret, "user:u1")]}));
+        let matched = Spi::get_one::<i64>(
+            "SELECT count(*) FROM synchro.sync_wal_transactions tx
+             JOIN synchro.sync_wal_events event USING (stream_generation, commit_lsn)
+             JOIN synchro.sync_write_fences fence USING (stream_generation, commit_lsn, event_ordinal, fence_id)
+             JOIN synchro.sync_captured_projections history USING (stream_generation, commit_lsn, event_ordinal)
+             JOIN synchro.sync_changelog effect USING (stream_generation, commit_lsn, event_ordinal, record_id)
+             JOIN synchro.sync_captured_rows current_row ON current_row.source_commit_lsn = tx.commit_lsn
+               AND current_row.record_id = history.record_id
+             JOIN synchro.sync_bucket_edges edge ON edge.record_id = history.record_id
+             WHERE tx.event_count = 1 AND tx.effect_count = 1 AND tx.replay_count = 0
+               AND tx.source_xid::text = fence.transaction_xid::text
+               AND tx.end_lsn = tx.commit_lsn + 1 AND fence.coverage = 'materialized'
+               AND fence.new_record_id = history.record_id AND fence.row_version = effect.row_version
+               AND history.checksum = current_row.checksum AND history.checksum = edge.checksum
+               AND event.event_ordinal = 0 AND effect.effect_ordinal = 0 AND effect.bucket_id = 'user:u1'"
+        ).unwrap();
+        assert_eq!(matched, Some(12));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/C01' AND materialized_commit_lsn = '0/C00'
+                AND materialized_end_lsn = '0/C01' AND acknowledged_end_lsn IS NULL
+             FROM synchro.sync_wal_progress").unwrap(), Some(true));
+        assert!(crate::bgworker::materialize_batch_for_test(&sources).is_err());
+        Spi::connect_mut(|client| {
+            for source in &sources {
+                crate::bgworker::materialize_transaction_for_test(client, source).unwrap();
+            }
+        });
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_wal_transactions WHERE replay_count = 1").unwrap(), Some(12));
+    }
+
+    #[pg_test]
+    fn wal_batch_rollback_retries_exact_poison_prefix() {
+        let mut sources = independent_wal_sources(&[1; 5]);
+        // Fail during projection conversion, after ledger, event and fence writes.
+        sources[2].events[0].after.as_mut().unwrap().remove("amount");
+        let (attempts, committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert_eq!(attempts, 1);
+        assert_eq!(committed, [1, 2]);
+        assert_eq!(poison, Some(0x300));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/201' AND acknowledged_end_lsn IS NULL
+                 AND (SELECT count(*) FROM synchro.sync_wal_transactions) = 2
+                 AND (SELECT count(*) FROM synchro.sync_wal_events) = 2
+                 AND (SELECT count(*) FROM synchro.sync_captured_rows) = 2
+                 AND (SELECT count(*) FROM synchro.sync_changelog) = 2
+                 AND (SELECT count(*) FROM synchro.sync_write_fences WHERE coverage = 'materialized') = 2
+             FROM synchro.sync_wal_progress").unwrap(), Some(true));
     }
 
     #[pg_test]

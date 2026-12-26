@@ -15,7 +15,11 @@ const jsonCompressionThreshold = 4096
 
 var jsonGzipWriterPool = sync.Pool{
 	New: func() any {
-		return gzip.NewWriter(io.Discard)
+		writer, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return writer
 	},
 }
 

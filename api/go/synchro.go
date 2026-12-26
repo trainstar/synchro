@@ -34,6 +34,20 @@ import (
 	"time"
 )
 
+// Negotiate the optional function once per handler. Only trust an executable
+// bytea function installed by the extension in its fixed schema.
+const rebuildWireProbe = `SELECT EXISTS (
+    SELECT FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass
+        AND d.objid = p.oid AND d.deptype = 'e'
+    JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
+        AND d.refclassid = 'pg_catalog.pg_extension'::regclass
+    WHERE e.extname = 'synchro_pg'
+      AND p.oid = pg_catalog.to_regprocedure('synchro.synchro_rebuild_wire(pg_catalog.text,pg_catalog.jsonb)')
+      AND p.prorettype = 'pg_catalog.bytea'::regtype
+      AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
+)`
+
 const defaultServerCapabilitiesHeader = "atomic_push,connect_attempt_id,empty_column_insert"
 
 var supportedAdapterCapabilities = map[string]struct{}{
@@ -181,6 +195,7 @@ type Config struct {
 type Handler struct {
 	cfg                       Config
 	db                        *sql.DB
+	rebuildWire               bool
 	queryTimeout              time.Duration
 	requestTimeout            time.Duration
 	preparePush               func(context.Context, *sql.Tx) error
@@ -233,7 +248,15 @@ func NewHandler(cfg Config) *Handler {
 		logger = slog.Default()
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	var wire bool
+	if err := cfg.DB.QueryRowContext(ctx, rebuildWireProbe).Scan(&wire); err != nil {
+		logger.WarnContext(ctx, "Could not determine rebuild wire support, using JSONB")
+	}
+
 	return &Handler{
+		rebuildWire:               wire,
 		cfg:                       cfg,
 		db:                        cfg.DB,
 		queryTimeout:              queryTimeout,

@@ -26,13 +26,10 @@ readiness endpoint.
 
 An empty publication, slot, database, or worker login makes the related readiness check fail.
 
-The decoder retains at most 16 MiB and 10,000 pgoutput payload records for one source transaction.
-Each captured row change uses two payload records.
-One record is the row change.
-One record is its `synchro_fence` logical message.
-Other pgoutput messages in the transaction also use payload records.
-Relation metadata is one example.
-Thus, one source transaction can capture at most 5,000 row changes.
+The decoder spills a source transaction to temporary storage when its pgoutput payload exceeds 16 MiB or 10,000 records.
+The transaction limit is 64 MiB or 100,000 payload records, whichever comes first.
+Each encoded spill frame must fit in 32 MiB.
+A poll has a soft 16 MiB target and always finishes the current source transaction before stopping.
 An oversized active-stream transaction becomes blocking poison before materialization or slot acknowledgement.
 Candidate decoding also rejects the transaction.
 Split the source write into smaller transactions to stay below these fixed safety limits.
@@ -41,16 +38,14 @@ A `decode_failed` poison has one of these fixed `failure_detail` values:
 
 - `WAL decoder found a truncated replication message`
 - `WAL decoder rejected a malformed replication message`
-- `WAL source transaction exceeds the decode limit of 16777216 bytes or 10000 payload records`
+- `WAL source transaction exceeds the decode limit of 67108864 bytes or 100000 payload records`
 
 An operator reads the value at `observations.poison` in `synchro_health_detail()`.
 The oversized transaction detail names both limits.
 
-Each change to a registered row counts as two records: the row change and its write fence message. The first change to a relation in a decoding session can add one relation message. An application trigger that writes a registered table adds the records of its own row changes. For example, one transaction that inserts 4,999 rows into one registered table without triggers has 9,999 records and is accepted. A transaction that inserts 5,001 such rows has 10,002 records and becomes poison.
+Each change to a registered row counts as two records: the row change and its write fence message. The first change to a relation in a decoding session can add one relation message. An application trigger that writes a registered table adds the records of its own row changes. For example, one transaction that inserts 49,999 small rows into one registered table without triggers has 99,999 records and is accepted. A transaction that inserts 50,001 such rows has at least 100,002 records and becomes poison.
 
 Recovery of an oversized transaction uses an operator-authorized stream reset. The reset baseline reads the committed source rows, so it includes the rows of the poisoned transaction. Clients then rebuild, and later source writes materialize normally.
-
-The worker reads peeked pgoutput data one message at a time. It preserves each complete valid source transaction when a poll batch reaches its soft 16 MiB target.
 
 ### Replication slot ownership
 
@@ -60,6 +55,11 @@ A slot name, plugin, or database match is not ownership evidence.
 - A bound worker validates and reuses its slot.
 - An unbound worker creates the configured slot only when no slot has that name.
 - An unbound worker never drops or adopts an existing slot with the configured name.
+
+During normal polling, the worker keeps the slot active even while waiting for new WAL.
+The slot's `active_pid` in `pg_replication_slots` identifies the worker.
+The worker releases the slot before waiting for an exclusive reset or maintenance operation.
+Use the supported stream reset procedure and avoid advancing or dropping a bound slot manually.
 
 When a slot with the configured name exists before the first binding, worker startup fails.
 The worker logs `configured replication slot exists without synchro ownership evidence` and leaves that slot unchanged.

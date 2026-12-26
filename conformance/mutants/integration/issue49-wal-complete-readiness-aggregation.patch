@@ -5,8 +5,8 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/health.rs:1321
-+-- synchro-pg/src/health.rs:1322
+--- synchro-pg/src/health.rs:1335
++-- synchro-pg/src/health.rs:1336
  -- synchro_pg::health::synchro_health_detail
  CREATE  FUNCTION "synchro_health_detail"() RETURNS jsonb /* pgrx::datum::json::JsonB */
  STRICT
@@ -14,8 +14,8 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/health.rs:1314
-+-- synchro-pg/src/health.rs:1315
+--- synchro-pg/src/health.rs:1328
++-- synchro-pg/src/health.rs:1329
  -- synchro_pg::health::synchro_readiness
  CREATE  FUNCTION "synchro_readiness"() RETURNS jsonb /* pgrx::datum::json::JsonB */
  STRICT

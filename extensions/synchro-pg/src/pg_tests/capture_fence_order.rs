@@ -790,3 +790,120 @@
 
         assert_eq!(sqlstate, "23514");
     }
+
+    #[pg_test]
+    fn fence_helpers_preserve_three_valued_checks() {
+        // Compare against the original predicates, including UNKNOWN, which
+        // passes a CHECK but differs from TRUE when composed with other tests.
+        let identity = Spi::get_one::<bool>(
+            "SELECT bool_and(synchro.sync_fence_identity_valid_v1(
+                registration_kind, table_id, operation, old_record_id, new_record_id,
+                old_capture_key, new_capture_key
+             ) IS NOT DISTINCT FROM (
+                (registration_kind = 'synced'
+                 AND table_id IS NOT NULL
+                 AND old_capture_key IS NULL
+                 AND new_capture_key IS NULL
+                 AND (operation = 'insert') = (old_record_id IS NULL)
+                 AND (operation = 'delete') = (new_record_id IS NULL))
+                OR
+                (registration_kind = 'capture_dependency'
+                 AND table_id IS NULL
+                 AND old_record_id IS NULL
+                 AND new_record_id IS NULL
+                 AND (operation = 'insert') = (old_capture_key IS NULL)
+                 AND (operation = 'delete') = (new_capture_key IS NULL)
+                 AND (old_capture_key IS NULL OR jsonb_typeof(old_capture_key) = 'object')
+                 AND (new_capture_key IS NULL OR jsonb_typeof(new_capture_key) = 'object'))
+             ))
+             FROM unnest(ARRAY['synced','capture_dependency','other',NULL]) AS registration_kind
+             CROSS JOIN unnest(ARRAY[NULL,gen_random_uuid()]) AS table_id
+             CROSS JOIN unnest(ARRAY['insert','update','delete','other',NULL]) AS operation
+             CROSS JOIN unnest(ARRAY[NULL,'','old']) AS old_record_id
+             CROSS JOIN unnest(ARRAY[NULL,'','new']) AS new_record_id
+             CROSS JOIN unnest(ARRAY[NULL,'{}','null','[]','1']::jsonb[]) AS old_capture_key
+             CROSS JOIN unnest(ARRAY[NULL,'{}','null','[]','1']::jsonb[]) AS new_capture_key"
+        ).unwrap();
+        assert_eq!(identity, Some(true));
+
+        let coverage = Spi::get_one::<bool>(
+            "SELECT bool_and(synchro.sync_fence_coverage_valid_v1(
+                coverage, stream_generation, commit_lsn, event_ordinal, reset_id,
+                reset_slot_name, reset_consistent_point, materialized_at
+             ) IS NOT DISTINCT FROM (
+                (coverage = 'pending'
+                 AND stream_generation IS NULL
+                 AND commit_lsn IS NULL
+                 AND event_ordinal IS NULL
+                 AND materialized_at IS NULL
+                 AND reset_id IS NULL
+                 AND reset_slot_name IS NULL
+                 AND reset_consistent_point IS NULL)
+                OR (coverage = 'materialized'
+                    AND stream_generation IS NOT NULL
+                    AND commit_lsn IS NOT NULL
+                    AND event_ordinal >= 0
+                    AND materialized_at IS NOT NULL
+                    AND reset_id IS NULL
+                    AND reset_slot_name IS NULL
+                    AND reset_consistent_point IS NULL)
+                OR (coverage = 'reset_baseline'
+                    AND stream_generation IS NOT NULL
+                    AND commit_lsn IS NULL
+                    AND event_ordinal IS NULL
+                    AND materialized_at IS NOT NULL
+                    AND reset_id IS NOT NULL
+                    AND reset_slot_name IS NOT NULL
+                    AND reset_consistent_point IS NOT NULL)
+                OR (coverage = 'projection_bootstrap'
+                    AND stream_generation IS NOT NULL
+                    AND commit_lsn IS NOT NULL
+                    AND event_ordinal >= 0
+                    AND materialized_at IS NOT NULL
+                    AND reset_id IS NOT NULL
+                    AND reset_slot_name IS NOT NULL
+                    AND reset_consistent_point IS NOT NULL)
+                OR (coverage = 'projection_bootstrap_baseline'
+                    AND stream_generation IS NOT NULL
+                    AND commit_lsn IS NULL
+                    AND event_ordinal IS NULL
+                    AND materialized_at IS NOT NULL
+                    AND reset_id IS NOT NULL
+                    AND reset_slot_name IS NOT NULL
+                    AND reset_consistent_point IS NOT NULL)
+             ))
+             FROM unnest(ARRAY['pending','materialized','reset_baseline','projection_bootstrap',
+                               'projection_bootstrap_baseline','other',NULL]) AS coverage
+             CROSS JOIN unnest(ARRAY[NULL,'stream']) AS stream_generation
+             CROSS JOIN unnest(ARRAY[NULL,'0/1'::pg_lsn]) AS commit_lsn
+             CROSS JOIN unnest(ARRAY[NULL,-1,0,1]::bigint[]) AS event_ordinal
+             CROSS JOIN unnest(ARRAY[NULL,gen_random_uuid()]) AS reset_id
+             CROSS JOIN unnest(ARRAY[NULL,'slot'::name]) AS reset_slot_name
+             CROSS JOIN unnest(ARRAY[NULL,'0/2'::pg_lsn]) AS reset_consistent_point
+             CROSS JOIN unnest(ARRAY[NULL,now()]) AS materialized_at"
+        ).unwrap();
+        assert_eq!(coverage, Some(true));
+    }
+
+    #[pg_test]
+    fn fence_checks_bind_private_extension_helpers() {
+        let protected = Spi::get_one::<bool>(
+            "SELECT count(*) = 2 AND bool_and(
+                 c.convalidated AND p.provolatile = 'i' AND NOT p.prosecdef AND NOT p.proisstrict
+                 AND p.proconfig = ARRAY['search_path=\"\"']
+                 AND p.proowner = 'synchro_owner'::regrole
+                 AND has_function_privilege('synchro_worker', p.oid, 'EXECUTE')
+                 AND NOT has_function_privilege('synchro_adapter', p.oid, 'EXECUTE')
+             )
+             FROM pg_constraint c
+             JOIN pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.objid = c.oid
+                 AND d.refclassid = 'pg_proc'::regclass
+             JOIN pg_proc p ON p.oid = d.refobjid
+             JOIN pg_depend member ON member.objid = p.oid AND member.classid = 'pg_proc'::regclass
+                 AND member.refclassid = 'pg_extension'::regclass AND member.deptype = 'e'
+             JOIN pg_extension ext ON ext.oid = member.refobjid AND ext.extname = 'synchro_pg'
+             WHERE c.conrelid = 'synchro.sync_write_fences'::regclass
+                 AND p.proname IN ('sync_fence_identity_valid_v1','sync_fence_coverage_valid_v1')"
+        ).unwrap();
+        assert_eq!(protected, Some(true));
+    }

@@ -13,14 +13,14 @@ import (
 	"github.com/trainstar/synchro/conformance/dataset"
 )
 
-// The decoder retains at most 10,000 pgoutput payload records for one source
+// The decoder retains at most 100,000 pgoutput payload records for one source
 // transaction (docs/src/content/docs/operations/configuration.mdx). One
 // registered row insert produces one row record and one fence message. A
 // transaction can also carry one relation message.
 const (
-	admissionRecordLimit = 10000
-	admissionAcceptRows  = 4999
-	admissionRejectRows  = 5001
+	admissionRecordLimit = 100000
+	admissionAcceptRows  = admissionRecordLimit/2 - 1
+	admissionRejectRows  = admissionRecordLimit/2 + 1
 )
 
 const admissionInsertStatement = `
@@ -78,8 +78,8 @@ func TestRealSourceAdmissionRecovery(t *testing.T) {
 	}()
 
 	accepted := commitAdmissionTransaction(t, ctx, admin, "accepted", 1000, admissionAcceptRows)
-	rejected := commitAdmissionTransaction(t, ctx, admin, "rejected", 10000, admissionRejectRows)
-	witnessID := "00000000-0000-4000-8d05-000000099999"
+	rejected := commitAdmissionTransaction(t, ctx, admin, "rejected", 60000, admissionRejectRows)
+	witnessID := "00000000-0000-4000-8d05-000000199999"
 	runtime.applyTransaction(admissionStatements("INSERT INTO cf_items (id, owner_id, value) VALUES ($1, 'diagnostic-user', 'admission-witness')", witnessID))
 	for _, transaction := range []*admissionTransaction{&accepted, &rejected} {
 		countAdmissionRecords(t, ctx, admin, transaction)
@@ -134,7 +134,7 @@ func TestRealSourceAdmissionRecovery(t *testing.T) {
 	client := runtime.connect("diagnostic-user", "admission-recovery")
 	requireAdmissionRows(t, ctx, admin, client, 1+accepted.rows+rejected.rows+1)
 
-	laterID := "00000000-0000-4000-8d05-000000100000"
+	laterID := "00000000-0000-4000-8d05-000000200000"
 	runtime.applyTransaction(admissionStatements("INSERT INTO cf_items (id, owner_id, value) VALUES ($1, 'diagnostic-user', 'admission-later')", laterID))
 	runtime.waitMaterialized(time.Minute)
 	if changes := runtime.pull(client); changes != 1 {

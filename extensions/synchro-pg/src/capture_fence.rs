@@ -33,6 +33,7 @@ fn synchro_capture_fence<'a>(
     if let Some(entry) = write.record {
         record_write_order(entry);
     }
+    crate::worker_wake::mark_captured();
     Ok(None)
 }
 
@@ -573,4 +574,66 @@ fn register_order_state_reset() {
 #[pg_guard]
 extern "C-unwind" fn reset_order_state(_argument: *mut c_void) {
     ORDER_STATE.with(|state| *state.borrow_mut() = None);
+}
+
+// Return the key text, soft deletion flag and JSON number flag. NULL asks
+// the trigger to use PostgreSQL's full composite conversion. In particular,
+// a user-defined JSON cast may execute SQL between the write-order checks.
+#[pg_extern(sql = false)]
+fn synchro_capture_fence_fields(
+    row: PgHeapTuple<'_, AllocatedByRust>,
+    key: &str,
+    deleted: &str,
+) -> Option<Vec<String>> {
+    let mut key_attr = None;
+    let mut deletion_attr = None;
+    for (_, attr) in row.attributes() {
+        if attr.attisdropped {
+            continue;
+        }
+        if attr.atttypid.to_u32() >= pg_sys::FirstNormalObjectId
+            || matches!(attr.atttypid, pg_sys::JSONOID | pg_sys::JSONARRAYOID)
+        {
+            return None;
+        }
+        if attr.name() == key {
+            key_attr = Some((attr.attnum, attr.atttypid));
+        }
+        if attr.name() == deleted {
+            if attr.atttypid == pg_sys::JSONBOID {
+                return None;
+            }
+            deletion_attr = Some(attr.attnum);
+        }
+    }
+    let (attnum, oid) = key_attr?;
+    if !crate::registry::REGISTERED_KEY_TYPE_OIDS.contains(&oid) {
+        return None;
+    }
+    let numeric = matches!(oid, pg_sys::INT2OID | pg_sys::INT4OID | pg_sys::INT8OID);
+    // SAFETY: both positive attribute numbers and the key type come from
+    // this composite datum's descriptor. Its header lives through the call.
+    unsafe {
+        let header = (*row.into_pg()).t_data;
+        let mut null = false;
+        let value = pg_sys::GetAttributeByNum(header, attnum, &mut null);
+        if null {
+            return None;
+        }
+        let mut output = pg_sys::InvalidOid;
+        let mut varlena = false;
+        pg_sys::getTypeOutputInfo(oid, &mut output, &mut varlena);
+        let text = CStr::from_ptr(pg_sys::OidOutputFunctionCall(output, value))
+            .to_str()
+            .ok()?;
+        let deleted = deletion_attr.is_some_and(|index| {
+            pg_sys::GetAttributeByNum(header, index, &mut null);
+            !null
+        });
+        Some(vec![
+            text.to_owned(),
+            deleted.to_string(),
+            numeric.to_string(),
+        ])
+    }
 }

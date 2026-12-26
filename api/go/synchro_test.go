@@ -2,6 +2,7 @@ package synchroapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -728,8 +729,9 @@ func TestPushAtomicMemberRequiresLiteralTrue(t *testing.T) {
 }
 
 func TestRoutesAuthenticateBeforeVersionGate(t *testing.T) {
+	db, _ := newReadinessTestDB(t, nil, nil)
 	handler := Routes(Config{
-		DB:               &sql.DB{},
+		DB:               db,
 		JWTSecret:        []byte("test-secret"),
 		MinClientVersion: "1.0.0",
 	})
@@ -769,12 +771,13 @@ func TestRoutesRejectNegativeDatabaseQueryTimeout(t *testing.T) {
 }
 
 func TestRoutesRequireJWKSContext(t *testing.T) {
+	db, _ := newReadinessTestDB(t, nil, nil)
 	defer func() {
 		if recover() == nil {
 			t.Fatal("Routes did not require JWKSContext")
 		}
 	}()
-	_ = Routes(Config{DB: &sql.DB{}, JWKSURL: "https://keys.example.test/jwks"})
+	_ = Routes(Config{DB: db, JWKSURL: "https://keys.example.test/jwks"})
 }
 
 func TestJWKSKeyLookupUsesRequestContext(t *testing.T) {
@@ -877,7 +880,7 @@ func TestRoutesPanicsOnMixedAuthModes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tt.cfg.DB = &sql.DB{}
+			tt.cfg.DB, _ = newReadinessTestDB(t, nil, nil)
 			defer func() {
 				if recover() == nil {
 					t.Fatal("expected panic for mixed auth configuration")
@@ -1176,6 +1179,8 @@ type readinessDriverState struct {
 	mu      sync.Mutex
 	query   string
 	queries int
+	probes  int
+	wire    bool
 	result  driver.Value
 	err     error
 }
@@ -1207,6 +1212,10 @@ func (c readinessConn) Begin() (driver.Tx, error) {
 func (c readinessConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
+	if query == rebuildWireProbe {
+		c.state.probes++
+		return &readinessRows{result: c.state.wire}, nil
+	}
 	c.state.queries++
 	c.state.query = query
 	if c.state.err != nil {
@@ -1429,5 +1438,160 @@ func TestWriteRawJSONLogsWriteResults(t *testing.T) {
 				t.Fatal("expected write result to be logged")
 			}
 		})
+	}
+}
+
+func TestRebuildWireConcurrentPagesMatchJSONB(t *testing.T) {
+	db := testsupport.OpenPostgres(t)
+	user := testsupport.UniqueName(t, "wire")
+	fixture := registerAuthRowsTable(t, db, []string{user})
+	table := "public." + quoteTestIdentifier(fixture.tableName)
+	label := "quote \" slash / newline\n\t\\ 😀 <&> \u2028" + strings.Repeat("x", 5000)
+	if _, err := db.Exec("INSERT INTO "+table+" (id,label,reading) SELECT $1::text || '/' || ord, $2, n FROM unnest(ARRAY[-0.0, 1e-7, 1e21, 1.5, 18446744073709552000]::float8[]) WITH ORDINALITY AS v(n,ord)", user, label); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for {
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM synchro.sync_bucket_edges WHERE table_name=$1 AND bucket_id=$2", fixture.tableName, "user:"+user).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 6 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cfg := Config{DB: db, JWTSecret: []byte("test-secret-for-integration-tests"), ExposeMetadataRoutes: true}
+	h := NewHandler(cfg)
+	if !h.rebuildWire {
+		t.Fatal("wire function unavailable")
+	}
+	srv := httptest.NewServer(h.Routes())
+	t.Cleanup(srv.Close)
+	clientID := testClientID(t, "wire")
+	client := connectClient(t, srv, testToken(user), clientID)
+	request := authRebuildRequest(t, clientID, client, "user:"+user)
+	request["limit"] = 2
+	var all []byte
+	for index := 0; index < 3; index++ {
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		responses := make(chan *httptest.ResponseRecorder, 6)
+		for range cap(responses) {
+			go func() {
+				req := httptest.NewRequest(http.MethodPost, "/sync/rebuild", bytes.NewReader(raw))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept-Encoding", "gzip;q=0, *;q=1")
+				req = req.WithContext(WithUserID(req.Context(), user))
+				w := httptest.NewRecorder()
+				<-start
+				h.serveRebuild(w, req)
+				responses <- w
+			}()
+		}
+		close(start)
+		var wire []byte
+		for range cap(responses) {
+			w := <-responses
+			if w.Code != 200 || w.Header().Get("Content-Encoding") != "" || w.Header().Get("Vary") != "Accept-Encoding" {
+				t.Fatalf("page %d status %d headers %v", index, w.Code, w.Header())
+			}
+			if wire != nil && !bytes.Equal(wire, w.Body.Bytes()) {
+				t.Fatal("concurrent page responses differ")
+			}
+			wire = w.Body.Bytes()
+		}
+		var jsonb, replay []byte
+		if err := db.QueryRow("SELECT synchro.synchro_rebuild($1,$2::jsonb), synchro.synchro_rebuild_wire($1,$2::jsonb)", user, string(raw)).Scan(&jsonb, &replay); err != nil {
+			t.Fatal(err)
+		}
+		fallback := httptest.NewRecorder()
+		ok, _ := writeRebuildResponse(fallback, httptest.NewRequest(http.MethodPost, "/", nil), jsonb, false)
+		if !ok || !bytes.Equal(wire, replay) || !bytes.Equal(wire, fallback.Body.Bytes()) {
+			t.Fatalf("canonical JSONB and wire differ on page %d", index)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/sync/rebuild", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Encoding", "gzip;q=0.8")
+		compressed := httptest.NewRecorder()
+		h.serveRebuild(compressed, req.WithContext(WithUserID(req.Context(), user)))
+		if compressed.Header().Get("Content-Encoding") != "gzip" {
+			t.Fatal("missing gzip response")
+		}
+		reader, err := gzip.NewReader(compressed.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := io.ReadAll(reader)
+		if err != nil || reader.Close() != nil || !bytes.Equal(wire, decoded) {
+			t.Fatal("gzip replay differs")
+		}
+		var page map[string]any
+		if err := json.Unmarshal(wire, &page); err != nil {
+			t.Fatal(err)
+		}
+		records := page["records"].([]any)
+		if page["scope"] != "user:"+user || len(records) != 2 || page["has_more"] != (index < 2) {
+			t.Fatal("incorrect rebuild span")
+		}
+		for _, record := range records {
+			row := record.(map[string]any)
+			if row["row_checksum"] == nil || row["server_version"] == nil {
+				t.Fatal("missing record integrity fields")
+			}
+		}
+		cursor, hasCursor := page["cursor"]
+		_, hasChecksum := page["checksum"]
+		_, hasFinal := page["final_scope_cursor"]
+		if !hasCursor || (cursor == nil) != (index == 2) || hasFinal != (index == 2) || hasChecksum != hasFinal {
+			t.Fatal("invalid optional or null fields")
+		}
+		request["cursor"] = cursor
+		all = append(all, wire...)
+	}
+	for _, text := range []string{":1e-7", ":1e+21", ":18446744073709552000", ":1.5", "😀 <&> \u2028"} {
+		if !bytes.Contains(all, []byte(text)) {
+			t.Fatalf("missing canonical value %q", text)
+		}
+	}
+	var pages int
+	if err := db.QueryRow("SELECT count(*) FROM synchro.sync_rebuild_pages JOIN synchro.sync_rebuild_sessions USING(session_id) WHERE rebuild_id=$1::uuid AND response IS NULL", request["rebuild_id"]).Scan(&pages); err != nil || pages != 3 {
+		t.Fatalf("issued pages %d, error %v", pages, err)
+	}
+}
+
+func TestRebuildNegotiatesOnceAndNeverRetries(t *testing.T) {
+	for _, wire := range []bool{true, false} {
+		db, state := newReadinessTestDB(t, []byte(`{"error":{"code":"capture_pending","retryable":true}}`), nil)
+		state.wire = wire
+		h := NewHandler(Config{DB: db})
+		for i := 1; i <= 2; i++ {
+			if i == 2 {
+				state.err = errors.New("failed call")
+			}
+			req := httptest.NewRequest(http.MethodPost, "/sync/rebuild", strings.NewReader(`{"client_id":"client","scope":"scope"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.serveRebuild(w, req.WithContext(WithUserID(req.Context(), "user")))
+			if i == 1 && (w.Code != 503 || w.Header().Get("Retry-After") != "5") {
+				t.Fatal("lost retry metadata")
+			}
+			if i == 2 && w.Code != 500 {
+				t.Fatal("lost SQL error")
+			}
+			if state.probes != 1 || state.queries != i || strings.Contains(state.query, "synchro_rebuild_wire(") != wire {
+				t.Fatalf("unexpected negotiation or retry: %+v", state)
+			}
+		}
+	}
+	for _, invalid := range [][]byte{nil, []byte("{}"), make([]byte, maxRebuildResponseBytes+1)} {
+		w := httptest.NewRecorder()
+		if ok, _ := writeRebuildResponse(w, httptest.NewRequest(http.MethodPost, "/", nil), invalid, true); ok || w.Code != 500 {
+			t.Fatal("accepted invalid wire result")
+		}
 	}
 }

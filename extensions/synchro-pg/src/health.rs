@@ -33,6 +33,8 @@ const WORKER_LOGIN_VALIDATION_SQL: &str = "WITH configured_login AS (
      )
      SELECT
          (SELECT oid::bigint FROM configured_login) AS worker_login_oid,
+         (SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname = session_user) AS session_user_oid,
+         (SELECT oid::bigint FROM worker_group) AS worker_role_oid,
          COALESCE((SELECT attributes_valid FROM configured_login), false)
              AS login_attributes_valid,
          COALESCE((SELECT attributes_valid FROM worker_group), false)
@@ -74,7 +76,8 @@ const WORKER_LOGIN_VALIDATION_SQL: &str = "WITH configured_login AS (
              FROM configured_login
          ), false) AS sole_replication_principal";
 
-const READINESS_SQL: &str = r#"
+const READINESS_SQL: &str = concat!(
+    r#"
 WITH current_database_state AS (
     SELECT database.oid AS database_oid,
            database.datname::text AS database_name
@@ -414,7 +417,9 @@ SELECT
         WHERE slot.slot_type = 'logical'
           AND slot.plugin = 'pgoutput'
           AND NOT slot.temporary
-          AND slot.invalidation_reason IS NULL
+          AND "#,
+    crate::slot::invalidation_reason!("slot"),
+    r#" IS NULL
           AND slot.wal_status IS DISTINCT FROM 'lost'
           AND slot.restart_lsn IS NOT NULL
           AND slot.confirmed_flush_lsn IS NOT NULL
@@ -578,7 +583,9 @@ SELECT
     ) AS retained_wal_bytes,
     (SELECT slot.wal_status::text FROM runtime_slot slot) AS wal_status,
     (SELECT slot.safe_wal_size::bigint FROM runtime_slot slot) AS safe_wal_size,
-    (SELECT slot.invalidation_reason::text FROM runtime_slot slot) AS invalidation_reason,
+    (SELECT "#,
+    crate::slot::invalidation_reason!("slot"),
+    r#"::text FROM runtime_slot slot) AS invalidation_reason,
     NOT EXISTS (
         SELECT 1
         FROM synchro.sync_stream_resets reset
@@ -593,7 +600,9 @@ SELECT
               OR candidate_slot.plugin <> 'pgoutput'
               OR candidate_slot.database::text <> database.database_name
               OR candidate_slot.temporary
-              OR candidate_slot.invalidation_reason IS NOT NULL
+              OR "#,
+    crate::slot::invalidation_reason!("candidate_slot"),
+    r#" IS NOT NULL
               OR candidate_slot.wal_status IN ('lost', 'unreserved')
               OR candidate_slot.restart_lsn IS NULL
               OR candidate_slot.confirmed_flush_lsn IS NULL
@@ -647,10 +656,13 @@ SELECT
     schema.compatibility_floor AS schema_compatibility_floor
 FROM (SELECT 1) singleton
 LEFT JOIN latest_schema schema ON true
-"#;
+"#
+);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WorkerLoginValidation {
+    pub(crate) session_user_oid: Option<i64>,
+    pub(crate) worker_role_oid: Option<i64>,
     pub(crate) worker_login_oid: Option<i64>,
     pub(crate) login_attributes_valid: bool,
     pub(crate) worker_group_attributes_valid: bool,
@@ -677,6 +689,8 @@ pub(crate) fn validate_worker_login(
         .map_err(|_| "validating worker login failed".to_string())?
         .first();
     Ok(WorkerLoginValidation {
+        session_user_oid: optional_value(&row, "session_user_oid")?,
+        worker_role_oid: optional_value(&row, "worker_role_oid")?,
         worker_login_oid: optional_value(&row, "worker_login_oid")?,
         login_attributes_valid: required_bool(&row, "login_attributes_valid")?,
         worker_group_attributes_valid: required_bool(&row, "worker_group_attributes_valid")?,

@@ -436,6 +436,31 @@
     }
 
     #[pg_test]
+    fn test_scope_digest_mixed_upsert_invalidates_both_transition_sets() {
+        setup_test_tables();
+        Spi::run(
+            "INSERT INTO sync_bucket_edges (relation_id, table_name, record_id, bucket_id, checksum)
+             VALUES (gen_random_uuid(), 'test_orders', '1', 'cache:a', decode(repeat('aa',32),'hex'));
+             INSERT INTO sync_scope_digest_cache AS cache (scope_id, edge_change_xid, schema_hash, digest)
+             SELECT scope, pg_current_xact_id(), decode(repeat('ab',32),'hex'), decode(repeat('cd',32),'hex')
+             FROM unnest(ARRAY['cache:a','cache:b','cache:c','cache:other']) scope
+             ON CONFLICT (scope_id) DO UPDATE SET schema_hash = EXCLUDED.schema_hash, digest = EXCLUDED.digest;
+             INSERT INTO sync_bucket_edges (relation_id, table_name, record_id, bucket_id, checksum)
+             SELECT gen_random_uuid(), 'test_orders', id, scope, decode(repeat('bb',32),'hex')
+             FROM (VALUES ('1','cache:a'), ('2','cache:c'), ('3','cache:c')) AS input(id,scope)
+             ON CONFLICT (table_name,record_id,bucket_id) DO UPDATE SET bucket_id = 'cache:b'",
+        ).unwrap();
+        assert_eq!(Spi::get_one::<i64>(
+            "SELECT count(*) FROM sync_scope_digest_cache
+             WHERE scope_id IN ('cache:a','cache:b','cache:c')
+               AND digest IS NULL AND schema_hash IS NULL"
+        ).unwrap(), Some(3));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT digest IS NOT NULL FROM sync_scope_digest_cache WHERE scope_id = 'cache:other'"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
     fn test_scope_digest_cache_invalidates_edge_changes() {
         setup_test_tables();
         let record_id = "16151515-1515-4515-8515-151515151515";

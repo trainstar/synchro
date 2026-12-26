@@ -36,12 +36,12 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  -- synchro_pg::compaction::synchro_inject_client_retention_expiry
  CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
  	"p_user_id" TEXT, /* core::option::Option<&str> */
-@@ -2652,7 +2644,7 @@
+@@ -2757,7 +2749,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2097
-+-- synchro-pg/src/lib.rs:2089
+--- synchro-pg/src/lib.rs:2222
++-- synchro-pg/src/lib.rs:2214
  -- finalize
  
  DO $roles$

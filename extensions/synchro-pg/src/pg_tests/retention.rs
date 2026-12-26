@@ -739,7 +739,7 @@
             let row: pgrx::JsonB = Spi::get_one(
                 "SELECT jsonb_build_object(
                      'sessions', (SELECT count(*) FROM sync_rebuild_sessions),
-                     'staged', (SELECT count(*) FROM sync_rebuild_staged_rows),
+                     'chunks', (SELECT count(*) FROM sync_rebuild_chunks),
                      'pages', (SELECT count(*) FROM sync_rebuild_pages)
                  )",
             )
@@ -747,7 +747,7 @@
             .expect("rebuild counts");
             (
                 row.0["sessions"].as_i64().unwrap(),
-                row.0["staged"].as_i64().unwrap(),
+                row.0["chunks"].as_i64().unwrap(),
                 row.0["pages"].as_i64().unwrap(),
             )
         };
@@ -771,6 +771,10 @@
              ALTER TABLE synchro.sync_rebuild_sessions ENABLE TRIGGER USER;",
         )
         .unwrap();
+        let expired = rebuild_client("u1", "c1", "user:u1", None, 1);
+        assert_eq!(expired["error"]["code"], "rebuild_restart_required");
+        Spi::get_one::<pgrx::JsonB>("SELECT synchro_compact('30 days', 1)").unwrap();
+        assert_eq!(counts(), (1, r_before, 0));
         let summary: pgrx::JsonB =
             Spi::get_one("SELECT synchro_compact('30 days', 10000)")
                 .unwrap()

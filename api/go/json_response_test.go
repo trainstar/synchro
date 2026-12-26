@@ -68,7 +68,11 @@ func TestJSONBRoutesWriteRFC8785NumberTokens(t *testing.T) {
 	for _, route := range []string{"connect", "pull", "rebuild", "schema", "tables"} {
 		t.Run(route, func(t *testing.T) {
 			response, state := serveJSONRoute(t, route, []byte(result))
-			requireJSONBody(t, response, want)
+			if route == "rebuild" {
+				requireJSONBody(t, response, `{"changes":[{"row":{"fld_a":1e-7,"fld_b":1e+21,"fld_c":5,"fld_d":0,"fld_e":0,"fld_f":1.5,"fld_g":18446744073709552000,"fld_h":0.0000015,"fld_i":"9223372036854775807","fld_m":"12.3400","fld_s":"0.0000001","fld_x":"\"1.0\\1E5"},"server_version":"v1"}],"has_more":false}`)
+			} else {
+				requireJSONBody(t, response, want)
+			}
 			state.mu.Lock()
 			defer state.mu.Unlock()
 			if state.queries != 1 {
@@ -175,4 +179,18 @@ func TestPushResponseKeepsStoredTextBytes(t *testing.T) {
 	if state.queries != 1 || !strings.HasPrefix(state.query, "SELECT synchro.synchro_push(") {
 		t.Fatalf("push queries = %d %q, want one canonical push call", state.queries, state.query)
 	}
+}
+
+func TestJSONBErrorProbePreservesClassification(t *testing.T) {
+	for _, key := range []string{`"error"`, `"ERROR"`, `"\u0065rror"`} {
+		raw := `{"nested":[{"error":null}],"count":1.0,` + key + ` : {"code":"capture_pending","retryable":true}}`
+		for _, route := range []string{"connect", "pull", "rebuild"} {
+			response, _ := serveJSONRoute(t, route, []byte(raw))
+			if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "5" || response.Body.String() != raw {
+				t.Fatalf("%s returned %d %s for %s", route, response.Code, response.Body.String(), key)
+			}
+		}
+	}
+	response, _ := serveJSONRoute(t, "rebuild", []byte(`{"records":[{"error":true}],"count":1.0}`))
+	requireJSONBody(t, response, `{"count":1,"records":[{"error":true}]}`)
 }

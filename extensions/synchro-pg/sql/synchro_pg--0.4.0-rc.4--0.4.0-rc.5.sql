@@ -74,7 +74,7 @@ BEGIN
           ON reg.registry_generation = gen.generation
          AND reg.relation_id = edge.relation_id
          AND reg.registration_kind = 'synced'
-         AND reg.composition_class = 'single_scope'
+         AND reg.composition = 'single_scope'
         GROUP BY edge.relation_id, edge.record_id
         HAVING count(DISTINCT edge.bucket_id) > 1
     ) THEN
@@ -158,6 +158,246 @@ END;
 $$;
 ALTER FUNCTION synchro.synchro_replay_registry_activation_requests() OWNER TO synchro_owner;
 
+CREATE OR REPLACE FUNCTION synchro.sync_invalidate_scope_digest()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
+        SELECT bucket_id, pg_current_xact_id()
+        FROM (
+            SELECT bucket_id FROM old_edges
+            UNION
+            SELECT bucket_id FROM new_edges
+        ) AS affected
+        ORDER BY bucket_id
+        ON CONFLICT (scope_id) DO UPDATE
+        SET edge_change_xid = EXCLUDED.edge_change_xid,
+            schema_hash = NULL,
+            digest = NULL
+        WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
+           OR cache.digest IS NOT NULL;
+    ELSE
+        INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
+        SELECT bucket_id, pg_current_xact_id()
+        FROM (SELECT DISTINCT bucket_id FROM changed_edges) AS affected
+        ORDER BY bucket_id
+        ON CONFLICT (scope_id) DO UPDATE
+        SET edge_change_xid = EXCLUDED.edge_change_xid,
+            schema_hash = NULL,
+            digest = NULL
+        WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
+           OR cache.digest IS NOT NULL;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS sync_invalidate_scope_digest ON synchro.sync_bucket_edges;
+CREATE TRIGGER sync_invalidate_scope_digest_insert
+AFTER INSERT ON synchro.sync_bucket_edges
+REFERENCING NEW TABLE AS changed_edges
+FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
+
+CREATE TRIGGER sync_invalidate_scope_digest_update
+AFTER UPDATE ON synchro.sync_bucket_edges
+REFERENCING OLD TABLE AS old_edges NEW TABLE AS new_edges
+FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
+
+CREATE TRIGGER sync_invalidate_scope_digest_delete
+AFTER DELETE ON synchro.sync_bucket_edges
+REFERENCING OLD TABLE AS changed_edges
+FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
+
+CREATE OR REPLACE FUNCTION synchro.sync_fence_identity_valid_v1(
+    registration_kind TEXT, table_id UUID, operation TEXT,
+    old_record_id TEXT, new_record_id TEXT, old_capture_key JSONB, new_capture_key JSONB
+) RETURNS BOOLEAN
+LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT
+SET search_path = ''
+AS $fence$
+BEGIN
+    RETURN (
+        (registration_kind = 'synced'
+         AND table_id IS NOT NULL
+         AND old_capture_key IS NULL
+         AND new_capture_key IS NULL
+         AND (operation = 'insert') = (old_record_id IS NULL)
+         AND (operation = 'delete') = (new_record_id IS NULL))
+        OR
+        (registration_kind = 'capture_dependency'
+         AND table_id IS NULL
+         AND old_record_id IS NULL
+         AND new_record_id IS NULL
+         AND (operation = 'insert') = (old_capture_key IS NULL)
+         AND (operation = 'delete') = (new_capture_key IS NULL)
+         AND (old_capture_key IS NULL OR pg_catalog.jsonb_typeof(old_capture_key) = 'object')
+         AND (new_capture_key IS NULL OR pg_catalog.jsonb_typeof(new_capture_key) = 'object'))
+    );
+END
+$fence$;
+
+CREATE OR REPLACE FUNCTION synchro.sync_fence_coverage_valid_v1(
+    coverage TEXT, stream_generation TEXT, commit_lsn PG_LSN, event_ordinal BIGINT,
+    reset_id UUID, reset_slot_name NAME, reset_consistent_point PG_LSN, materialized_at TIMESTAMPTZ
+) RETURNS BOOLEAN
+LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER CALLED ON NULL INPUT
+SET search_path = ''
+AS $fence$
+BEGIN
+    RETURN (
+        (coverage = 'pending'
+         AND stream_generation IS NULL
+         AND commit_lsn IS NULL
+         AND event_ordinal IS NULL
+         AND materialized_at IS NULL
+         AND reset_id IS NULL
+         AND reset_slot_name IS NULL
+         AND reset_consistent_point IS NULL)
+        OR (coverage = 'materialized'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NOT NULL
+            AND event_ordinal >= 0
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NULL
+            AND reset_slot_name IS NULL
+            AND reset_consistent_point IS NULL)
+        OR (coverage = 'reset_baseline'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NULL
+            AND event_ordinal IS NULL
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NOT NULL
+            AND reset_slot_name IS NOT NULL
+            AND reset_consistent_point IS NOT NULL)
+        OR (coverage = 'projection_bootstrap'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NOT NULL
+            AND event_ordinal >= 0
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NOT NULL
+            AND reset_slot_name IS NOT NULL
+            AND reset_consistent_point IS NOT NULL)
+        OR (coverage = 'projection_bootstrap_baseline'
+            AND stream_generation IS NOT NULL
+            AND commit_lsn IS NULL
+            AND event_ordinal IS NULL
+            AND materialized_at IS NOT NULL
+            AND reset_id IS NOT NULL
+            AND reset_slot_name IS NOT NULL
+            AND reset_consistent_point IS NOT NULL)
+    );
+END
+$fence$;
+
+ALTER FUNCTION synchro.sync_fence_identity_valid_v1(TEXT, UUID, TEXT, TEXT, TEXT, JSONB, JSONB) OWNER TO synchro_owner;
+REVOKE ALL ON FUNCTION synchro.sync_fence_identity_valid_v1(TEXT, UUID, TEXT, TEXT, TEXT, JSONB, JSONB) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.sync_fence_identity_valid_v1(TEXT, UUID, TEXT, TEXT, TEXT, JSONB, JSONB) TO synchro_worker;
+ALTER FUNCTION synchro.sync_fence_coverage_valid_v1(TEXT, TEXT, PG_LSN, BIGINT, UUID, NAME, PG_LSN, TIMESTAMPTZ) OWNER TO synchro_owner;
+REVOKE ALL ON FUNCTION synchro.sync_fence_coverage_valid_v1(TEXT, TEXT, PG_LSN, BIGINT, UUID, NAME, PG_LSN, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.sync_fence_coverage_valid_v1(TEXT, TEXT, PG_LSN, BIGINT, UUID, NAME, PG_LSN, TIMESTAMPTZ) TO synchro_worker;
+
+ALTER TABLE synchro.sync_write_fences
+    DROP CONSTRAINT IF EXISTS sync_write_fences_identity_valid,
+    DROP CONSTRAINT IF EXISTS sync_write_fences_coverage_valid,
+    ADD CONSTRAINT sync_write_fences_identity_valid CHECK (
+        synchro.sync_fence_identity_valid_v1(
+            registration_kind, table_id, operation, old_record_id,
+            new_record_id, old_capture_key, new_capture_key
+        )
+    ),
+    ADD CONSTRAINT sync_write_fences_coverage_valid CHECK (
+        synchro.sync_fence_coverage_valid_v1(
+            coverage, stream_generation, commit_lsn, event_ordinal,
+            reset_id, reset_slot_name, reset_consistent_point, materialized_at
+        )
+    );
+
+ALTER TABLE synchro.sync_write_fences
+    DROP CONSTRAINT IF EXISTS sync_write_fences_check,
+    DROP CONSTRAINT IF EXISTS sync_write_fences_check1;
+
+CREATE OR REPLACE VIEW synchro.sync_current_projections
+WITH (security_barrier = true) AS
+WITH reset_context AS (
+    SELECT CASE
+               WHEN reset_setting ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                   THEN reset_setting::uuid
+               ELSE NULL
+           END AS reset_id,
+           CASE
+               WHEN registry_setting ~ '^[1-9][0-9]*$'
+                   THEN registry_setting::bigint
+               ELSE NULL
+           END AS registry_generation
+    FROM (
+        SELECT current_setting('synchro.stream_reset_staging_id', true) AS reset_setting,
+               current_setting('synchro.stream_reset_staging_registry_generation', true)
+                   AS registry_setting
+    ) value
+)
+SELECT registry.registry_generation,
+       registry.relation_id,
+       registry.registration_kind,
+       registry.table_id,
+       registry.table_name,
+       registry.physical_schema,
+       registry.physical_relation,
+       captured.record_id,
+       captured.capture_key,
+       captured.row_data,
+       captured.deleted,
+       registry.physical_relation_oid
+FROM (SELECT * FROM synchro.sync_wal_progress WHERE singleton LIMIT 1) AS progress
+CROSS JOIN reset_context context
+JOIN synchro.sync_registry registry
+  ON registry.registry_generation = COALESCE(context.registry_generation, progress.registry_generation)
+CROSS JOIN LATERAL (
+    SELECT captured.record_id,
+           NULL::jsonb AS capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_captured_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND context.reset_id IS NULL
+    UNION ALL
+    SELECT captured.record_id,
+           NULL::jsonb AS capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_stream_reset_captured_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND captured.reset_id = context.reset_id
+    UNION ALL
+    SELECT NULL::text AS record_id,
+           captured.capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_capture_dependency_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND context.reset_id IS NULL
+    UNION ALL
+    SELECT NULL::text AS record_id,
+           captured.capture_key,
+           captured.row_data,
+           captured.deleted
+    FROM synchro.sync_stream_reset_capture_dependency_rows captured
+    WHERE captured.relation_id = registry.relation_id
+      AND captured.reset_id = context.reset_id
+) captured;
+
+CREATE FUNCTION synchro.synchro_capture_fence_fields(record, text, text)
+RETURNS text[]
+LANGUAGE c STRICT STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS 'MODULE_PATHNAME', 'synchro_capture_fence_fields_wrapper';
+ALTER FUNCTION synchro.synchro_capture_fence_fields(record, text, text) OWNER TO synchro_owner;
+REVOKE EXECUTE ON FUNCTION synchro.synchro_capture_fence_fields(record, text, text) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION synchro.synchro_capture_fence_record()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -169,9 +409,14 @@ DECLARE
     v_row_version UUID := gen_random_uuid();
     v_xid XID8 := pg_current_xact_id();
     v_ordinal BIGINT;
+    v_relation_id UUID;
+    v_operation TEXT := lower(TG_OP);
     v_registration_kind TEXT;
     v_table_id UUID;
-    v_key_columns TEXT[];
+    v_key_columns JSONB;
+    v_key_column TEXT;
+    v_fields TEXT[];
+    v_image JSONB;
     v_old_record_id TEXT;
     v_new_record_id TEXT;
     v_old_capture_key JSONB;
@@ -193,13 +438,12 @@ BEGIN
         RAISE EXCEPTION 'capture fence registration kind is invalid'
             USING ERRCODE = '22023';
     END IF;
-    SELECT array_agg(key_column ORDER BY ordinal)
-      INTO v_key_columns
-      FROM jsonb_array_elements_text(TG_ARGV[3]::jsonb)
-           WITH ORDINALITY AS key_columns(key_column, ordinal);
-    IF v_key_columns IS NULL
-       OR cardinality(v_key_columns) <> 1
-       OR v_key_columns[1] = '' THEN
+    v_key_columns := TG_ARGV[3]::jsonb;
+    v_key_column := v_key_columns ->> 0;
+    IF jsonb_typeof(v_key_columns) IS DISTINCT FROM 'array'
+       OR jsonb_array_length(v_key_columns) <> 1
+       OR jsonb_typeof(v_key_columns -> 0) IS DISTINCT FROM 'string'
+       OR v_key_column = '' THEN
         RAISE EXCEPTION 'capture fence key metadata is invalid'
             USING ERRCODE = '22023';
     END IF;
@@ -217,76 +461,96 @@ BEGIN
     PERFORM pg_advisory_xact_lock_shared(
         pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
     );
+    v_deleted := TG_OP = 'DELETE';
     IF TG_OP <> 'INSERT' THEN
-        SELECT jsonb_object_agg(key_column, row_data -> key_column)
-          INTO v_old_capture_key
-          FROM unnest(v_key_columns) AS key_columns(key_column)
-          CROSS JOIN LATERAL (SELECT to_jsonb(OLD) AS row_data) AS old_row;
+        v_fields := synchro.synchro_capture_fence_fields(OLD, v_key_column, '');
+        IF v_fields IS NULL THEN
+            v_image := to_jsonb(OLD);
+            IF v_registration_kind = 'synced' THEN
+                v_old_record_id := v_image ->> v_key_column;
+            ELSE
+                v_old_capture_key := jsonb_build_object(v_key_column, v_image -> v_key_column);
+            END IF;
+        ELSIF v_registration_kind = 'synced' THEN
+            v_old_record_id := v_fields[1];
+        ELSE
+            v_old_capture_key := jsonb_build_object(v_key_column,
+                CASE WHEN v_fields[3]::boolean THEN to_jsonb(v_fields[1]::bigint)
+                     ELSE to_jsonb(v_fields[1]) END);
+        END IF;
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        SELECT jsonb_object_agg(key_column, row_data -> key_column)
-          INTO v_new_capture_key
-          FROM unnest(v_key_columns) AS key_columns(key_column)
-          CROSS JOIN LATERAL (SELECT to_jsonb(NEW) AS row_data) AS new_row;
-    END IF;
-    IF v_registration_kind = 'synced' THEN
-        IF v_old_capture_key IS NOT NULL THEN
-            v_old_record_id := v_old_capture_key ->> v_key_columns[1];
+        v_fields := synchro.synchro_capture_fence_fields(NEW, v_key_column, TG_ARGV[4]);
+        IF v_fields IS NULL THEN
+            v_image := to_jsonb(NEW);
+            IF v_registration_kind = 'synced' THEN
+                v_new_record_id := v_image ->> v_key_column;
+                IF TG_ARGV[4] <> '' THEN
+                    v_deleted := COALESCE((v_image -> TG_ARGV[4]) <> 'null'::jsonb, false);
+                END IF;
+            ELSE
+                v_new_capture_key := jsonb_build_object(v_key_column, v_image -> v_key_column);
+            END IF;
+        ELSIF v_registration_kind = 'synced' THEN
+            v_new_record_id := v_fields[1];
+            v_deleted := v_fields[2]::boolean;
+        ELSE
+            v_new_capture_key := jsonb_build_object(v_key_column,
+                CASE WHEN v_fields[3]::boolean THEN to_jsonb(v_fields[1]::bigint)
+                     ELSE to_jsonb(v_fields[1]) END);
         END IF;
-        IF v_new_capture_key IS NOT NULL THEN
-            v_new_record_id := v_new_capture_key ->> v_key_columns[1];
-        END IF;
-        v_old_capture_key := NULL;
-        v_new_capture_key := NULL;
     END IF;
 
-    v_ordinal := COALESCE(
+    v_ordinal := set_config('synchro.dml_ordinal', (COALESCE(
         NULLIF(current_setting('synchro.dml_ordinal', true), '')::bigint,
         0
-    ) + 1;
-    PERFORM set_config('synchro.dml_ordinal', v_ordinal::text, true);
+    ) + 1)::text, true)::bigint;
 
     IF v_registration_kind = 'synced' THEN
         v_mutation_id := NULLIF(current_setting('synchro.mutation_id', true), '');
         v_user_id := NULLIF(current_setting('synchro.user_id', true), '');
         v_client_id := NULLIF(current_setting('synchro.client_id', true), '');
     END IF;
-    v_deleted := TG_OP = 'DELETE';
-    IF v_registration_kind = 'synced' AND TG_OP <> 'DELETE' AND TG_ARGV[4] <> '' THEN
-        v_deleted := COALESCE(
-            (to_jsonb(NEW) -> TG_ARGV[4]) <> 'null'::jsonb,
-            false
-        );
-    END IF;
 
+    v_relation_id := TG_ARGV[0]::uuid;
     INSERT INTO sync_write_fences (
         fence_id,
         transaction_xid,
         dml_ordinal,
         relation_id,
-        record_id,
+        registration_kind,
+        table_id,
+        physical_schema,
+        physical_relation,
+        physical_relation_oid,
+        operation,
+        old_record_id,
+        new_record_id,
         old_capture_key,
         new_capture_key,
-        operation,
         row_version,
         mutation_id,
         user_id,
-        client_id,
-        created_at
+        client_id
     ) VALUES (
         v_fence_id,
         v_xid,
         v_ordinal,
-        TG_ARGV[0]::uuid,
-        COALESCE(v_new_record_id, v_old_record_id),
+        v_relation_id,
+        v_registration_kind,
+        v_table_id,
+        TG_TABLE_SCHEMA,
+        TG_TABLE_NAME,
+        TG_RELID,
+        v_operation,
+        v_old_record_id,
+        v_new_record_id,
         v_old_capture_key,
         v_new_capture_key,
-        lower(TG_OP),
         v_row_version,
         v_mutation_id,
         v_user_id,
-        v_client_id,
-        now()
+        v_client_id
     );
 
     IF v_registration_kind = 'synced' THEN
@@ -299,7 +563,7 @@ BEGIN
             deleted,
             updated_at
         ) VALUES (
-            TG_ARGV[0]::uuid,
+            v_relation_id,
             COALESCE(v_new_record_id, v_old_record_id),
             v_row_version,
             v_fence_id,
@@ -322,25 +586,32 @@ BEGIN
         END IF;
     END IF;
 
-    v_message := jsonb_build_object(
-        'fence_id', v_fence_id,
-        'dml_ordinal', v_ordinal,
-        'registration_kind', v_registration_kind,
-        'relation_id', TG_ARGV[0]::uuid,
-        'physical_schema', TG_TABLE_SCHEMA,
-        'physical_relation', TG_TABLE_NAME,
-        'physical_relation_oid', TG_RELID::bigint,
-        'operation', lower(TG_OP),
-        'row_version', v_row_version
-    );
     IF v_registration_kind = 'synced' THEN
-        v_message := v_message || jsonb_build_object(
+        v_message := jsonb_build_object(
+            'fence_id', v_fence_id,
+            'dml_ordinal', v_ordinal,
+            'registration_kind', v_registration_kind,
+            'relation_id', v_relation_id,
+            'physical_schema', TG_TABLE_SCHEMA,
+            'physical_relation', TG_TABLE_NAME,
+            'physical_relation_oid', TG_RELID::bigint,
+            'operation', v_operation,
+            'row_version', v_row_version,
             'table_id', v_table_id,
             'old_record_id', v_old_record_id,
             'new_record_id', v_new_record_id
         );
     ELSE
-        v_message := v_message || jsonb_build_object(
+        v_message := jsonb_build_object(
+            'fence_id', v_fence_id,
+            'dml_ordinal', v_ordinal,
+            'registration_kind', v_registration_kind,
+            'relation_id', v_relation_id,
+            'physical_schema', TG_TABLE_SCHEMA,
+            'physical_relation', TG_TABLE_NAME,
+            'physical_relation_oid', TG_RELID::bigint,
+            'operation', v_operation,
+            'row_version', v_row_version,
             'old_capture_key', v_old_capture_key,
             'new_capture_key', v_new_capture_key
         );
@@ -566,6 +837,140 @@ ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) OWNER TO synchro_
 ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) SECURITY DEFINER SET search_path = pg_catalog, synchro, pg_temp;
 REVOKE ALL ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) TO synchro_adapter;
+
+ALTER TABLE synchro.sync_rebuild_sessions
+    ADD COLUMN IF NOT EXISTS storage_version SMALLINT NOT NULL DEFAULT 1 CHECK (storage_version IN (1, 2)),
+    ADD COLUMN IF NOT EXISTS last_issued_ordinal BIGINT CHECK (last_issued_ordinal >= 0);
+
+CREATE TABLE IF NOT EXISTS synchro.sync_rebuild_chunks (
+    session_id UUID NOT NULL
+        REFERENCES synchro.sync_rebuild_sessions (session_id) ON DELETE RESTRICT,
+    first_ordinal BIGINT NOT NULL CHECK (first_ordinal >= 0),
+    row_count INTEGER NOT NULL CHECK (row_count > 0),
+    format SMALLINT NOT NULL CHECK (format = 1),
+    records BYTEA NOT NULL,
+    content_sha256 BYTEA NOT NULL CHECK (octet_length(content_sha256) = 32),
+    PRIMARY KEY (session_id, first_ordinal)
+);
+
+DO $compression$
+BEGIN
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_settings
+        WHERE name = 'default_toast_compression' AND 'lz4' = ANY(enumvals)
+    ) THEN
+        ALTER TABLE synchro.sync_rebuild_chunks ALTER COLUMN records SET COMPRESSION lz4;
+    END IF;
+END
+$compression$;
+
+ALTER TABLE synchro.sync_rebuild_chunks OWNER TO synchro_owner;
+REVOKE ALL ON TABLE synchro.sync_rebuild_chunks FROM PUBLIC;
+GRANT SELECT, DELETE ON synchro.sync_rebuild_chunks TO synchro_worker;
+
+ALTER TABLE synchro.sync_rebuild_pages
+    ALTER COLUMN response DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS page_meta JSONB,
+    ADD COLUMN IF NOT EXISTS record_count INTEGER,
+    ADD COLUMN IF NOT EXISTS response_sha256 BYTEA;
+
+DO $envelope$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'synchro.sync_rebuild_pages'::regclass
+          AND conname = 'sync_rebuild_pages_envelope'
+    ) THEN
+        ALTER TABLE synchro.sync_rebuild_pages ADD CONSTRAINT sync_rebuild_pages_envelope CHECK (
+        (response IS NOT NULL AND page_meta IS NULL
+         AND record_count IS NULL AND response_sha256 IS NULL)
+        OR
+        (response IS NULL AND page_meta IS NOT NULL
+         AND jsonb_typeof(page_meta) = 'object'
+         AND page_meta ? 'records' AND page_meta->'records' = '[]'::jsonb
+         AND record_count IS NOT NULL AND record_count BETWEEN 0 AND 1000
+         AND response_sha256 IS NOT NULL AND octet_length(response_sha256) = 32)
+    );
+    END IF;
+END
+$envelope$;
+
+CREATE OR REPLACE TRIGGER synchro_rebuild_chunks_immutable
+BEFORE UPDATE OR DELETE ON synchro.sync_rebuild_chunks
+FOR EACH ROW EXECUTE FUNCTION synchro.synchro_reject_rebuild_child_mutation();
+
+CREATE OR REPLACE FUNCTION synchro.synchro_reject_rebuild_session_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.storage_version = 2
+       AND NEW.last_issued_ordinal = COALESCE(OLD.last_issued_ordinal + OLD.page_limit, 0)
+       AND EXISTS (
+           SELECT FROM synchro.sync_rebuild_pages page
+           WHERE page.session_id = OLD.session_id
+             AND page.next_row_ordinal = NEW.last_issued_ordinal
+             AND page.page_meta IS NOT NULL
+       ) THEN
+        OLD.last_issued_ordinal := NEW.last_issued_ordinal;
+        IF NEW IS NOT DISTINCT FROM OLD THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE'
+       AND EXISTS (
+           SELECT 1
+           FROM sync_stream_resets reset
+           WHERE reset.reset_id::text = NULLIF(current_setting('synchro.stream_reset_id', true), '')
+             AND (
+                 reset.lifecycle = 'baseline_staged'
+                 OR (
+                     reset.operation_kind = 'projection_bootstrap'
+                     AND reset.lifecycle = 'catching_up'
+                 )
+             )
+       ) THEN
+        RETURN OLD;
+    END IF;
+    IF TG_OP = 'DELETE'
+       AND EXISTS (
+           SELECT 1
+           FROM sync_registry_membership_stages stage
+           WHERE stage.registry_generation::text = NULLIF(
+                     current_setting('synchro.membership_activation_generation', true), ''
+                 )
+             AND stage.state = 'pending'
+       ) THEN
+        RETURN OLD;
+    END IF;
+    IF TG_OP = 'DELETE'
+       AND (
+           OLD.expires_at <= now()
+           OR EXISTS (
+               SELECT 1
+               FROM sync_client_retirements retirement
+               WHERE retirement.user_id = OLD.user_id
+                 AND retirement.client_id = OLD.client_id
+           )
+       ) THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'rebuild sessions are immutable before expiry or client retirement'
+        USING ERRCODE = '55000';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION synchro.synchro_rebuild_wire(p_user_id text, p_request jsonb)
+RETURNS bytea
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'synchro_rebuild_wire_wrapper';
+ALTER FUNCTION synchro.synchro_rebuild_wire(text, jsonb) OWNER TO synchro_owner;
+ALTER FUNCTION synchro.synchro_rebuild_wire(text, jsonb) SECURITY DEFINER SET search_path = '';
+REVOKE ALL ON FUNCTION synchro.synchro_rebuild_wire(text, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.synchro_rebuild_wire(text, jsonb) TO synchro_adapter;
 
 UPDATE synchro.sync_extension_build
 SET installed_fingerprint = synchro.synchro_build_fingerprint(),

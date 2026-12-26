@@ -8,5 +8,5 @@ diff --git a/extensions/synchro-pg/src/bgworker.rs b/extensions/synchro-pg/src/b
 -          AND fence.old_capture_key IS NOT DISTINCT FROM input.old_capture_key
 -          AND fence.new_capture_key IS NOT DISTINCT FROM input.new_capture_key
            AND fence.row_version = input.row_version::uuid
-           AND (fence.transaction_xid::text::numeric % 4294967296) = $2
+           AND (fence.transaction_xid::text::numeric % 4294967296) = input.source_xid
            AND {coverage_predicate}"

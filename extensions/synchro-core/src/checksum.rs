@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use chrono::NaiveDate;
-use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -237,6 +236,7 @@ impl CanonicalField {
 pub struct CanonicalTable {
     table_id: String,
     primary_key_field_id: String,
+    primary_index: usize,
     fields: Vec<CanonicalField>,
 }
 
@@ -245,7 +245,7 @@ impl CanonicalTable {
     pub fn new(
         table_id: impl Into<String>,
         primary_key_field_id: impl Into<String>,
-        fields: Vec<CanonicalField>,
+        mut fields: Vec<CanonicalField>,
     ) -> Result<Self, DigestError> {
         let table_id = table_id.into();
         let primary_key_field_id = primary_key_field_id.into();
@@ -265,10 +265,12 @@ impl CanonicalTable {
             }
         }
 
-        let primary = fields
+        fields.sort_by(|a, b| a.field_id.cmp(&b.field_id));
+        let primary_index = fields
             .iter()
-            .find(|field| field.field_id == primary_key_field_id)
+            .position(|field| field.field_id == primary_key_field_id)
             .ok_or_else(|| DigestError::new("primary_key_field_id is unknown"))?;
+        let primary = &fields[primary_index];
         if primary.spec.nullable
             || !matches!(
                 primary.spec.portable_type,
@@ -282,18 +284,14 @@ impl CanonicalTable {
 
         Ok(Self {
             table_id,
+            primary_index,
             primary_key_field_id,
             fields,
         })
     }
 
-    fn field(&self, field_id: &str) -> Option<&CanonicalField> {
-        self.fields.iter().find(|field| field.field_id == field_id)
-    }
-
     fn primary_key_field(&self) -> &CanonicalField {
-        self.field(&self.primary_key_field_id)
-            .expect("CanonicalTable validates its primary key field")
+        &self.fields[self.primary_index]
     }
 }
 
@@ -313,7 +311,7 @@ impl RowField {
         let field_id = field_id.into();
         let value_json = value_json.into();
         require_nonempty_text(&field_id, "row field_id")?;
-        validate_json_document(&value_json, false)?;
+        parse_json_value(&value_json, false)?;
         Ok(Self {
             field_id,
             value_json,
@@ -335,7 +333,7 @@ impl CanonicalRow {
         fields: Vec<RowField>,
     ) -> Result<Self, DigestError> {
         let primary_key_json = primary_key_json.into();
-        validate_json_document(&primary_key_json, false)?;
+        parse_json_value(&primary_key_json, false)?;
         let mut seen = HashSet::with_capacity(fields.len());
         for field in &fields {
             if !seen.insert(field.field_id.as_str()) {
@@ -356,7 +354,7 @@ impl CanonicalRow {
         primary_key_json: impl Into<String>,
         row_json: &str,
     ) -> Result<Self, DigestError> {
-        validate_json_document(row_json, false)?;
+        parse_json_value(row_json, false)?;
         let raw_fields = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(row_json)
             .map_err(|error| DigestError::new(format!("row is not a JSON object: {error}")))?;
         let fields = raw_fields
@@ -514,14 +512,36 @@ pub fn encode_typed_value(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, D
         return Err(DigestError::new("typed value is empty"));
     }
 
-    if raw_json == "null" {
+    let value = parse_json_value(raw_json, false)?;
+    // Only the serialized API has lexical number spellings to validate.
+    if !value.is_null() {
+        match spec.portable_type {
+            PortableType::Int if !is_canonical_integer(raw_json) => {
+                return Err(DigestError::new("int wire value is not canonical"))
+            }
+            PortableType::Float => {
+                let canonical = serde_json_canonicalizer::to_vec(&value).map_err(|error| {
+                    DigestError::new(format!("canonicalize float wire value: {error}"))
+                })?;
+                if canonical != raw_json.as_bytes() {
+                    return Err(DigestError::new("float wire value is not canonical"));
+                }
+            }
+            _ => {}
+        }
+    }
+    encode_typed_value_ref(spec, &value)
+}
+
+fn encode_typed_value_ref(spec: &FieldSpec, value: &Value) -> Result<Vec<u8>, DigestError> {
+    if value.is_null() {
         if !spec.nullable {
             return Err(DigestError::new("non-nullable field contains null"));
         }
         return Ok(vec![spec.portable_type.tag(), 0x00]);
     }
 
-    let payload = typed_payload(spec, raw_json)?;
+    let payload = typed_payload(spec, value)?;
     let mut encoded = Vec::with_capacity(payload.len() + 2);
     encoded.extend_from_slice(&[spec.portable_type.tag(), 0x01]);
     encoded.extend_from_slice(&payload);
@@ -536,6 +556,22 @@ pub fn row_identity(
     let encoded_primary_key =
         encode_typed_value(table.primary_key_field().spec(), primary_key_json)
             .map_err(|error| DigestError::new(format!("encode primary key: {error}")))?;
+    row_identity_from_key(table, &encoded_primary_key)
+}
+
+/// Encodes a decoded primary key with the table's validated key specification.
+pub fn row_identity_from_value(
+    table: &CanonicalTable,
+    primary_key: &Value,
+) -> Result<RowIdentity, DigestError> {
+    let key = encode_typed_value_ref(table.primary_key_field().spec(), primary_key)?;
+    row_identity_from_key(table, &key)
+}
+
+fn row_identity_from_key(
+    table: &CanonicalTable,
+    encoded_primary_key: &[u8],
+) -> Result<RowIdentity, DigestError> {
     if encoded_primary_key.get(1) != Some(&0x01) {
         return Err(DigestError::new("primary key is null"));
     }
@@ -550,7 +586,7 @@ pub fn row_identity(
     identity.extend_from_slice(ROW_ID_DOMAIN);
     append_text(&mut identity, &table.table_id)?;
     append_text(&mut identity, &table.primary_key_field_id)?;
-    identity.extend_from_slice(&encoded_primary_key);
+    identity.extend_from_slice(encoded_primary_key);
     RowIdentity::from_bytes(identity)
 }
 
@@ -562,9 +598,123 @@ pub fn row_digest_preimage(
     server_version: &str,
 ) -> Result<Vec<u8>, DigestError> {
     require_nonempty_text(server_version, "server_version")?;
-    let row_body = encode_row_body(table, row)?;
-    let identity = row_identity(table, row.primary_key_json())?;
+    let key = encode_typed_value(table.primary_key_field().spec(), row.primary_key_json())?;
+    let body = encode_row_body(table, row.fields.len(), &key, |field| {
+        let raw = row
+            .fields
+            .iter()
+            .find(|v| v.field_id == field.field_id)
+            .ok_or_else(|| DigestError::new("row field missing"))?;
+        encode_typed_value(field.spec(), &raw.value_json)
+    })?;
+    row_digest_frame(
+        schema_hash,
+        &row_identity_from_key(table, &key)?,
+        &body,
+        server_version,
+    )
+}
 
+/// Computes identity and digest together for an already decoded, duplicate-free
+/// wire row. Nested JSON strings still require strict RFC 8785 validation.
+pub fn row_digest_from_value(
+    schema_hash: SchemaHash,
+    table: &CanonicalTable,
+    primary_key: &Value,
+    row: &Value,
+    server_version: &str,
+) -> Result<(RowIdentity, Sha256Digest), DigestError> {
+    let (identity, preimage) =
+        row_digest_value_preimage(schema_hash, table, primary_key, row, server_version)?;
+    Ok((identity, sha256_digest(&preimage)))
+}
+
+fn row_digest_value_preimage(
+    schema_hash: SchemaHash,
+    table: &CanonicalTable,
+    primary_key: &Value,
+    row: &Value,
+    server_version: &str,
+) -> Result<(RowIdentity, Vec<u8>), DigestError> {
+    let fields = row
+        .as_object()
+        .ok_or_else(|| DigestError::new("row is not a JSON object"))?;
+    digest_fields(
+        schema_hash,
+        table,
+        primary_key,
+        server_version,
+        fields.len(),
+        |field| {
+            let value = fields
+                .get(&field.field_id)
+                .ok_or_else(|| DigestError::new("row field missing"))?;
+            encode_typed_value_ref(field.spec(), value)
+        },
+    )
+}
+
+/// Normalize nested JSON from storage and hash exactly the bytes installed
+/// into the row. Wire verification still rejects noncanonical input.
+pub fn normalize_and_digest_row(
+    schema_hash: SchemaHash,
+    table: &CanonicalTable,
+    primary_key: &Value,
+    row: &mut Value,
+    server_version: &str,
+) -> Result<(RowIdentity, Sha256Digest), DigestError> {
+    let fields = row
+        .as_object_mut()
+        .ok_or_else(|| DigestError::new("row is not a JSON object"))?;
+    let (identity, preimage) = digest_fields(
+        schema_hash,
+        table,
+        primary_key,
+        server_version,
+        fields.len(),
+        |field| {
+            let value = fields
+                .get_mut(&field.field_id)
+                .ok_or_else(|| DigestError::new("row field missing"))?;
+            let spec = field.spec();
+            if spec.portable_type != PortableType::Json || value.is_null() {
+                return encode_typed_value_ref(spec, value);
+            }
+            let canonical = canonicalize_json(decode_json_string(value)?)?;
+            let mut encoded = vec![spec.portable_type.tag(), 0x01];
+            append_blob(&mut encoded, &canonical)?;
+            *value = Value::String(
+                String::from_utf8(canonical)
+                    .map_err(|_| DigestError::new("invalid UTF-8 in canonical JSON"))?,
+            );
+            Ok(encoded)
+        },
+    )?;
+    Ok((identity, sha256_digest(&preimage)))
+}
+
+fn digest_fields(
+    schema_hash: SchemaHash,
+    table: &CanonicalTable,
+    primary_key: &Value,
+    server_version: &str,
+    count: usize,
+    encode: impl FnMut(&CanonicalField) -> Result<Vec<u8>, DigestError>,
+) -> Result<(RowIdentity, Vec<u8>), DigestError> {
+    require_nonempty_text(server_version, "server_version")?;
+    let key = encode_typed_value_ref(table.primary_key_field().spec(), primary_key)?;
+    let body = encode_row_body(table, count, &key, encode)?;
+    let identity = row_identity_from_key(table, &key)?;
+    let preimage = row_digest_frame(schema_hash, &identity, &body, server_version)?;
+    Ok((identity, preimage))
+}
+
+fn row_digest_frame(
+    schema_hash: SchemaHash,
+    identity: &RowIdentity,
+    row_body: &[u8],
+    server_version: &str,
+) -> Result<Vec<u8>, DigestError> {
     let mut preimage = Vec::with_capacity(
         ROW_DIGEST_DOMAIN.len()
             + schema_hash.as_bytes().len()
@@ -576,7 +726,7 @@ pub fn row_digest_preimage(
     preimage.extend_from_slice(ROW_DIGEST_DOMAIN);
     preimage.extend_from_slice(schema_hash.as_bytes());
     append_blob(&mut preimage, identity.as_bytes())?;
-    append_blob(&mut preimage, &row_body)?;
+    append_blob(&mut preimage, row_body)?;
     append_text(&mut preimage, server_version)?;
     Ok(preimage)
 }
@@ -719,62 +869,32 @@ impl ScopeDigestWriter {
     }
 }
 
-fn encode_row_body(table: &CanonicalTable, row: &CanonicalRow) -> Result<Vec<u8>, DigestError> {
-    if row.fields.len() != table.fields.len() {
+fn encode_row_body(
+    table: &CanonicalTable,
+    count: usize,
+    key: &[u8],
+    mut encode: impl FnMut(&CanonicalField) -> Result<Vec<u8>, DigestError>,
+) -> Result<Vec<u8>, DigestError> {
+    // Both input representations guarantee unique names. Equal cardinality and
+    // a successful lookup for every manifest field also exclude extra fields.
+    if count != table.fields.len() {
         return Err(DigestError::new("row field count does not match table"));
     }
-    let mut encoded_fields = Vec::with_capacity(row.fields.len());
-    let mut encoded_row_primary_key = None;
-    let mut seen = HashSet::with_capacity(row.fields.len());
-
-    for row_field in &row.fields {
-        if !seen.insert(row_field.field_id.as_str()) {
-            return Err(DigestError::new(format!(
-                "row has duplicate field_id {:?}",
-                row_field.field_id
-            )));
-        }
-        let field = table.field(&row_field.field_id).ok_or_else(|| {
-            DigestError::new(format!("row has unknown field_id {:?}", row_field.field_id))
-        })?;
-        let encoded = encode_typed_value(field.spec(), &row_field.value_json).map_err(|error| {
-            DigestError::new(format!(
-                "encode row field {:?}: {error}",
-                row_field.field_id
-            ))
-        })?;
-        if row_field.field_id == table.primary_key_field_id {
-            encoded_row_primary_key = Some(encoded.clone());
-        }
-        encoded_fields.push((&row_field.field_id, encoded));
-    }
-
-    for field in &table.fields {
-        if !seen.contains(field.field_id.as_str()) {
-            return Err(DigestError::new(format!(
-                "row omits field_id {:?}",
-                field.field_id
-            )));
-        }
-    }
-
-    let separate_primary_key =
-        encode_typed_value(table.primary_key_field().spec(), &row.primary_key_json)
-            .map_err(|error| DigestError::new(format!("encode separate primary key: {error}")))?;
-    if encoded_row_primary_key.as_deref() != Some(separate_primary_key.as_slice()) {
-        return Err(DigestError::new(
-            "row primary key does not match separate primary key",
-        ));
-    }
-
-    encoded_fields.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-    let field_count = u32::try_from(encoded_fields.len())
-        .map_err(|_| DigestError::new("row field count exceeds u32"))?;
+    let field_count =
+        u32::try_from(count).map_err(|_| DigestError::new("row field count exceeds u32"))?;
     let mut body = Vec::new();
     append_u32(&mut body, field_count);
-    for (field_id, value) in encoded_fields {
-        append_text(&mut body, field_id)?;
-        body.extend_from_slice(&value);
+    for field in &table.fields {
+        let encoded = encode(field).map_err(|error| {
+            DigestError::new(format!("encode row field {:?}: {error}", field.field_id))
+        })?;
+        if field.field_id == table.primary_key_field_id && encoded != key {
+            return Err(DigestError::new(
+                "row primary key does not match separate primary key",
+            ));
+        }
+        append_text(&mut body, &field.field_id)?;
+        body.extend_from_slice(&encoded);
     }
     Ok(body)
 }
@@ -796,26 +916,24 @@ fn ordered_scope_entries(
     Ok(ordered)
 }
 
-fn typed_payload(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, DigestError> {
+fn typed_payload(spec: &FieldSpec, input: &Value) -> Result<Vec<u8>, DigestError> {
     match spec.portable_type {
         PortableType::String => {
-            let value = decode_json_string(raw_json)?;
+            let value = decode_json_string(input)?;
             let mut payload = Vec::new();
             append_blob(&mut payload, value.as_bytes())?;
             Ok(payload)
         }
         PortableType::Int => {
-            if !is_canonical_integer(raw_json) {
-                return Err(DigestError::new("int wire value is not canonical"));
-            }
-            let value = raw_json
-                .parse::<i32>()
-                .map_err(|_| DigestError::new("int wire value is outside int32"))?;
+            let value = input
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| DigestError::new("int wire value is outside int32"))?;
             Ok(value.to_be_bytes().to_vec())
         }
         PortableType::Int64 => {
-            let value = decode_json_string(raw_json)?;
-            if !is_canonical_integer(&value) {
+            let value = decode_json_string(input)?;
+            if !is_canonical_integer(value) {
                 return Err(DigestError::new("int64 wire value is not canonical"));
             }
             let value = value
@@ -824,12 +942,12 @@ fn typed_payload(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, DigestErro
             Ok(value.to_be_bytes().to_vec())
         }
         PortableType::Decimal => {
-            let value = decode_json_string(raw_json)?;
-            if !is_canonical_decimal(&value) {
+            let value = decode_json_string(input)?;
+            if !is_canonical_decimal(value) {
                 return Err(DigestError::new("decimal wire value is not canonical"));
             }
             validate_decimal_bounds(
-                &value,
+                value,
                 spec.precision.expect("decimal FieldSpec has precision"),
                 spec.scale.expect("decimal FieldSpec has scale"),
             )?;
@@ -838,49 +956,42 @@ fn typed_payload(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, DigestErro
             Ok(payload)
         }
         PortableType::Float => {
-            let value = parse_json_value(raw_json, false)?;
-            let number = value
+            let number = input
                 .as_f64()
-                .filter(|number| number.is_finite())
+                .filter(|n| n.is_finite())
                 .ok_or_else(|| DigestError::new("float wire value is not finite binary64"))?;
-            let canonical = serde_json_canonicalizer::to_vec(&value).map_err(|error| {
-                DigestError::new(format!("canonicalize float wire value: {error}"))
-            })?;
-            if canonical != raw_json.as_bytes() {
-                return Err(DigestError::new("float wire value is not canonical"));
-            }
             let bits = if number == 0.0 { 0.0 } else { number }.to_bits();
             Ok(bits.to_be_bytes().to_vec())
         }
-        PortableType::Boolean => match raw_json {
-            "false" => Ok(vec![0x00]),
-            "true" => Ok(vec![0x01]),
+        PortableType::Boolean => match input.as_bool() {
+            Some(false) => Ok(vec![0x00]),
+            Some(true) => Ok(vec![0x01]),
             _ => Err(DigestError::new("boolean wire value is not true or false")),
         },
         PortableType::Datetime => {
-            let value = decode_json_string(raw_json)?;
-            validate_datetime(&value)?;
+            let value = decode_json_string(input)?;
+            validate_datetime(value)?;
             let mut payload = Vec::new();
             append_blob(&mut payload, value.as_bytes())?;
             Ok(payload)
         }
         PortableType::Date => {
-            let value = decode_json_string(raw_json)?;
-            validate_date(&value)?;
+            let value = decode_json_string(input)?;
+            validate_date(value)?;
             let mut payload = Vec::new();
             append_blob(&mut payload, value.as_bytes())?;
             Ok(payload)
         }
         PortableType::Time => {
-            let value = decode_json_string(raw_json)?;
-            validate_time(&value)?;
+            let value = decode_json_string(input)?;
+            validate_time(value)?;
             let mut payload = Vec::new();
             append_blob(&mut payload, value.as_bytes())?;
             Ok(payload)
         }
         PortableType::Json => {
-            let value = decode_json_string(raw_json)?;
-            let canonical = canonicalize_json(&value)?;
+            let value = decode_json_string(input)?;
+            let canonical = canonicalize_json(value)?;
             if canonical != value.as_bytes() {
                 return Err(DigestError::new("nested JSON wire value is not canonical"));
             }
@@ -889,8 +1000,8 @@ fn typed_payload(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, DigestErro
             Ok(payload)
         }
         PortableType::Bytes => {
-            let value = decode_json_string(raw_json)?;
-            let decoded = decode_base64url(&value)?;
+            let value = decode_json_string(input)?;
+            let decoded = decode_base64url(value)?;
             let mut payload = Vec::new();
             append_blob(&mut payload, &decoded)?;
             Ok(payload)
@@ -898,11 +1009,9 @@ fn typed_payload(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, DigestErro
     }
 }
 
-fn decode_json_string(raw_json: &str) -> Result<String, DigestError> {
-    let value = parse_json_value(raw_json, false)?;
+fn decode_json_string(value: &Value) -> Result<&str, DigestError> {
     value
         .as_str()
-        .map(ToOwned::to_owned)
         .ok_or_else(|| DigestError::new("wire value is not a JSON string"))
 }
 
@@ -913,18 +1022,11 @@ fn canonicalize_json(value: &str) -> Result<Vec<u8>, DigestError> {
 }
 
 fn parse_json_value(raw_json: &str, i_json: bool) -> Result<Value, DigestError> {
-    let raw_json = raw_json.trim();
     if raw_json.is_empty() {
         return Err(DigestError::new("JSON value is empty"));
     }
-    validate_json_document(raw_json, i_json)?;
-    serde_json::from_str(raw_json)
-        .map_err(|error| DigestError::new(format!("decode JSON value: {error}")))
-}
-
-fn validate_json_document(raw_json: &str, i_json: bool) -> Result<(), DigestError> {
     let mut deserializer = serde_json::Deserializer::from_str(raw_json);
-    let value = StrictJson::deserialize(&mut deserializer)
+    let value = crate::contract::deserialize_strict_json_value(&mut deserializer)
         .map_err(|error| DigestError::new(format!("decode JSON value: {error}")))?;
     deserializer
         .end()
@@ -933,122 +1035,11 @@ fn validate_json_document(raw_json: &str, i_json: bool) -> Result<(), DigestErro
         let mut values_and_names = 0;
         validate_i_json(&value, 0, &mut values_and_names)?;
     }
-    Ok(())
-}
-
-#[derive(Debug)]
-enum StrictJson {
-    Null,
-    Boolean,
-    Number(f64),
-    String(String),
-    Array(Vec<StrictJson>),
-    Object(Vec<(String, StrictJson)>),
-}
-
-impl<'de> Deserialize<'de> for StrictJson {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrictJsonVisitor;
-
-        impl<'de> Visitor<'de> for StrictJsonVisitor {
-            type Value = StrictJson;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("one JSON value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::Null)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::Null)
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::Boolean)
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::Number(value as f64))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::Number(value as f64))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::Number(value))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::String(value))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(StrictJson::String(value.to_owned()))
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some(value) = sequence.next_element::<StrictJson>()? {
-                    values.push(value);
-                }
-                Ok(StrictJson::Array(values))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut entries = Vec::new();
-                let mut seen = HashSet::new();
-                while let Some((key, value)) = map.next_entry::<String, StrictJson>()? {
-                    if !seen.insert(key.clone()) {
-                        return Err(serde::de::Error::custom("duplicate JSON object member"));
-                    }
-                    entries.push((key, value));
-                }
-                Ok(StrictJson::Object(entries))
-            }
-        }
-
-        deserializer.deserialize_any(StrictJsonVisitor)
-    }
+    Ok(value)
 }
 
 fn validate_i_json(
-    value: &StrictJson,
+    value: &Value,
     depth: usize,
     values_and_names: &mut usize,
 ) -> Result<(), DigestError> {
@@ -1060,18 +1051,19 @@ fn validate_i_json(
     }
 
     match value {
-        StrictJson::Null | StrictJson::Boolean => Ok(()),
-        StrictJson::Number(number) => {
-            if !number.is_finite() {
-                return Err(DigestError::new("JSON number is outside finite binary64"));
-            }
+        Value::Null | Value::Bool(_) => Ok(()),
+        Value::Number(number) => {
+            let number = number
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| DigestError::new("JSON number is outside finite binary64"))?;
             if number.fract() == 0.0 && number.abs() > MAX_SAFE_JSON_INTEGER {
                 return Err(DigestError::new("JSON integer is outside the safe range"));
             }
             Ok(())
         }
-        StrictJson::String(value) => validate_i_json_string(value),
-        StrictJson::Array(values) => {
+        Value::String(value) => validate_i_json_string(value),
+        Value::Array(values) => {
             if depth >= MAX_JSON_DEPTH {
                 return Err(DigestError::new("JSON exceeds the nesting limit"));
             }
@@ -1080,7 +1072,7 @@ fn validate_i_json(
             }
             Ok(())
         }
-        StrictJson::Object(entries) => {
+        Value::Object(entries) => {
             if depth >= MAX_JSON_DEPTH {
                 return Err(DigestError::new("JSON exceeds the nesting limit"));
             }
@@ -1567,7 +1559,13 @@ mod tests {
                     .expect("raw JSON must be a string"),
             );
             if vector["valid"].as_bool().expect("valid must be boolean") {
-                assert_expected_bytes(&vector, &result.expect("valid vector must encode"));
+                let encoded = result.expect("valid vector must encode");
+                assert_expected_bytes(&vector, &encoded);
+                let value = serde_json::from_str(input["raw_json"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    encode_typed_value_ref(&field_spec(&input["field_spec"]), &value).unwrap(),
+                    encoded
+                );
             } else {
                 assert!(result.is_err(), "{}", vector["vector_id"]);
             }
@@ -1626,11 +1624,31 @@ mod tests {
                             .as_str()
                             .expect("server version must be a string"),
                     )?;
+                    let key = serde_json::from_str(row.primary_key_json()).unwrap();
+                    let value = serde_json::from_str(input["row_json"].as_str().unwrap()).unwrap();
+                    let version = input["server_version"].as_str().unwrap();
+                    let identity = row_identity(&table, row.primary_key_json())?;
+                    let (direct_id, direct_preimage) =
+                        row_digest_value_preimage(schema_hash, &table, &key, &value, version)
+                            .unwrap();
+                    assert_eq!(direct_id, identity);
+                    assert_eq!(direct_preimage, preimage);
+                    assert_eq!(
+                        row_digest_from_value(schema_hash, &table, &key, &value, version).unwrap(),
+                        (identity, digest)
+                    );
                     Ok((preimage, Some(digest)))
                 })
             };
             if vector["valid"].as_bool().expect("valid must be boolean") {
                 let (bytes, digest) = result.expect("valid vector must encode");
+                if vector["kind"] == "row_identity" {
+                    let key = serde_json::from_str(input["pk_json"].as_str().unwrap()).unwrap();
+                    assert_eq!(
+                        row_identity_from_value(&table, &key).unwrap().as_bytes(),
+                        bytes
+                    );
+                }
                 assert_expected_bytes(&vector, &bytes);
                 if let Some(digest) = digest {
                     assert_eq!(
@@ -1643,6 +1661,75 @@ mod tests {
             } else {
                 assert!(result.is_err(), "{}", vector["vector_id"]);
             }
+        }
+    }
+
+    #[test]
+    fn direct_binary64_encoding_matches_frozen_wire_boundaries() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../conformance/protocol/float-wire-boundaries-v1.json"
+        ))
+        .unwrap();
+        let spec = FieldSpec::new(PortableType::Float, false, None, None).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let value = Value::from(case["source"].as_str().unwrap().parse::<f64>().unwrap());
+            assert_eq!(
+                encode_typed_value_ref(&spec, &value).unwrap(),
+                encode_typed_value(&spec, case["canonical"].as_str().unwrap()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_rows_match_serialized_validation_and_framing() {
+        let table = CanonicalTable::new(
+            "t",
+            "id",
+            [
+                ("z", PortableType::Float, true),
+                ("id", PortableType::Int, false),
+                ("a", PortableType::Json, false),
+            ]
+            .into_iter()
+            .map(|(name, kind, nullable)| {
+                CanonicalField::new(name, FieldSpec::new(kind, nullable, None, None).unwrap())
+                    .unwrap()
+            })
+            .collect(),
+        )
+        .unwrap();
+        let hash = SchemaHash::from_bytes([17; 32]);
+        let mut stored =
+            serde_json::json!({"id":-1,"z":1e-7,"a":"{ \"z\": [true, null, 1.0], \"a\": 2 }"});
+        let key = Value::from(-1);
+        let (identity, digest) =
+            normalize_and_digest_row(hash, &table, &key, &mut stored, "v").unwrap();
+        assert_eq!(stored["a"], r#"{"a":2,"z":[true,null,1]}"#);
+        let wire =
+            CanonicalRow::from_json("-1", &serde_json_canonicalizer::to_string(&stored).unwrap())
+                .unwrap();
+        assert_eq!(identity, row_identity(&table, "-1").unwrap());
+        assert_eq!(digest, row_digest(hash, &table, &wire, "v").unwrap());
+        assert_ne!(digest, row_digest(hash, &table, &wire, "v2").unwrap());
+        stored["a"] = Value::from(r#"{"x":1,"x":2}"#);
+        assert!(normalize_and_digest_row(hash, &table, &key, &mut stored, "v").is_err());
+        for row in [
+            serde_json::json!({"id":-1,"z":-0.0,"a":"{}"}),
+            serde_json::json!({"id":-1,"z":1e-7,"a":"[true]"}),
+            serde_json::json!({"id":-1,"z":null,"a":"{}"}),
+            serde_json::json!({"id":0,"z":null,"a":"{}"}),
+            serde_json::json!({"id":-1,"z":false,"a":"{}"}),
+            serde_json::json!({"id":-1,"z":null,"a":"[ 1 ]"}),
+            serde_json::json!({"id":-1,"z":null,"a":"[9007199254740992]"}),
+            serde_json::json!({"id":-1,"extra":null,"a":"{}"}),
+            serde_json::json!({"id":-1,"a":"{}"}),
+        ] {
+            let wire =
+                CanonicalRow::from_json("-1", &serde_json_canonicalizer::to_string(&row).unwrap())
+                    .unwrap();
+            let reference = row_digest_preimage(hash, &table, &wire, "v");
+            let direct = row_digest_value_preimage(hash, &table, &Value::from(-1), &row, "v");
+            assert_eq!(reference.ok(), direct.ok().map(|(_, bytes)| bytes));
         }
     }
 
@@ -1844,61 +1931,54 @@ mod tests {
     #[test]
     fn i_json_validation_enforces_counts_depth_and_noncharacters() {
         let mut count = 2;
-        validate_i_json(&StrictJson::Null, 0, &mut count).expect("one value must be valid");
+        validate_i_json(&Value::Null, 0, &mut count).expect("one value must be valid");
         assert_eq!(count, 3);
 
         let mut count = MAX_JSON_VALUES_AND_NAMES - 1;
-        validate_i_json(&StrictJson::Null, 0, &mut count).expect("limit must be inclusive");
+        validate_i_json(&Value::Null, 0, &mut count).expect("limit must be inclusive");
         assert_eq!(count, MAX_JSON_VALUES_AND_NAMES);
-        assert!(validate_i_json(&StrictJson::Null, 0, &mut count).is_err());
+        assert!(validate_i_json(&Value::Null, 0, &mut count).is_err());
 
-        let array = StrictJson::Array(vec![StrictJson::Null]);
+        let array = Value::Array(vec![Value::Null]);
         let mut count = 0;
         validate_i_json(&array, MAX_JSON_DEPTH - 1, &mut count)
             .expect("last supported nesting level must be valid");
         let mut count = 0;
         assert!(validate_i_json(&array, MAX_JSON_DEPTH, &mut count).is_err());
 
-        let object = StrictJson::Object(vec![(
-            "name".into(),
-            StrictJson::Array(vec![StrictJson::Null]),
-        )]);
+        let object = serde_json::json!({"name": [null]});
         let mut count = 0;
         validate_i_json(&object, 0, &mut count).expect("object must be valid I-JSON");
         assert_eq!(count, 4);
 
         let mut count = 0;
-        validate_i_json(&StrictJson::Number(MAX_SAFE_JSON_INTEGER), 0, &mut count)
+        validate_i_json(&Value::from(MAX_SAFE_JSON_INTEGER), 0, &mut count)
             .expect("largest safe integer must be valid");
         let mut count = 0;
-        assert!(validate_i_json(
-            &StrictJson::Number(MAX_SAFE_JSON_INTEGER + 1.0),
-            0,
-            &mut count,
-        )
-        .is_err());
+        assert!(validate_i_json(&Value::from(MAX_SAFE_JSON_INTEGER + 1.0), 0, &mut count).is_err());
 
-        let mut nested_array = StrictJson::Null;
+        let mut nested_array = Value::Null;
         for _ in 0..MAX_JSON_DEPTH {
-            nested_array = StrictJson::Array(vec![nested_array]);
+            nested_array = Value::Array(vec![nested_array]);
         }
         let mut count = 0;
         validate_i_json(&nested_array, 0, &mut count).expect("maximum array depth must be valid");
-        nested_array = StrictJson::Array(vec![nested_array]);
+        nested_array = Value::Array(vec![nested_array]);
         let mut count = 0;
         assert!(validate_i_json(&nested_array, 0, &mut count).is_err());
 
-        let mut nested_object = StrictJson::Null;
+        let mut nested_object = Value::Null;
         for _ in 0..MAX_JSON_DEPTH {
-            nested_object = StrictJson::Object(vec![("name".into(), nested_object)]);
+            nested_object =
+                Value::Object(serde_json::Map::from_iter([("name".into(), nested_object)]));
         }
         let mut count = 0;
         validate_i_json(&nested_object, 0, &mut count).expect("maximum object depth must be valid");
-        nested_object = StrictJson::Object(vec![("name".into(), nested_object)]);
+        nested_object = Value::Object(serde_json::Map::from_iter([("name".into(), nested_object)]));
         let mut count = 0;
         assert!(validate_i_json(&nested_object, 0, &mut count).is_err());
 
-        let object = StrictJson::Object(vec![("name".into(), StrictJson::Null)]);
+        let object = serde_json::json!({"name": null});
         let mut count = MAX_JSON_VALUES_AND_NAMES - 3;
         validate_i_json(&object, 0, &mut count).expect("object count limit must be inclusive");
         assert_eq!(count, MAX_JSON_VALUES_AND_NAMES);

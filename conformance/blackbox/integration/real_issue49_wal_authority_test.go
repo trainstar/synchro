@@ -1592,7 +1592,7 @@ func TestRealIssue49AdapterDelegationAndServerScopes(t *testing.T) {
 		},
 		{
 			name:     "rebuild",
-			function: "synchro.synchro_rebuild(pg_catalog.text,pg_catalog.jsonb)",
+			function: "synchro.synchro_rebuild_wire(pg_catalog.text,pg_catalog.jsonb)",
 			path:     "/sync/rebuild",
 			payload: map[string]any{
 				"client_id":         client.ID,
@@ -1741,6 +1741,8 @@ var issue49HealthCheckNames = []string{
 	"wal_byte_lag",
 	"wal_time_lag",
 	"assignment_function",
+	"integrity_faults",
+	"wal_retention",
 }
 
 func openIssue49Admin(t *testing.T, ctx context.Context, harness *blackbox.Harness) *sql.DB {

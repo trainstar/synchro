@@ -173,8 +173,10 @@ fn collect_expired_rebuilds(client: &mut SpiClient<'_>, batch_size: i32) -> i64 
     let session_ids: Vec<String> = client
         .select(
             "SELECT session_id::text AS session_id
-             FROM synchro.sync_rebuild_sessions
+             FROM synchro.sync_rebuild_sessions s
              WHERE expires_at <= pg_catalog.now()
+                OR EXISTS (SELECT FROM synchro.sync_client_retirements r
+                           WHERE (r.user_id, r.client_id) = (s.user_id, s.client_id))
              ORDER BY expires_at, session_id
              LIMIT $1
              FOR UPDATE SKIP LOCKED",
@@ -196,56 +198,43 @@ fn collect_expired_rebuilds(client: &mut SpiClient<'_>, batch_size: i32) -> i64 
         if remaining_budget <= 0 {
             break;
         }
-        // Delete child pages and staged rows within the global remaining row budget
-        // before removing the session row (foreign keys use ON DELETE RESTRICT and
-        // immutability triggers permit deletion once expires_at <= now()).
-        let pages_deleted = client
-            .update(
-                "WITH doomed AS (
-                     SELECT ctid
-                     FROM synchro.sync_rebuild_pages
-                     WHERE session_id = $1::uuid
-                     LIMIT $2
-                 )
-                 DELETE FROM synchro.sync_rebuild_pages target
-                 USING doomed
-                 WHERE target.ctid = doomed.ctid
-                 RETURNING target.session_id",
-                None,
-                &[session_id.as_str().into(), remaining_budget.into()],
-            )
-            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild pages: {error}"))
-            .len() as i64;
-        remaining_budget = remaining_budget.saturating_sub(pages_deleted);
-        if remaining_budget <= 0 {
-            break;
-        }
-        let staged_deleted = client
-            .update(
-                "WITH doomed AS (
-                     SELECT ctid
-                     FROM synchro.sync_rebuild_staged_rows
-                     WHERE session_id = $1::uuid
-                     LIMIT $2
-                 )
-                 DELETE FROM synchro.sync_rebuild_staged_rows target
-                 USING doomed
-                 WHERE target.ctid = doomed.ctid
-                 RETURNING target.session_id",
-                None,
-                &[session_id.as_str().into(), remaining_budget.into()],
-            )
-            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild staged rows: {error}"))
-            .len() as i64;
-        remaining_budget = remaining_budget.saturating_sub(staged_deleted);
-        if remaining_budget <= 0 {
-            break;
+        for table in [
+            "sync_rebuild_pages",
+            "sync_rebuild_chunks",
+            "sync_rebuild_staged_rows",
+        ] {
+            let deleted = client
+                .update(
+                    &format!(
+                        "WITH doomed AS (
+                         SELECT ctid FROM synchro.{table}
+                         WHERE session_id = $1::uuid LIMIT $2
+                     )
+                     DELETE FROM synchro.{table} target
+                     USING doomed WHERE target.ctid = doomed.ctid
+                     RETURNING target.session_id"
+                    ),
+                    None,
+                    &[session_id.as_str().into(), remaining_budget.into()],
+                )
+                .unwrap_or_else(|error| pgrx::error!("collecting rebuild children: {error}"))
+                .len() as i64;
+            remaining_budget -= deleted;
+            if remaining_budget == 0 {
+                return deleted_sessions;
+            }
         }
         let deleted = client
             .update(
                 "DELETE FROM synchro.sync_rebuild_sessions s
                  WHERE s.session_id = $1::uuid
-                   AND s.expires_at <= pg_catalog.now()
+                   AND (s.expires_at <= pg_catalog.now()
+                        OR EXISTS (SELECT FROM synchro.sync_client_retirements r
+                                   WHERE (r.user_id, r.client_id) = (s.user_id, s.client_id)))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synchro.sync_rebuild_chunks c
+                       WHERE c.session_id = s.session_id
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM synchro.sync_rebuild_pages p
                        WHERE p.session_id = s.session_id

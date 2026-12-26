@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -404,6 +405,12 @@ func TestRealWALPipeline(t *testing.T) {
 
 	firstID := "00000000-0000-0000-0000-000000009101"
 	secondID := "00000000-0000-0000-0000-000000009102"
+	// Make both source commits available to a single peek and verify their
+	// effects share a worker transaction while retaining distinct WAL positions.
+	release, err := harness.Operator().HoldWALWorkerGate(ctx)
+	if err != nil {
+		t.Fatalf("hold worker for independent source commits: %v", err)
+	}
 	err = harness.Source().CommitInReverseBeginOrder(
 		ctx,
 		"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, $2, $3)",
@@ -411,6 +418,9 @@ func TestRealWALPipeline(t *testing.T) {
 		"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, $2, $3)",
 		[]any{secondID, "diagnostic-user", "second-begun-first-committed"},
 	)
+	if releaseErr := release(ctx); releaseErr != nil {
+		t.Fatalf("release worker after source commits: %v", releaseErr)
+	}
 	if err != nil {
 		t.Fatalf("commit source transactions: %v", err)
 	}
@@ -429,6 +439,9 @@ func TestRealWALPipeline(t *testing.T) {
 	}
 	if len(observation.Records) != 2 {
 		t.Fatalf("WAL record count = %d, want 2; %s", len(observation.Records), harness.FailureDiagnostics())
+	}
+	if observation.MaterializationTransactions != 1 || observation.Records[0].CommitLSN == observation.Records[1].CommitLSN {
+		t.Fatalf("expected separate source positions in one worker transaction: %#v", observation)
 	}
 	if observation.Records[0].RecordID != secondID || observation.Records[1].RecordID != firstID {
 		t.Fatalf("WAL commit order = [%s, %s], want [%s, %s]", observation.Records[0].RecordID, observation.Records[1].RecordID, secondID, firstID)
@@ -1836,6 +1849,33 @@ func postSync(t *testing.T, ctx context.Context, baseURL, token, path string, pa
 	return status, response
 }
 
+// Rebuilding many scopes or pages can exhaust the per-client burst.
+// Only retry an explicitly rate-limited rebuild with an identical body.
+func sendSyncRequest(client *http.Client, request *http.Request) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		response, err := client.Do(request)
+		if err != nil || request.URL.Path != "/sync/rebuild" || response.StatusCode != http.StatusTooManyRequests || attempt >= 3 {
+			return response, err
+		}
+		delay, err := strconv.ParseUint(response.Header.Get("Retry-After"), 10, 32)
+		if err != nil || delay == 0 || request.GetBody == nil {
+			return response, nil
+		}
+		response.Body.Close()
+		ctx := request.Context()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(delay) * time.Second):
+		}
+		request = request.Clone(ctx)
+		request.Body, err = request.GetBody()
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 func executeSyncRequest(ctx context.Context, baseURL, token, path string, payload map[string]any) (int, map[string]any, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -1847,7 +1887,7 @@ func executeSyncRequest(ctx context.Context, baseURL, token, path string, payloa
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+	response, err := sendSyncRequest(&http.Client{Timeout: 30 * time.Second}, request)
 	if err != nil {
 		return 0, nil, errors.New("send sync request failed")
 	}

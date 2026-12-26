@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/trainstar/synchro/api/go/internal/jsonnumber"
@@ -826,11 +825,7 @@ func decodeDigest(value string) ([]byte, error) {
 }
 
 func canonicalJSON(raw any) ([]byte, error) {
-	var output []byte
-	if err := appendCanonicalJSON(&output, raw); err != nil {
-		return nil, err
-	}
-	return output, nil
+	return jsonnumber.EncodeCanonical(raw, canonicalJSONNumber)
 }
 
 func canonicalizeRFC8785JSON(raw []byte) ([]byte, error) {
@@ -943,83 +938,6 @@ func validIJSONString(value string) bool {
 	return true
 }
 
-func appendCanonicalJSON(output *[]byte, value any) error {
-	switch value := value.(type) {
-	case nil:
-		*output = append(*output, "null"...)
-	case bool:
-		if value {
-			*output = append(*output, "true"...)
-		} else {
-			*output = append(*output, "false"...)
-		}
-	case string:
-		if !utf8.ValidString(value) {
-			return errors.New("JSON string contains invalid UTF-8")
-		}
-		appendCanonicalJSONString(output, value)
-	case json.Number:
-		encoded, err := canonicalJSONNumber(value.String())
-		if err != nil {
-			return err
-		}
-		*output = append(*output, encoded...)
-	case int:
-		*output = strconv.AppendInt(*output, int64(value), 10)
-	case int32:
-		*output = strconv.AppendInt(*output, int64(value), 10)
-	case int64:
-		*output = strconv.AppendInt(*output, value, 10)
-	case uint:
-		*output = strconv.AppendUint(*output, uint64(value), 10)
-	case uint32:
-		*output = strconv.AppendUint(*output, uint64(value), 10)
-	case uint64:
-		*output = strconv.AppendUint(*output, value, 10)
-	case float64:
-		encoded, err := canonicalJSONNumber(strconv.FormatFloat(value, 'g', -1, 64))
-		if err != nil {
-			return err
-		}
-		*output = append(*output, encoded...)
-	case []any:
-		*output = append(*output, '[')
-		for index, element := range value {
-			if index > 0 {
-				*output = append(*output, ',')
-			}
-			if err := appendCanonicalJSON(output, element); err != nil {
-				return err
-			}
-		}
-		*output = append(*output, ']')
-	case map[string]any:
-		keys := make([]string, 0, len(value))
-		for key := range value {
-			if !utf8.ValidString(key) {
-				return errors.New("JSON object member name contains invalid UTF-8")
-			}
-			keys = append(keys, key)
-		}
-		sortJSONKeys(keys)
-		*output = append(*output, '{')
-		for index, key := range keys {
-			if index > 0 {
-				*output = append(*output, ',')
-			}
-			appendCanonicalJSONString(output, key)
-			*output = append(*output, ':')
-			if err := appendCanonicalJSON(output, value[key]); err != nil {
-				return err
-			}
-		}
-		*output = append(*output, '}')
-	default:
-		return fmt.Errorf("JSON value has unsupported type %T", value)
-	}
-	return nil
-}
-
 func canonicalJSONNumber(value string) (string, error) {
 	return canonicalJSONNumberWithSafeInteger(value, true)
 }
@@ -1037,59 +955,6 @@ func canonicalJSONNumberWithSafeInteger(value string, safeInteger bool) (string,
 		return "", errors.New("JSON integer is outside the safe range")
 	}
 	return encoded, nil
-}
-
-func appendCanonicalJSONString(output *[]byte, value string) {
-	*output = append(*output, '"')
-	for _, character := range value {
-		switch character {
-		case '"':
-			*output = append(*output, '\\', '"')
-		case '\\':
-			*output = append(*output, '\\', '\\')
-		case '\b':
-			*output = append(*output, '\\', 'b')
-		case '\f':
-			*output = append(*output, '\\', 'f')
-		case '\n':
-			*output = append(*output, '\\', 'n')
-		case '\r':
-			*output = append(*output, '\\', 'r')
-		case '\t':
-			*output = append(*output, '\\', 't')
-		default:
-			if character < 0x20 {
-				*output = append(*output, '\\', 'u', '0', '0', "0123456789abcdef"[character>>4], "0123456789abcdef"[character&0x0f])
-				continue
-			}
-			*output = append(*output, string(character)...)
-		}
-	}
-	*output = append(*output, '"')
-}
-
-func sortJSONKeys(keys []string) {
-	sort.Slice(keys, func(i, j int) bool { return compareUTF16(keys[i], keys[j]) < 0 })
-}
-
-func compareUTF16(left, right string) int {
-	leftUnits := utf16.Encode([]rune(left))
-	rightUnits := utf16.Encode([]rune(right))
-	for index := 0; index < len(leftUnits) && index < len(rightUnits); index++ {
-		if leftUnits[index] < rightUnits[index] {
-			return -1
-		}
-		if leftUnits[index] > rightUnits[index] {
-			return 1
-		}
-	}
-	if len(leftUnits) < len(rightUnits) {
-		return -1
-	}
-	if len(leftUnits) > len(rightUnits) {
-		return 1
-	}
-	return 0
 }
 
 func isLowerUUID(value string) bool {

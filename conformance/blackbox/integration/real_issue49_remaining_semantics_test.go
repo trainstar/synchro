@@ -1784,8 +1784,15 @@ func issue49RemainingProjectionBootstrap(t *testing.T) {
 	assertOutcomeValue(t, stale, table, "bootstrap-later-update")
 	deletedAttempt := realPushAttempt{client: client, batchID: "00000000-0000-4000-8e27-000000000023", mutationID: "00000000-0000-4000-8e27-000000000024", clientVersion: "2032-01-01T00:00:00.000000Z", value: "bootstrap-deleted-push"}
 	deleted := onlyOutcome(push(deletedAttempt, laterDeleteID, *later[laterDeleteID].StagedVersion), "rejected")
-	if deleted["status"] != "conflict" || deleted["code"] != "row_deleted" || deleted["server_version"] != later[laterDeleteID].RowVersion {
-		t.Fatalf("stale barrier version did not meet the later tombstone: %#v", deleted)
+	// The source was hard deleted in another transaction. Its retained
+	// version cannot authorize disclosure of the tombstone through RLS.
+	if deleted["status"] != "rejected_terminal" || deleted["code"] != "policy_rejected" {
+		t.Fatalf("stale barrier version authorized a hard-deleted target: %#v", deleted)
+	}
+	for _, field := range []string{"server_version", "server_row", "row_checksum"} {
+		if _, exposed := deleted[field]; exposed {
+			t.Fatalf("hard-deleted target disclosed %s", field)
+		}
 	}
 	currentAttempt := realPushAttempt{client: client, batchID: "00000000-0000-4000-8e27-000000000025", mutationID: "00000000-0000-4000-8e27-000000000026", clientVersion: "2032-01-01T00:00:00.000000Z", value: "bootstrap-current-push"}
 	currentPayload := realPushPayload(currentAttempt, table, laterUpdateID, later[laterUpdateID].RowVersion)

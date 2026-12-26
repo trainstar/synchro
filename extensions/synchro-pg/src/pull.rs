@@ -2,8 +2,9 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use synchro_core::change::ChangeOperation;
 use synchro_core::checksum::{
-    row_digest, row_identity, CanonicalField, CanonicalRow, CanonicalTable, ChecksumObject,
-    FieldSpec, PortableType, SchemaHash, ScopeDigestEntry, Sha256Digest,
+    normalize_and_digest_row, row_identity, row_identity_from_value, CanonicalField,
+    CanonicalTable, ChecksumObject, FieldSpec, PortableType, SchemaHash, ScopeDigestEntry,
+    Sha256Digest,
 };
 use synchro_core::contract::{
     ChangeRecord, Operation, ProtocolErrorCode, PullRequest, PullResponse,
@@ -683,10 +684,10 @@ fn final_scope_checksums_snapshot(
     Ok((Some(response), fills))
 }
 
-pub(crate) fn canonicalize_synced_row_data(
+fn map_synced_fields<'a>(
     table_reg: &TableRegistration,
-    data: &mut serde_json::Value,
-) -> Result<(), String> {
+    data: &'a mut serde_json::Value,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, String> {
     if let Some(obj) = data.as_object_mut() {
         for field in &table_reg.fields {
             if let Some(value) = obj.remove(&field.physical_column) {
@@ -700,32 +701,41 @@ pub(crate) fn canonicalize_synced_row_data(
             }
         }
 
-        for field in &table_reg.fields {
-            let Some(value) = obj.get_mut(&field.field_id) else {
-                continue;
-            };
-            if field.portable_type == "json" {
-                if let Some(json_text) = value.as_str() {
-                    let parsed: serde_json::Value =
-                        serde_json::from_str(json_text).map_err(|error| {
-                            format!("field {:?} has invalid JSON: {error}", field.field_id)
-                        })?;
-                    let canonical = serde_json_canonicalizer::to_vec(&parsed).map_err(|error| {
-                        format!(
-                            "field {:?} JSON is not canonicalizable: {error}",
-                            field.field_id
-                        )
-                    })?;
-                    *value = serde_json::Value::String(String::from_utf8(canonical).map_err(
-                        |error| format!("field {:?} JSON is not UTF-8: {error}", field.field_id),
-                    )?);
-                }
-            }
-        }
-        Ok(())
+        Ok(obj)
     } else {
         Err("wire row is not a JSON object".to_string())
     }
+}
+
+pub(crate) fn canonicalize_synced_row_data(
+    table_reg: &TableRegistration,
+    data: &mut serde_json::Value,
+) -> Result<(), String> {
+    let obj = map_synced_fields(table_reg, data)?;
+    for field in &table_reg.fields {
+        let Some(value) = obj.get_mut(&field.field_id) else {
+            continue;
+        };
+        if field.portable_type == "json" {
+            if let Some(json_text) = value.as_str() {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(json_text).map_err(|error| {
+                        format!("field {:?} has invalid JSON: {error}", field.field_id)
+                    })?;
+                let canonical = serde_json_canonicalizer::to_vec(&parsed).map_err(|error| {
+                    format!(
+                        "field {:?} JSON is not canonicalizable: {error}",
+                        field.field_id
+                    )
+                })?;
+                *value =
+                    serde_json::Value::String(String::from_utf8(canonical).map_err(|error| {
+                        format!("field {:?} JSON is not UTF-8: {error}", field.field_id)
+                    })?);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn canonical_table(table_reg: &TableRegistration) -> Result<CanonicalTable, String> {
@@ -812,13 +822,9 @@ pub(crate) fn typed_primary_key_bytes(
     record_id: &str,
 ) -> Result<Vec<u8>, String> {
     let primary_key_json = row_primary_key_json(table_reg, record_id)?;
-    row_identity(
-        &canonical_table(table_reg)?,
-        &serde_json::to_string(&primary_key_json)
-            .map_err(|error| format!("encoding primary key: {error}"))?,
-    )
-    .map(|identity| identity.into_bytes())
-    .map_err(|error| format!("encoding row identity: {error}"))
+    row_identity_from_value(&canonical_table(table_reg)?, &primary_key_json)
+        .map(|identity| identity.into_bytes())
+        .map_err(|error| format!("encoding row identity: {error}"))
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -840,19 +846,79 @@ pub(crate) fn synced_row_digest_with_schema_hash(
     server_version: &str,
     schema_hash: SchemaHash,
 ) -> Result<Sha256Digest, String> {
-    let mut canonical = data.clone();
-    canonicalize_synced_row_data(table_reg, &mut canonical)?;
-    let table = canonical_table(table_reg)?;
-    let primary_key_json = row_primary_key_json(table_reg, record_id)?;
-    let row = CanonicalRow::from_json(
-        serde_json::to_string(&primary_key_json)
-            .map_err(|error| format!("encoding primary key: {error}"))?,
-        &serde_json_canonicalizer::to_string(&canonical)
-            .map_err(|error| format!("encoding wire row: {error}"))?,
-    )
-    .map_err(|error| format!("canonical row is invalid: {error}"))?;
-    row_digest(schema_hash, &table, &row, server_version)
-        .map_err(|error| format!("computing row digest: {error}"))
+    Ok(PreparedTable::new(table_reg, schema_hash)?
+        .canonicalize(data.clone(), record_id, server_version)?
+        .digest)
+}
+
+/// The registration owns the validated physical to logical field mapping.
+pub(crate) struct PreparedTable<'a> {
+    pub(crate) registration: &'a TableRegistration,
+    table: std::borrow::Cow<'a, CanonicalTable>,
+    schema_hash: SchemaHash,
+}
+
+pub(crate) struct CanonicalizedRow {
+    pub data: serde_json::Value,
+    pub primary_key: serde_json::Value,
+    pub identity: Vec<u8>,
+    pub digest: Sha256Digest,
+}
+
+impl<'a> PreparedTable<'a> {
+    pub(crate) fn new(
+        registration: &'a TableRegistration,
+        schema_hash: SchemaHash,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            registration,
+            table: std::borrow::Cow::Owned(canonical_table(registration)?),
+            schema_hash,
+        })
+    }
+
+    pub(crate) fn from_cached(
+        registration: &'a TableRegistration,
+        schema_hash: SchemaHash,
+        table: &'a CanonicalTable,
+    ) -> Self {
+        Self {
+            registration,
+            table: std::borrow::Cow::Borrowed(table),
+            schema_hash,
+        }
+    }
+
+    pub(crate) fn identity(&self, record_id: &str) -> Result<Vec<u8>, String> {
+        let key = row_primary_key_json(self.registration, record_id)?;
+        row_identity_from_value(&self.table, &key)
+            .map(|identity| identity.into_bytes())
+            .map_err(|error| format!("encoding row identity: {error}"))
+    }
+
+    pub(crate) fn canonicalize(
+        &self,
+        mut data: serde_json::Value,
+        record_id: &str,
+        version: &str,
+    ) -> Result<CanonicalizedRow, String> {
+        map_synced_fields(self.registration, &mut data)?;
+        let primary_key = row_primary_key_json(self.registration, record_id)?;
+        let (identity, digest) = normalize_and_digest_row(
+            self.schema_hash,
+            &self.table,
+            &primary_key,
+            &mut data,
+            version,
+        )
+        .map_err(|error| format!("computing row digest: {error}"))?;
+        Ok(CanonicalizedRow {
+            data,
+            primary_key,
+            identity: identity.into_bytes(),
+            digest,
+        })
+    }
 }
 
 /// Load registry within an existing SPI context.
@@ -1286,6 +1352,30 @@ const fn operation_rank(operation: ChangeOperation) -> u8 {
     }
 }
 
+// The pull already validated the active registry under its read lock.
+// Only historical projections need another generation's catalog checks.
+fn projection_table<'a>(
+    client: &SpiClient<'_>,
+    active: &'a TableRegistration,
+    generation: i64,
+    historical: &'a mut std::collections::HashMap<i64, Vec<TableRegistration>>,
+) -> Result<&'a TableRegistration, String> {
+    if active.registry_generation == generation {
+        return Ok(active);
+    }
+    let tables = match historical.entry(generation) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+            crate::registry::load_registry_generation_from_client(client, generation)
+                .map_err(|_| "pull projection registry is unavailable".to_string())?,
+        ),
+    };
+    tables
+        .iter()
+        .find(|candidate| candidate.table_name == active.table_name)
+        .ok_or_else(|| "pull projection table is unavailable".to_string())
+}
+
 fn build_contract_changes(
     client: &SpiClient<'_>,
     registry: &[TableRegistration],
@@ -1329,25 +1419,12 @@ fn build_contract_changes(
                     entry.projection_registry_generation.ok_or_else(|| {
                         "pull upsert projection registry generation is missing".to_string()
                     })?;
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    registries_by_generation.entry(projection_generation)
-                {
-                    entry.insert(
-                        crate::registry::load_registry_generation_from_client(
-                            client,
-                            projection_generation,
-                        )
-                        .map_err(|_| {
-                            "pull upsert projection registry is unavailable".to_string()
-                        })?,
-                    );
-                }
-                let projection_table = registries_by_generation
-                    .get(&projection_generation)
-                    .expect("projection registry generation was loaded")
-                    .iter()
-                    .find(|candidate| candidate.table_name == entry.table_name)
-                    .ok_or_else(|| "pull upsert projection table is unavailable".to_string())?;
+                let projection_table = projection_table(
+                    client,
+                    table,
+                    projection_generation,
+                    &mut registries_by_generation,
+                )?;
                 let schema_hash = match schema_hashes_by_generation.get(&projection_generation) {
                     Some(schema_hash) => *schema_hash,
                     None => {
@@ -1396,25 +1473,12 @@ fn build_contract_changes(
                         entry.projection_registry_generation.ok_or_else(|| {
                             "pull delete projection registry generation is missing".to_string()
                         })?;
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        registries_by_generation.entry(projection_generation)
-                    {
-                        entry.insert(
-                            crate::registry::load_registry_generation_from_client(
-                                client,
-                                projection_generation,
-                            )
-                            .map_err(|_| {
-                                "pull delete projection registry is unavailable".to_string()
-                            })?,
-                        );
-                    }
-                    let projection_table = registries_by_generation
-                        .get(&projection_generation)
-                        .expect("projection registry generation was loaded")
-                        .iter()
-                        .find(|candidate| candidate.table_name == entry.table_name)
-                        .ok_or_else(|| "pull delete projection table is unavailable".to_string())?;
+                    let projection_table = projection_table(
+                        client,
+                        table,
+                        projection_generation,
+                        &mut registries_by_generation,
+                    )?;
                     let schema_hash = match schema_hashes_by_generation.get(&projection_generation)
                     {
                         Some(schema_hash) => *schema_hash,

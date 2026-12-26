@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -89,7 +90,7 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 				}
 				return registration
 			}
-			var predecessorRegistration string
+			expectedRegistration := "null"
 			if retainsAssignmentRegistration {
 				database := registerRealScopeAssignmentFunction(t, ctx, harness, 8)
 				if origin.version == "0.4.0-rc.2" {
@@ -111,7 +112,39 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 					clientUser); err != nil {
 					t.Fatalf("insert predecessor client assignment: %v", err)
 				}
-				predecessorRegistration = observeAssignmentRegistration()
+				// rc.5 authenticates the function's security attributes as well
+				// as its definition. Derive the expected digest before the update.
+				catalog, err := admin.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatalf("open predecessor catalog: %v", err)
+				}
+				defer catalog.Rollback()
+				// Match the migration's visibility rules for pg_get_functiondef.
+				if _, err := catalog.ExecContext(ctx, "SET LOCAL search_path = pg_catalog, synchro, pg_temp"); err != nil {
+					t.Fatalf("set fingerprint search path: %v", err)
+				}
+				var owner, security, acl, config, definition, legacy string
+				if err := catalog.QueryRowContext(ctx, `
+					SELECT p.proowner::text, p.prosecdef::int::text, COALESCE(p.proacl::text, ''),
+					       COALESCE(p.proconfig::text, ''), pg_get_functiondef(p.oid), registration.definition_sha256
+					FROM synchro.sync_assignment_function registration
+					JOIN pg_catalog.pg_proc p ON p.oid = registration.function_oid
+					WHERE singleton`).Scan(&owner, &security, &acl, &config, &definition, &legacy); err != nil {
+					t.Fatalf("read predecessor assignment function: %v", err)
+				}
+				if err := catalog.Commit(); err != nil {
+					t.Fatalf("finish predecessor catalog read: %v", err)
+				}
+				if legacy != fmt.Sprintf("%x", sha256.Sum256([]byte(definition))) {
+					t.Fatal("invalid predecessor assignment fingerprint")
+				}
+				input := strings.Join([]string{"synchro:v3:fn-fingerprint:v1", owner, security, acl, config, definition}, "\x00")
+				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
+				if err := admin.QueryRowContext(ctx, `
+					SELECT jsonb_set($1::jsonb, '{definition_sha256}', to_jsonb($2::text))::text`,
+					observeAssignmentRegistration(), digest).Scan(&expectedRegistration); err != nil {
+					t.Fatalf("derive upgraded assignment registration: %v", err)
+				}
 			}
 			clientToken, err := harness.NativeBearerToken(ctx, clientUser, time.Now())
 			if err != nil {
@@ -159,7 +192,7 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 			}
 			// The update must keep client, assignment, checkpoint, push ledger,
 			// and row state.
-			retainedClientState := func() string {
+			retainedClientState := func(registration string) string {
 				t.Helper()
 				var state string
 				if err := admin.QueryRowContext(ctx, `
@@ -187,12 +220,12 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 					    'source', (SELECT jsonb_build_object('id', item.id, 'owner_id', item.owner_id, 'value', item.value,
 					                                         'updated_at', item.updated_at, 'deleted_at', item.deleted_at)
 					               FROM public.cf_items item WHERE item.id = $3::uuid)
-					)::text`, clientUser, clientID, pushedID, observeAssignmentRegistration()).Scan(&state); err != nil {
+					)::text`, clientUser, clientID, pushedID, registration).Scan(&state); err != nil {
 					t.Fatalf("observe retained client state: %v", err)
 				}
 				return state
 			}
-			predecessorState := retainedClientState()
+			predecessorState := retainedClientState(expectedRegistration)
 
 			// The worker gate keeps the validated field addition pending.
 			// Legacy origins retain an unknown source requirement.
@@ -292,7 +325,7 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 			t.Logf("extension catalog snapshot lines: updated=%d clean=%d", len(catalogs.Updated), len(catalogs.Clean))
 
 			// The same client continues with its predecessor identity and cursors.
-			if state := retainedClientState(); state != predecessorState {
+			if state := retainedClientState(observeAssignmentRegistration()); state != predecessorState {
 				t.Fatalf("update from %s changed retained client state:\nbefore=%s\nafter=%s", origin.version, predecessorState, state)
 			}
 			replay, _ := issue49RawSync(t, ctx, harness.AdapterURL(), clientToken, "/sync/push", pushPayload)
@@ -300,7 +333,7 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 				t.Fatalf("push replay after the update from %s changed its response:\nfirst=%d %s\nreplay=%d %s",
 					origin.version, firstPush.Status, firstPush.Body, replay.Status, replay.Body)
 			}
-			if state := retainedClientState(); state != predecessorState {
+			if state := retainedClientState(observeAssignmentRegistration()); state != predecessorState {
 				t.Fatalf("push replay after the update from %s changed durable state:\nbefore=%s\nafter=%s", origin.version, predecessorState, state)
 			}
 			if retainsAssignmentRegistration {
@@ -316,8 +349,8 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 					if !returnedNull {
 						t.Fatalf("NULL-name registration returned a non-NULL result: %s", call)
 					}
-					if after := observeAssignmentRegistration(); after != predecessorRegistration {
-						t.Fatalf("NULL-name registration changed retained state: %s\nbefore=%s\nafter=%s", call, predecessorRegistration, after)
+					if after := observeAssignmentRegistration(); after != expectedRegistration {
+						t.Fatalf("NULL-name registration changed retained state: %s\nbefore=%s\nafter=%s", call, expectedRegistration, after)
 					}
 				}
 				var registered bool
@@ -334,7 +367,7 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 					       (to_jsonb(registration) - 'max_scopes' - 'registered_at') =
 					       ($1::jsonb - 'max_scopes' - 'registered_at')
 					FROM synchro.sync_assignment_function registration
-					WHERE singleton`, predecessorRegistration).Scan(&unbounded, &sameDefinition); err != nil {
+					WHERE singleton`, expectedRegistration).Scan(&unbounded, &sameDefinition); err != nil {
 					t.Fatalf("observe the retained unbounded registration: %v", err)
 				}
 				if !unbounded || !sameDefinition {
@@ -668,10 +701,31 @@ func TestRealExtensionUpdateRepairsRetainedDecoderPoison(t *testing.T) {
 				t.Errorf("resume WAL materialization during cleanup: %v", err)
 			}
 		}()
+		warmBoundary := loadRealWALIdleSample(t, ctx, openIssue49Admin(t, ctx, harness)).slot.String
 		commitTypeChange(t, "text", changedID)
 		walPaused = false
 		if err := resumeWAL(ctx); err != nil {
 			t.Fatalf("resume WAL materialization after the Relation refresh: %v", err)
+		}
+		// The upgraded registry pins the physical type and typmod. The
+		// worker must reject drift without acknowledging the changed row.
+		admin := openIssue49Admin(t, ctx, harness)
+		waitForRealWALIdleCondition(t, 10*time.Second, "worker did not block on physical type drift", func() (bool, any) {
+			var blocked bool
+			if err := admin.QueryRowContext(ctx, `
+				SELECT state = 'blocked' FROM synchro.sync_wal_worker_state
+				WHERE worker_id = 'synchro_wal_consumer'`).Scan(&blocked); err != nil {
+				t.Fatalf("observe worker after type change: %v", err)
+			}
+			return blocked, blocked
+		})
+		if sample := loadRealWALIdleSample(t, ctx, admin); !sample.aligned() || sample.slot.String != warmBoundary {
+			t.Fatalf("worker advanced across physical type drift: before=%s after=%+v", warmBoundary, sample)
+		}
+		// Restore the registered type. The queued WAL still contains the
+		// text Relation and must replay on the same worker without poison.
+		if _, err := admin.ExecContext(ctx, "ALTER TABLE public.cf_items ALTER COLUMN value TYPE varchar(256)"); err != nil {
+			t.Fatalf("restore registered column type: %v", err)
 		}
 		waitForRealWALRecords(t, ctx, harness, "cf_items", changedID)
 		refreshed, err := harness.Operator().ObserveWALPoisonRecovery(ctx, poisonID)

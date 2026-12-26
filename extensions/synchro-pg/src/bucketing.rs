@@ -119,6 +119,19 @@ pub(crate) fn evaluate_as_function_owner<T>(
                 false,
             );
         }
+        // SAFETY: SAVE confines the plan policy to this restricted owner nest.
+        unsafe {
+            pg_sys::set_config_option(
+                c"plan_cache_mode".as_ptr(),
+                c"force_generic_plan".as_ptr(),
+                pg_sys::GucContext::PGC_USERSET,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_SAVE,
+                true,
+                0,
+                false,
+            );
+        }
         evaluation()
     }))
     .finally(move || unsafe {

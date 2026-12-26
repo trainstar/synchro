@@ -3839,16 +3839,18 @@
 
         let user = sql_literal(user_id);
         let client = sql_literal(client_id);
-        dblink_exec(
-            driver_name,
-            &format!(
-                "DELETE FROM sync_rebuild_staged_rows
-                 WHERE session_id IN (
-                     SELECT session_id FROM sync_rebuild_sessions
-                     WHERE user_id = {user} AND client_id = {client}
-                 )"
-            ),
-        );
+        for table in ["sync_rebuild_pages", "sync_rebuild_chunks", "sync_rebuild_staged_rows"] {
+            dblink_exec(
+                driver_name,
+                &format!(
+                    "DELETE FROM synchro.{table}
+                     WHERE session_id IN (
+                         SELECT session_id FROM synchro.sync_rebuild_sessions
+                         WHERE user_id = {user} AND client_id = {client}
+                     )"
+                ),
+            );
+        }
         dblink_exec(
             driver_name,
             &format!(
@@ -4005,16 +4007,18 @@
         dblink_exec(driver_name, "COMMIT");
         let contender_text = dblink_get_result(contender_name);
 
-        dblink_exec(
-            driver_name,
-            &format!(
-                "DELETE FROM sync_rebuild_staged_rows
-                 WHERE session_id IN (
-                     SELECT session_id FROM sync_rebuild_sessions
-                     WHERE user_id = {user} AND client_id = {client}
-                 )"
-            ),
-        );
+        for table in ["sync_rebuild_pages", "sync_rebuild_chunks", "sync_rebuild_staged_rows"] {
+            dblink_exec(
+                driver_name,
+                &format!(
+                    "DELETE FROM synchro.{table}
+                     WHERE session_id IN (
+                         SELECT session_id FROM synchro.sync_rebuild_sessions
+                         WHERE user_id = {user} AND client_id = {client}
+                     )"
+                ),
+            );
+        }
         dblink_exec(
             driver_name,
             &format!(
@@ -4668,6 +4672,23 @@
              WHERE rebuild_id = '44444444-4444-4444-4444-444444444444'",
         )
         .unwrap();
+        Spi::run(
+            "INSERT INTO sync_rebuild_sessions (
+                 user_id, client_id, rebuild_id, scope_id, client_generation,
+                 schema_version, schema_hash, stream_generation,
+                 membership_generation, retention_generation,
+                 boundary_position_kind, accepted_write_epoch, page_limit,
+                 snapshot_checksum, staged_row_count, storage_version
+             )
+             SELECT user_id, client_id, gen_random_uuid(), scope_id, client_generation,
+                    schema_version, schema_hash, stream_generation,
+                    membership_generation, retention_generation,
+                    boundary_position_kind, accepted_write_epoch, page_limit,
+                    snapshot_checksum, 1, 2 FROM sync_rebuild_sessions;
+             INSERT INTO sync_rebuild_chunks
+             SELECT session_id, 0, 1, 1, '[{}]'::bytea, sha256('[{}]')
+             FROM sync_rebuild_sessions WHERE storage_version = 2"
+        ).unwrap();
         let active = active_orders_generation();
         Spi::run(&format!(
             "INSERT INTO sync_stream_resets (

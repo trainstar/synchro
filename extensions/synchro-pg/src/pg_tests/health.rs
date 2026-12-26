@@ -430,11 +430,16 @@
         setup_test_tables();
         set_test_publication_generated_columns("stored");
         create_generated_column_fixture();
-        Spi::run(&format!(
-            "SELECT {}",
-            generated_fixture_registration("ARRAY['value_upper']")
-        ))
-        .expect("register published stored generated field");
+        #[cfg(feature = "pg18")]
+        let registration = generated_fixture_registration("ARRAY['value_upper']");
+        #[cfg(not(feature = "pg18"))]
+        let registration = {
+            // Earlier publications can only start with a regular, published field.
+            Spi::run("ALTER TABLE test_generated_items ALTER COLUMN value_length DROP EXPRESSION")
+                .expect("make value_length publishable");
+            generated_fixture_registration("ARRAY[]::text[]")
+        };
+        Spi::run(&format!("SELECT {registration}")).expect("register published field");
         activate_pending_registry_for_test();
 
         let database: String = Spi::get_one("SELECT current_database()::text")
@@ -447,7 +452,15 @@
         let published_detail =
             crate::health::load_readiness_status_with_configuration(configuration.clone())
                 .detail();
+        #[cfg(feature = "pg18")]
         set_test_publication_generated_columns("none");
+        #[cfg(not(feature = "pg18"))]
+        Spi::run(
+            "ALTER TABLE test_generated_items DROP COLUMN value_length;
+             ALTER TABLE test_generated_items ADD COLUMN value_length INTEGER
+                 GENERATED ALWAYS AS (length(value)) STORED",
+        )
+        .expect("replace registered field with an unpublished generated column");
         let unpublished_detail =
             crate::health::load_readiness_status_with_configuration(configuration).detail();
 

@@ -1,12 +1,48 @@
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
 use synchro_core::checksum::Sha256Digest;
 
+/// PostgreSQL pads unequal multi-array unnest inputs with NULL. Check every
+/// vector before converting any of them to a PostgreSQL array datum.
+macro_rules! checked_arrays {
+    ($count:expr, $($column:ident),+ $(,)?) => {{
+        let expected = $count;
+        if [$($column.len()),+].iter().any(|&len| len != expected) {
+            Err("array parameter lengths differ")
+        } else {
+            Ok([$(pgrx::datum::DatumWithOid::from($column)),+])
+        }
+    }};
+}
+pub(crate) use checked_arrays;
+
+/// Transpose a bounded slice in one pass, keeping the SQL bind order explicit.
+macro_rules! column_arrays {
+    ($rows:expr, |$row:ident| $($column:ident = $value:expr),+ $(,)?) => {{
+        let rows = $rows;
+        let count = rows.len();
+        $(let mut $column = Vec::with_capacity(count);)+
+        for $row in rows {
+            $($column.push($value);)+
+        }
+        $crate::spi_helpers::checked_arrays!(count, $($column),+)
+    }};
+}
+pub(crate) use column_arrays;
+
 pub(crate) const JSONB_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn jsonb_batches<'a, T>(
     items: &'a [T],
     maximum_rows: usize,
     payload: impl Fn(&'a T) -> &'a serde_json::Value,
+) -> Result<Vec<&'a [T]>, String> {
+    encoded_batches(items, maximum_rows, |item| (payload(item), 0))
+}
+
+pub(crate) fn encoded_batches<'a, T, P: serde::Serialize>(
+    items: &'a [T],
+    maximum_rows: usize,
+    payload: impl Fn(&'a T) -> (P, usize),
 ) -> Result<Vec<&'a [T]>, String> {
     struct EncodedSize(usize);
 
@@ -24,6 +60,20 @@ pub(crate) fn jsonb_batches<'a, T>(
         }
     }
 
+    sized_batches(items, maximum_rows, |item| {
+        let (value, overhead) = payload(item);
+        let mut encoded = EncodedSize(overhead);
+        serde_json::to_writer(&mut encoded, &value)
+            .map_err(|error| format!("measuring JSON batch payload: {error}"))?;
+        Ok(encoded.0)
+    })
+}
+
+pub(crate) fn sized_batches<'a, T>(
+    items: &'a [T],
+    maximum_rows: usize,
+    size: impl Fn(&'a T) -> Result<usize, String>,
+) -> Result<Vec<&'a [T]>, String> {
     if maximum_rows == 0 {
         return Err("JSON batch row bound must be positive".to_string());
     }
@@ -31,20 +81,18 @@ pub(crate) fn jsonb_batches<'a, T>(
     let mut start = 0;
     let mut bytes = 0usize;
     for (index, item) in items.iter().enumerate() {
-        let mut encoded = EncodedSize(0);
-        serde_json::to_writer(&mut encoded, payload(item))
-            .map_err(|error| format!("measuring JSON batch payload: {error}"))?;
+        let encoded = size(item)?;
         // A single large row keeps its existing limit. Only grouping uses this byte target.
         if index > start
             && (index - start == maximum_rows
                 || bytes >= JSONB_BATCH_BYTES
-                || encoded.0 > JSONB_BATCH_BYTES - bytes)
+                || encoded > JSONB_BATCH_BYTES - bytes)
         {
             batches.push(&items[start..index]);
             start = index;
             bytes = 0;
         }
-        bytes += encoded.0;
+        bytes += encoded;
     }
     if start < items.len() {
         batches.push(&items[start..]);

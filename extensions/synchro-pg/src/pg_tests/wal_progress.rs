@@ -470,3 +470,38 @@
             assert_eq!(passed["reason"], "slot_acknowledgement_unknown", "{passed}");
         }
     }
+
+    #[pg_test]
+    fn poll_runtime_requires_both_singletons() {
+        // Logical slot creation must precede the XID assigned by writable SPI.
+        Spi::connect(|client| {
+            client.select(
+                "SELECT pg_create_logical_replication_slot('synchro_poll_test', 'pgoutput')",
+                None,
+                &[],
+            ).unwrap();
+        });
+        Spi::run("SET LOCAL jit = on").unwrap();
+        Spi::run(
+            "CREATE PUBLICATION synchro_pub;
+             UPDATE synchro.sync_runtime_state
+             SET active_slot_name = 'synchro_poll_test', active_publication_name = p.pubname,
+                 active_publication_oid = p.oid FROM pg_publication p WHERE p.pubname = 'synchro_pub';
+             UPDATE synchro.sync_wal_progress
+             SET generation_start_lsn = s.confirmed_flush_lsn, processed_end_lsn = s.confirmed_flush_lsn
+             FROM pg_replication_slots s WHERE s.slot_name = 'synchro_poll_test'"
+        ).unwrap();
+        let initial = crate::bgworker::poll_runtime_for_test();
+        Spi::run("ANALYZE synchro.sync_runtime_state; ANALYZE synchro.sync_wal_progress").unwrap();
+        let analyzed = crate::bgworker::poll_runtime_for_test();
+        let missing = ["sync_runtime_state", "sync_wal_progress"].map(|table| {
+            crate::push::run_in_subtransaction(|| {
+                Spi::run(&format!("DELETE FROM synchro.{table}")).unwrap();
+                (crate::bgworker::poll_runtime_for_test(), false)
+            })
+        });
+        Spi::run("SELECT pg_drop_replication_slot('synchro_poll_test')").unwrap();
+        initial.unwrap();
+        analyzed.unwrap();
+        assert!(missing.iter().all(Result::is_err));
+    }

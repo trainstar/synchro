@@ -404,3 +404,61 @@ func newRealBlackboxClient(adapterURL, token string) *blackbox.Client {
 		}),
 	}
 }
+
+func TestRealWALRegistryRejectsLiveDrift(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	harness, _ := provisionRealProofHarness(t, ctx)
+	admin := openIssue49Admin(t, ctx, harness)
+	waitForRealWALIdleReady(t, ctx, admin)
+	worker, err := harness.Operator().CurrentWALWorkerPID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert := func(id string) {
+		t.Helper()
+		if err := harness.Source().ExecContext(ctx,
+			"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, 'diagnostic-user', 'catalog probe')", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warm := "00000000-0000-4000-8c01-000000000100"
+	insert(warm)
+	waitForRealWALIdleRecord(t, ctx, harness, warm, 20*time.Second, "")
+
+	for index, change := range []struct{ name, apply, restore string }{
+		{"relation", "ALTER TABLE public.cf_items REPLICA IDENTITY FULL", "ALTER TABLE public.cf_items REPLICA IDENTITY DEFAULT"},
+		{"ACL", "REVOKE SELECT ON public.cf_items FROM synchro_owner", "GRANT SELECT ON public.cf_items TO synchro_owner"},
+		{"RLS", "ALTER TABLE public.cf_items DISABLE ROW LEVEL SECURITY", "ALTER TABLE public.cf_items ENABLE ROW LEVEL SECURITY"},
+		{"function", "ALTER FUNCTION public.cf_items_membership(uuid) COST 101", "ALTER FUNCTION public.cf_items_membership(uuid) COST 100"},
+	} {
+		id := fmt.Sprintf("00000000-0000-4000-8c01-%012d", 101+index)
+		if _, err := admin.ExecContext(ctx, change.apply); err != nil {
+			t.Fatal(err)
+		}
+		insert(id)
+		waitForRealWALIdleCondition(t, 15*time.Second, change.name+" drift did not block materialization", func() (bool, any) {
+			var blocked, pending bool
+			if err := admin.QueryRowContext(ctx, `
+				SELECT state = 'blocked', EXISTS (
+					SELECT FROM synchro.sync_write_fences
+					WHERE new_record_id = $1 AND coverage = 'pending'
+				) AND NOT EXISTS (
+					SELECT FROM synchro.sync_captured_rows WHERE record_id = $1
+				) FROM synchro.sync_wal_worker_state WHERE worker_id = 'synchro_wal_consumer'`, id).Scan(&blocked, &pending); err != nil {
+				t.Fatal(err)
+			}
+			if !pending {
+				t.Fatalf("worker published a write during %s drift", change.name)
+			}
+			return blocked, blocked
+		})
+		if _, err := admin.ExecContext(ctx, change.restore); err != nil {
+			t.Fatal(err)
+		}
+		waitForRealWALIdleRecord(t, ctx, harness, id, 20*time.Second, "")
+		if pid, err := harness.Operator().CurrentWALWorkerPID(ctx); err != nil || pid != worker {
+			t.Fatalf("worker changed after %s drift, pid %d, want %d, error %v", change.name, pid, worker, err)
+		}
+	}
+}

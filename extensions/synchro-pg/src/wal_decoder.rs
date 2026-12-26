@@ -120,16 +120,177 @@ pub struct WalTransaction {
 
 type DecodedTransactionRecords = (Vec<WalEvent>, Vec<WalTruncate>, Vec<WalLogicalMessage>);
 
-#[derive(Serialize, Deserialize)]
 enum SpillRecord {
     Event(WalEvent),
     Truncate(WalTruncate),
     Message(WalLogicalMessage),
 }
 
+// Each private frame starts with a pgoutput tag. Integers use network byte
+// order, names and tuple bytes use u32 lengths, and images use u16 counts.
+fn malformed_spill() -> DecodeError {
+    DecodeError::SpillIo("invalid WAL spill frame".to_string())
+}
+
+#[derive(Default)]
+struct SpillFrame(Vec<u8>);
+
+impl SpillFrame {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        if bytes.len() > MAX_SPILL_FRAME_BYTES - self.0.len() {
+            return Err(malformed_spill());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| malformed_spill())?;
+        self.put(&len.to_be_bytes())?;
+        self.put(bytes)
+    }
+
+    fn relation(&mut self, key: &RelationKey, ordinal: u64) -> Result<(), DecodeError> {
+        self.put(&ordinal.to_be_bytes())?;
+        self.put(&key.oid.to_be_bytes())?;
+        self.blob(key.namespace.as_bytes())?;
+        self.blob(key.name.as_bytes())
+    }
+
+    fn image(&mut self, image: &Option<TupleImage>) -> Result<(), DecodeError> {
+        let Some(image) = image else {
+            return self.put(&[0]);
+        };
+        self.put(&[1])?;
+        let count = u16::try_from(image.len()).map_err(|_| malformed_spill())?;
+        self.put(&count.to_be_bytes())?;
+        for (name, value) in image {
+            self.blob(name.as_bytes())?;
+            match value {
+                TupleValue::Null => self.put(&[COL_NULL])?,
+                TupleValue::Unchanged => self.put(&[COL_UNCHANGED])?,
+                TupleValue::Text(bytes) => {
+                    self.put(&[COL_TEXT])?;
+                    self.blob(bytes)?;
+                }
+                TupleValue::Binary(bytes) => {
+                    self.put(&[COL_BINARY])?;
+                    self.blob(bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, record: &SpillRecord) -> Result<&[u8], DecodeError> {
+        self.0.clear();
+        match record {
+            SpillRecord::Event(event) => {
+                self.put(&[match event.operation {
+                    ChangeOperation::Insert => INSERT_MSG,
+                    ChangeOperation::Update => UPDATE_MSG,
+                    ChangeOperation::Delete => DELETE_MSG,
+                }])?;
+                self.relation(&event.relation, event.event_ordinal)?;
+                self.image(&event.before)?;
+                self.image(&event.after)?;
+            }
+            SpillRecord::Truncate(truncate) => {
+                self.put(&[TRUNCATE_MSG])?;
+                self.relation(&truncate.relation, truncate.event_ordinal)?;
+            }
+            SpillRecord::Message(message) => {
+                self.put(&[LOGICAL_MSG])?;
+                self.put(&message.message_lsn.to_be_bytes())?;
+                self.put(&message.event_boundary.to_be_bytes())?;
+                self.blob(message.prefix.as_bytes())?;
+                self.blob(&message.content)?;
+            }
+        }
+        Ok(&self.0)
+    }
+}
+
+impl Cursor<'_> {
+    fn spill_name(&mut self) -> Result<String, DecodeError> {
+        let name = std::str::from_utf8(self.read_len_bytes()?).map_err(|_| malformed_spill())?;
+        if name.contains('\0') {
+            return Err(malformed_spill());
+        }
+        Ok(name.to_owned())
+    }
+
+    fn spill_image(&mut self) -> Result<Option<TupleImage>, DecodeError> {
+        match self.read_u8()? {
+            0 => return Ok(None),
+            1 => (),
+            _ => return Err(malformed_spill()),
+        }
+        let count = usize::from(self.read_u16()?);
+        // Even a zero-length name needs a length and a value tag.
+        if count > self.remaining() / 5 {
+            return Err(malformed_spill());
+        }
+        let mut image = TupleImage::new();
+        for _ in 0..count {
+            let name = self.spill_name()?;
+            let value = self.read_tuple_value()?;
+            if image.insert(name, value).is_some() {
+                return Err(malformed_spill());
+            }
+        }
+        Ok(Some(image))
+    }
+
+    fn spill_record(&mut self) -> Result<SpillRecord, DecodeError> {
+        let tag = self.read_u8()?;
+        let record = match tag {
+            LOGICAL_MSG => SpillRecord::Message(WalLogicalMessage {
+                message_lsn: self.read_u64()?,
+                event_boundary: self.read_u64()?,
+                prefix: self.spill_name()?,
+                content: self.read_len_bytes()?.to_vec(),
+            }),
+            TRUNCATE_MSG | INSERT_MSG | UPDATE_MSG | DELETE_MSG => {
+                let event_ordinal = self.read_u64()?;
+                let oid = self.read_u32()?;
+                let relation = RelationKey::new(self.spill_name()?, self.spill_name()?, oid);
+                if tag == TRUNCATE_MSG {
+                    SpillRecord::Truncate(WalTruncate {
+                        relation,
+                        event_ordinal,
+                    })
+                } else {
+                    let before = self.spill_image()?;
+                    let after = self.spill_image()?;
+                    let operation = match (tag, before.is_some(), after.is_some()) {
+                        (INSERT_MSG, false, true) => ChangeOperation::Insert,
+                        (UPDATE_MSG, _, true) => ChangeOperation::Update,
+                        (DELETE_MSG, true, false) => ChangeOperation::Delete,
+                        _ => return Err(malformed_spill()),
+                    };
+                    SpillRecord::Event(WalEvent {
+                        operation,
+                        relation,
+                        event_ordinal,
+                        before,
+                        after,
+                    })
+                }
+            }
+            _ => return Err(malformed_spill()),
+        };
+        self.finish()?;
+        Ok(record)
+    }
+}
+
 struct SpillLog {
+    frame: SpillFrame,
     writer: BufWriter<File>,
     record_count: usize,
+    framed_bytes: usize,
+    write_time: std::time::Duration,
 }
 
 impl SpillLog {
@@ -159,7 +320,10 @@ impl SpillLog {
                     }
                     return Ok(Self {
                         writer: BufWriter::new(file),
+                        frame: SpillFrame::default(),
                         record_count: 0,
+                        framed_bytes: 0,
+                        write_time: std::time::Duration::ZERO,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -176,19 +340,20 @@ impl SpillLog {
     }
 
     fn append(&mut self, record: &SpillRecord) -> Result<(), DecodeError> {
-        let payload = serde_json::to_vec(record)
-            .map_err(|error| DecodeError::SpillIo(format!("encoding WAL spill record: {error}")))?;
-        if payload.len() > MAX_SPILL_FRAME_BYTES {
-            return Err(DecodeError::SpillIo(
-                "WAL spill record exceeds maximum bounded frame size".to_string(),
-            ));
-        }
+        let started = std::time::Instant::now();
+        let payload = self.frame.encode(record)?;
+        let total = self
+            .framed_bytes
+            .checked_add(4 + payload.len())
+            .ok_or_else(malformed_spill)?;
         let len = u32::try_from(payload.len())
             .map_err(|_| DecodeError::SpillIo("WAL spill record exceeds u32".to_string()))?;
         self.writer
             .write_all(&len.to_be_bytes())
-            .and_then(|()| self.writer.write_all(&payload))
+            .and_then(|()| self.writer.write_all(payload))
             .map_err(|error| DecodeError::SpillIo(format!("writing WAL spill file: {error}")))?;
+        self.write_time += started.elapsed();
+        self.framed_bytes = total;
         self.record_count += 1;
         Ok(())
     }
@@ -212,6 +377,8 @@ impl SpillLog {
             DecodeError::SpillIo(format!("restoring WAL spill position: {error}"))
         })?;
         cloned.record_count = self.record_count;
+        cloned.framed_bytes = self.framed_bytes;
+        cloned.write_time = self.write_time;
         Ok(cloned)
     }
 
@@ -225,6 +392,11 @@ impl SpillLog {
             .map_err(|error| DecodeError::SpillIo(format!("finishing WAL spill file: {error}")))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| DecodeError::SpillIo(format!("rewinding WAL spill file: {error}")))?;
+        if file.metadata().map_err(|_| malformed_spill())?.len() != self.framed_bytes as u64 {
+            return Err(malformed_spill());
+        }
+        let mut remaining = self.framed_bytes;
+        let mut buf = self.frame.0;
         let mut reader = BufReader::new(file);
         let mut events = Vec::new();
         let mut truncates = Vec::new();
@@ -235,22 +407,27 @@ impl SpillLog {
                 DecodeError::SpillIo(format!("reading WAL spill frame: {error}"))
             })?;
             let len = u32::from_be_bytes(len_buf) as usize;
-            if len > MAX_SPILL_FRAME_BYTES {
+            if len == 0 || len > MAX_SPILL_FRAME_BYTES {
                 return Err(DecodeError::SpillIo(
                     "WAL spill frame exceeds maximum bounded size".to_string(),
                 ));
             }
-            let mut buf = vec![0u8; len];
+            remaining = remaining.checked_sub(4 + len).ok_or_else(malformed_spill)?;
+            buf.resize(len, 0);
             reader.read_exact(&mut buf).map_err(|error| {
                 DecodeError::SpillIo(format!("reading WAL spill payload: {error}"))
             })?;
-            match serde_json::from_slice::<SpillRecord>(&buf).map_err(|error| {
-                DecodeError::SpillIo(format!("decoding WAL spill payload: {error}"))
-            })? {
+            match Cursor::new(&buf)
+                .spill_record()
+                .map_err(|_| malformed_spill())?
+            {
                 SpillRecord::Event(event) => events.push(event),
                 SpillRecord::Truncate(truncate) => truncates.push(truncate),
                 SpillRecord::Message(message) => messages.push(message),
             }
+        }
+        if remaining != 0 {
+            return Err(malformed_spill());
         }
         Ok((events, truncates, messages))
     }
@@ -469,6 +646,17 @@ impl WalDecoder {
                     columns,
                 },
             );
+        }
+    }
+
+    pub(crate) fn pending_spill(&self) -> Option<(usize, usize, u128)> {
+        match &self.transaction.as_ref()?.storage {
+            TransactionStorage::Spilled(log) => Some((
+                log.record_count,
+                log.framed_bytes,
+                log.write_time.as_micros(),
+            )),
+            TransactionStorage::InMemory { .. } => None,
         }
     }
 
@@ -893,19 +1081,7 @@ impl WalDecoder {
         }
         let mut image = HashMap::with_capacity(ncols);
         for column in columns.iter().take(ncols) {
-            let col_type = cursor.read_u8()?;
-            let value = match col_type {
-                COL_NULL => TupleValue::Null,
-                COL_UNCHANGED => TupleValue::Unchanged,
-                COL_TEXT => TupleValue::Text(cursor.read_len_bytes()?.to_vec()),
-                COL_BINARY => TupleValue::Binary(cursor.read_len_bytes()?.to_vec()),
-                _ => {
-                    return Err(DecodeError::InvalidMessage(format!(
-                        "unknown tuple value tag {:?}",
-                        col_type as char
-                    )))
-                }
-            };
+            let value = cursor.read_tuple_value()?;
             image.insert(column.name.clone(), value);
         }
         Ok(image)
@@ -949,6 +1125,22 @@ impl<'a> Cursor<'a> {
 
     fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_tuple_value(&mut self) -> Result<TupleValue, DecodeError> {
+        let col_type = self.read_u8()?;
+        Ok(match col_type {
+            COL_NULL => TupleValue::Null,
+            COL_UNCHANGED => TupleValue::Unchanged,
+            COL_TEXT => TupleValue::Text(self.read_len_bytes()?.to_vec()),
+            COL_BINARY => TupleValue::Binary(self.read_len_bytes()?.to_vec()),
+            _ => {
+                return Err(DecodeError::InvalidMessage(format!(
+                    "unknown tuple value tag {:?}",
+                    col_type as char
+                )))
+            }
+        })
     }
 
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
@@ -1264,6 +1456,88 @@ mod tests {
         assert_eq!(result[0].events.len(), 2);
         assert_eq!(result[0].events[0].event_ordinal, 0);
         assert_eq!(result[0].events[1].event_ordinal, 1);
+    }
+
+    #[test]
+    fn binary_spill_preserves_images_ordinals_and_message_boundaries() {
+        let relation = RelationKey::new("public", "items", 23);
+        let image = TupleImage::from([
+            ("a".into(), TupleValue::Text(vec![0, 255])),
+            ("b".into(), TupleValue::Binary(vec![0, 254, 128])),
+            ("c".into(), TupleValue::Null),
+            ("d".into(), TupleValue::Unchanged),
+        ]);
+        let message = WalLogicalMessage {
+            prefix: "synchro_fence".into(),
+            content: vec![0, 255, 1],
+            message_lsn: u64::MAX,
+            event_boundary: 8,
+        };
+        let mut log = SpillLog::create().unwrap();
+        log.append(&SpillRecord::Event(WalEvent {
+            operation: ChangeOperation::Update,
+            relation: relation.clone(),
+            event_ordinal: 7,
+            before: Some(image.clone()),
+            after: Some(image.clone()),
+        }))
+        .unwrap();
+        log.append(&SpillRecord::Message(message.clone())).unwrap();
+        let copy = log.try_clone().unwrap();
+        log.append(&SpillRecord::Truncate(WalTruncate {
+            relation: relation.clone(),
+            event_ordinal: 8,
+        }))
+        .unwrap();
+        assert!(copy.read_all().unwrap().1.is_empty());
+        let (events, truncates, messages) = log.read_all().unwrap();
+        assert_eq!(events[0].before.as_ref(), Some(&image));
+        assert_eq!(events[0].after, Some(image));
+        assert_eq!(events[0].event_ordinal, 7);
+        assert_eq!(events[0].relation, relation);
+        assert_eq!(truncates[0].relation, relation);
+        assert_eq!(truncates[0].event_ordinal, 8);
+        assert_eq!(messages, vec![message]);
+    }
+
+    #[test]
+    fn binary_spill_rejects_malformed_frames() {
+        let mut frame = SpillFrame::default();
+        let valid = frame
+            .encode(&SpillRecord::Message(WalLogicalMessage {
+                prefix: "x".into(),
+                content: vec![0, 1],
+                message_lsn: 10,
+                event_boundary: 2,
+            }))
+            .unwrap()
+            .to_vec();
+        for end in 0..valid.len() {
+            assert!(Cursor::new(&valid[..end]).spill_record().is_err());
+        }
+        for (index, byte) in [(0, 0), (17, 255), (21, 255), (22, 255)] {
+            let mut bad = valid.clone();
+            bad[index] = byte;
+            assert!(Cursor::new(&bad).spill_record().is_err());
+        }
+        let mut trailing = valid;
+        trailing.push(0);
+        assert!(Cursor::new(&trailing).spill_record().is_err());
+        for image in [
+            &[2][..],
+            &[1, 255, 255],
+            &[1, 0, 1, 0, 0, 0, 0, 42],
+            &[1, 0, 2, 0, 0, 0, 0, COL_NULL, 0, 0, 0, 0, COL_NULL],
+        ] {
+            assert!(Cursor::new(image).spill_image().is_err());
+        }
+        for len in [0, 1, MAX_SPILL_FRAME_BYTES as u32 + 1, u32::MAX] {
+            let mut log = SpillLog::create().unwrap();
+            log.writer.write_all(&len.to_be_bytes()).unwrap();
+            log.record_count = 1;
+            log.framed_bytes = 4;
+            assert!(log.read_all().is_err());
+        }
     }
 
     #[test]

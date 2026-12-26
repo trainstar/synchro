@@ -8,9 +8,9 @@ diff --git a/extensions/synchro-pg/src/rebuild.rs b/extensions/synchro-pg/src/re
              return match load_stored_page(client, &session, row_ordinal) {
 -                Ok(Some(response)) => response_json(response),
 +                Ok(Some(_)) => match create_page(client, p_user_id, &session, row_ordinal) {
-+                    Ok(response) => response_json(response),
++                    Ok(response) => response,
 +                    Err(_) => integrity_failure_response(),
 +                },
                  Ok(None) if continuation.is_some() => {
                      match create_page(client, p_user_id, &session, row_ordinal) {
-                         Ok(response) => response_json(response),
+                         Ok(response) => response,

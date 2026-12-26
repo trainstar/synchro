@@ -337,15 +337,21 @@
                  $$SELECT 'global'::text$$,
                  'single_scope',
                  'id', 'updated_at', 'deleted_at', 'read_only'
-             );
-             SELECT tests.register_test_table(
+             )",
+        )
+        .expect("register read-only identity key");
+
+        let stored_key = "tests.register_test_table(
                  'test_generated_key_items',
                  $$SELECT 'global'::text$$,
                  'single_scope',
                  'id', 'updated_at', 'deleted_at', 'read_only'
-             )",
-        )
-        .expect("register read-only database-generated keys");
+             )";
+        // Logical publications can include stored generated keys starting with PG18.
+        #[cfg(feature = "pg18")]
+        Spi::run(&format!("SELECT {stored_key}")).expect("register published stored key");
+        #[cfg(not(feature = "pg18"))]
+        expect_registration_rejected(stored_key);
 
         assert_eq!(
             database_generated_key_registry_count("public.test_identity_always_key_items"),
@@ -353,7 +359,7 @@
         );
         assert_eq!(
             database_generated_key_registry_count("public.test_generated_key_items"),
-            1
+            i64::from(cfg!(feature = "pg18"))
         );
     }
 
