@@ -1,0 +1,39 @@
+# Reference CloudNativePG Cluster manifest for Synchro on PostgreSQL 18.
+#
+# Important operational notes:
+# - Build and push deploy/cloudnativepg/Dockerfile to your registry before applying.
+# - The synchro_pg background worker runs only on the primary instance.
+# - Logical replication slot failover across primary promotion requires PostgreSQL 17+
+#   slot synchronization configuration and failover testing in your target environment.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: synchro-pg
+spec:
+  instances: 1
+  imageName: ghcr.io/example/synchro-cnpg-postgres:18
+
+  bootstrap:
+    initdb:
+      database: synchro_app
+      owner: app
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS synchro_pg CASCADE;
+        - CREATE ROLE synchro_worker_login LOGIN REPLICATION NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+        - GRANT synchro_worker TO synchro_worker_login;
+        - CREATE PUBLICATION synchro_pub;
+
+  postgresql:
+    shared_preload_libraries:
+      - synchro_pg
+    parameters:
+      wal_level: logical
+      max_replication_slots: "10"
+      max_wal_senders: "10"
+      synchro.auto_start: "on"
+      synchro.database: synchro_app
+      synchro.worker_login: synchro_worker_login
+      synchro.publication: synchro_pub
+
+  storage:
+    size: 20Gi
