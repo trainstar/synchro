@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 @preconcurrency import GRDB
 
 private struct RebuildReceiptGroupKey: Hashable {
@@ -159,6 +160,78 @@ public final class SynchroClient: @unchecked Sendable {
     /// Delivers the initial snapshot and changed query results on the main queue.
     public func watch(_ sql: String, params: [(any DatabaseValueConvertible)?]? = nil, tables: [String], callback: @escaping @Sendable ([Row]) -> Void) -> any Cancellable {
         DatabaseCancellableWrapper(database.watch(sql, params: params, tables: tables, callback: callback))
+    }
+
+    /// Streams query snapshots for `sql` whenever any table in `tables` commits a change.
+    ///
+    /// Uses `.bufferingNewest(1)` so slow consumers always receive the latest snapshot
+    /// without unbounded memory growth. Cancels the underlying observer when the stream
+    /// terminates. Note that subscription starts when the stream is created.
+    public func watchStream(
+        _ sql: String,
+        params: [(any DatabaseValueConvertible)?]? = nil,
+        tables: [String]
+    ) -> AsyncStream<[Row]> {
+        AsyncStream<[Row]>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let state = OSAllocatedUnfairLock<(cancellable: (any Cancellable)?, terminated: Bool)>(
+                initialState: (nil, false)
+            )
+            continuation.onTermination = { _ in
+                let toCancel = state.withLock { current -> (any Cancellable)? in
+                    current.terminated = true
+                    let existing = current.cancellable
+                    current.cancellable = nil
+                    return existing
+                }
+                toCancel?.cancel()
+            }
+            let handle = self.watch(sql, params: params, tables: tables) { rows in
+                continuation.yield(rows)
+            }
+            let cancelImmediately = state.withLock { current -> Bool in
+                if current.terminated {
+                    return true
+                }
+                current.cancellable = handle
+                return false
+            }
+            if cancelImmediately {
+                handle.cancel()
+            }
+        }
+    }
+
+    /// Streams the current `SyncStatus` immediately followed by subsequent transitions
+    /// using `.bufferingNewest(1)` until the consumer cancels iteration.
+    public func statusStream() -> AsyncStream<SyncStatus> {
+        AsyncStream<SyncStatus>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let state = OSAllocatedUnfairLock<(cancellable: (any Cancellable)?, terminated: Bool)>(
+                initialState: (nil, false)
+            )
+            continuation.onTermination = { _ in
+                let toCancel = state.withLock { current -> (any Cancellable)? in
+                    current.terminated = true
+                    let existing = current.cancellable
+                    current.cancellable = nil
+                    return existing
+                }
+                toCancel?.cancel()
+            }
+            continuation.yield(self.getSyncStatus())
+            let handle = self.onStatusChange { status in
+                continuation.yield(status)
+            }
+            let cancelImmediately = state.withLock { current -> Bool in
+                if current.terminated {
+                    return true
+                }
+                current.cancellable = handle
+                return false
+            }
+            if cancelImmediately {
+                handle.cancel()
+            }
+        }
     }
 
     // MARK: - Lifecycle

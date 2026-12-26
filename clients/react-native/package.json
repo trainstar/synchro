@@ -16,6 +16,7 @@
       "types": "./lib/typescript/src/inspection.d.ts",
       "default": "./lib/module/inspection.js"
     },
+    "./app.plugin": "./app.plugin.js",
     "./tooling-patches/apply": "./tooling-patches/apply.cjs",
     "./tooling-patches/cli-config-android-20.2.0.patch": "./tooling-patches/cli-config-android-20.2.0.patch",
     "./tooling-patches/cli-clean-20.2.0.patch": "./tooling-patches/cli-clean-20.2.0.patch",
@@ -26,6 +27,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "app.plugin.js",
     "src",
     "lib",
     "android",
