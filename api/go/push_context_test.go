@@ -91,7 +91,12 @@ func TestPreparePushTransactionLocalContext(t *testing.T) {
 		}
 		return nil
 	}
-	config := Config{DB: db, JWTSecret: []byte("test-secret-for-integration-tests"), PreparePush: prepare}
+	config := Config{
+		DB:                   db,
+		JWTSecret:            []byte("test-secret-for-integration-tests"),
+		PreparePush:          prepare,
+		ExposeMetadataRoutes: true,
+	}
 	handler := Routes(config)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)

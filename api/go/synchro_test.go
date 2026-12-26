@@ -47,8 +47,9 @@ func testServerWithConfig(t *testing.T, configure func(*Config)) *httptest.Serve
 	}
 
 	cfg := Config{
-		DB:               db,
-		MinClientVersion: "1.0.0",
+		DB:                   db,
+		MinClientVersion:     "1.0.0",
+		ExposeMetadataRoutes: true,
 	}
 	if configure != nil {
 		configure(&cfg)
@@ -1027,8 +1028,9 @@ func TestSchemaMismatch422Body(t *testing.T) {
 	waitForRegisteredTable(t, db, tableName)
 
 	handler := Routes(Config{
-		DB:        db,
-		JWTSecret: []byte("test-secret-for-integration-tests"),
+		DB:                   db,
+		JWTSecret:            []byte("test-secret-for-integration-tests"),
+		ExposeMetadataRoutes: true,
 	})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
@@ -1072,8 +1074,9 @@ func TestPullSchemaMismatch422Body(t *testing.T) {
 	db := testsupport.OpenPostgres(t)
 
 	handler := Routes(Config{
-		DB:        db,
-		JWTSecret: []byte("test-secret-for-integration-tests"),
+		DB:                   db,
+		JWTSecret:            []byte("test-secret-for-integration-tests"),
+		ExposeMetadataRoutes: true,
 	})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
@@ -1137,7 +1140,7 @@ func TestClosedDatabaseError500(t *testing.T) {
 	db := testsupport.OpenPostgres(t)
 	_ = db.Close()
 
-	handler := Routes(Config{
+	handler := AdminRoutes(Config{
 		DB:        db,
 		JWTSecret: []byte("test-secret-for-integration-tests"),
 	})
@@ -1154,7 +1157,7 @@ func TestTablesClosedDatabaseError500(t *testing.T) {
 	db := testsupport.OpenPostgres(t)
 	_ = db.Close()
 
-	handler := Routes(Config{
+	handler := AdminRoutes(Config{
 		DB:        db,
 		JWTSecret: []byte("test-secret-for-integration-tests"),
 	})

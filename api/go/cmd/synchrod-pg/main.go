@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,10 +41,11 @@ import (
 )
 
 const (
-	serverReadHeaderTimeout = 10 * time.Second
-	serverReadTimeout       = 30 * time.Second
-	serverWriteTimeout      = 30 * time.Second
+	serverReadHeaderTimeout = 5 * time.Second
+	serverReadTimeout       = 10 * time.Second
+	serverWriteTimeout      = 40 * time.Second
 	serverIdleTimeout       = 60 * time.Second
+	serverShutdownTimeout   = 45 * time.Second
 )
 
 type databasePoolLimits struct {
@@ -114,41 +116,129 @@ func runHTTPServer(ctx context.Context) error {
 		return fmt.Errorf("verifying synchro_pg compatibility: %w", err)
 	}
 
-	jwksContext, cancelJWKS := context.WithCancel(ctx)
-	defer cancelJWKS()
-	syncHandler := synchroapi.Routes(synchroapi.Config{
-		DB:                 db,
-		JWTSecret:          []byte(os.Getenv("JWT_SECRET")),
-		JWKSURL:            os.Getenv("JWKS_URL"),
-		JWKSContext:        jwksContext,
-		JWTUserClaim:       os.Getenv("JWT_USER_CLAIM"),
-		MinClientVersion:   os.Getenv("MIN_CLIENT_VERSION"),
-		ServerCapabilities: contractInfo.Capabilities,
+	var jwtLeeway time.Duration
+	if rawLeeway := os.Getenv("JWT_LEEWAY_SECONDS"); rawLeeway != "" {
+		seconds, parseErr := strconv.Atoi(rawLeeway)
+		if parseErr != nil || seconds < 0 || seconds > 300 {
+			return fmt.Errorf("JWT_LEEWAY_SECONDS must be an integer between 0 and 300")
+		}
+		jwtLeeway = time.Duration(seconds) * time.Second
+	}
+
+	// Background workers (LISTEN, JWKS) use an independent context so ordered
+	// shutdown can mark readiness false and close SSE streams before teardown.
+	bgCtx, cancelBg := context.WithCancel(context.Background())
+	defer cancelBg()
+
+	var eventHub *synchroapi.EventHub
+	var listenerWG sync.WaitGroup
+	if os.Getenv("DISABLE_LIVE_EVENTS") != "true" {
+		eventHub = synchroapi.NewEventHub(
+			synchroapi.DefaultMaxSubscribers,
+			synchroapi.DefaultMaxSubscribersPerPrincipal,
+		)
+		listener := synchroapi.NewEventListener(dbURL, eventHub, logger)
+		listenerWG.Add(1)
+		go func() {
+			defer listenerWG.Done()
+			listener.Run(bgCtx)
+		}()
+	}
+
+	admission := synchroapi.NewAdmissionController(synchroapi.AdmissionConfig{})
+
+	handler := synchroapi.NewHandler(synchroapi.Config{
+		DB:                   db,
+		JWTSecret:            []byte(os.Getenv("JWT_SECRET")),
+		JWKSURL:              os.Getenv("JWKS_URL"),
+		JWKSContext:          bgCtx,
+		JWTUserClaim:         os.Getenv("JWT_USER_CLAIM"),
+		JWTIssuer:            os.Getenv("JWT_ISSUER"),
+		JWTAudience:          os.Getenv("JWT_AUDIENCE"),
+		JWTLeeway:            jwtLeeway,
+		MinClientVersion:     os.Getenv("MIN_CLIENT_VERSION"),
+		ServerCapabilities:   contractInfo.Capabilities,
+		Admission:            admission,
+		EventHub:             eventHub,
+		ExposeMetadataRoutes: os.Getenv("SYNCHRO_EXPOSE_METADATA_ROUTES") == "true",
+		Logger:               logger,
 	})
 
 	listenAddr := envOr("LISTEN_ADDR", ":8080")
-	server := newHTTPServer(listenAddr, syncHandler)
+	server := newHTTPServer(listenAddr, handler.Routes())
 
-	errCh := make(chan error, 1)
+	var adminServer *http.Server
+	if adminAddr := os.Getenv("ADMIN_LISTEN_ADDR"); adminAddr != "" {
+		adminServer = newHTTPServer(adminAddr, handler.AdminRoutes())
+	}
+
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("listening", "addr", listenAddr)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+			errCh <- fmt.Errorf("serve: %w", err)
 		}
 	}()
+	if adminServer != nil {
+		go func() {
+			logger.Info("admin listening", "addr", adminServer.Addr)
+			if err := adminServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin serve: %w", err)
+			}
+		}()
+	}
 
+	var runErr error
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("shutdown: %w", err)
-		}
-		logger.Info("server stopped")
-		return nil
 	case err := <-errCh:
-		return fmt.Errorf("serve: %w", err)
+		runErr = err
 	}
+
+	// Unified ordered shutdown:
+	// 1. Mark readiness false, stop admission, close SSE streams.
+	// 2. Cancel background listener and JWKS refresh loops.
+	// 3. Shut down public and admin HTTP servers concurrently within 45s, forcing Close on timeout.
+	// 4. Wait for background listener goroutine to release its dedicated PG connection.
+	handler.StartDraining()
+	cancelBg()
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), serverShutdownTimeout)
+	defer cancelShutdown()
+
+	var shutdownWG sync.WaitGroup
+	var shutdownMu sync.Mutex
+	var shutdownErr error
+	shutdownOne := func(name string, srv *http.Server) {
+		if srv == nil {
+			return
+		}
+		shutdownWG.Add(1)
+		go func() {
+			defer shutdownWG.Done()
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				_ = srv.Close()
+				shutdownMu.Lock()
+				if shutdownErr == nil {
+					shutdownErr = fmt.Errorf("%s shutdown: %w", name, err)
+				}
+				shutdownMu.Unlock()
+			}
+		}()
+	}
+	shutdownOne("public", server)
+	shutdownOne("admin", adminServer)
+	shutdownWG.Wait()
+	listenerWG.Wait()
+
+	if runErr != nil {
+		return runErr
+	}
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+	logger.Info("server stopped")
+	return nil
 }
 
 func newHTTPServer(address string, handler http.Handler) *http.Server {

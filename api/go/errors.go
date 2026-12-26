@@ -6,8 +6,10 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -16,11 +18,12 @@ type protocolErrorEnvelope struct {
 }
 
 type protocolError struct {
-	Code                  string  `json:"code"`
-	Message               string  `json:"message"`
-	Retryable             bool    `json:"retryable"`
-	MinimumClientVersion  *string `json:"minimum_client_version,omitempty"`
-	ReceivedClientVersion *string `json:"received_client_version,omitempty"`
+	Code                    string  `json:"code"`
+	Message                 string  `json:"message"`
+	Retryable               bool    `json:"retryable"`
+	CurrentClientGeneration *int64  `json:"current_client_generation,omitempty"`
+	MinimumClientVersion    *string `json:"minimum_client_version,omitempty"`
+	ReceivedClientVersion   *string `json:"received_client_version,omitempty"`
 }
 
 var errAdapterQueryTimeout = errors.New("adapter database query timeout")
@@ -98,6 +101,20 @@ func retryAfterForCode(code string) string {
 	}
 }
 
+// mapSQLErrorWithContext converts a database/sql error into an HTTP response.
+// When the caller's request context is canceled, SQLSTATE 57014 is never
+// misclassified as a retryable server-side 503 timeout.
+func mapSQLErrorWithContext(ctx context.Context, w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		writeProtocolError(w, http.StatusInternalServerError, "sync_integrity_failure", "sync operation failed", false)
+		return true
+	}
+	return mapSQLError(w, err)
+}
+
 // mapSQLError converts a database/sql error into an HTTP response.
 // Returns true if the error was handled.
 func mapSQLError(w http.ResponseWriter, err error) bool {
@@ -109,6 +126,12 @@ func mapSQLError(w http.ResponseWriter, err error) bool {
 		w.Header().Set("Retry-After", "5")
 		writeProtocolError(w, http.StatusServiceUnavailable, "temporary_unavailable", "service temporarily unavailable", true)
 		return true
+	}
+	var stateError interface{ SQLState() string }
+	if errors.As(err, &stateError) {
+		slog.Warn("synchro sql error", "sqlstate", stateError.SQLState())
+	} else {
+		slog.Warn("synchro sql error", "error_type", "non_sqlstate")
 	}
 	writeProtocolError(w, http.StatusInternalServerError, "sync_integrity_failure", "sync operation failed", false)
 	return true
@@ -140,11 +163,30 @@ func isTransientError(err error) bool {
 	}
 	switch state {
 	case "08000", "08001", "08003", "08004", "08006", "08007", "08P01",
-		"40001", "40P01", "53300", "55P03", "57P01", "57P02", "57P03":
+		"40001", "40P01", "53300", "55P03", "57014", "57P01", "57P02", "57P03":
 		return true
 	default:
 		return false
 	}
+}
+
+func writeRetryAfterError(w http.ResponseWriter, status int, code, message string, retryAfterSec int) {
+	if retryAfterSec < 0 {
+		retryAfterSec = 0
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+	writeProtocolError(w, status, code, message, true)
+}
+
+func writeClientGenerationExpiredError(w http.ResponseWriter, currentGeneration int64) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(protocolErrorEnvelope{Error: protocolError{
+		Code:                    "client_generation_expired",
+		Message:                 "client generation is expired",
+		Retryable:               false,
+		CurrentClientGeneration: &currentGeneration,
+	}})
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

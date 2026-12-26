@@ -253,6 +253,7 @@ func TestAuthenticationConfigurationsBindExactIdentity(t *testing.T) {
 			cfg := configuration.configure(t)
 			cfg.DB = db
 			cfg.MinClientVersion = "1.0.0"
+			cfg.ExposeMetadataRoutes = true
 			server := httptest.NewServer(Routes(cfg))
 			t.Cleanup(server.Close)
 			if configuration.rotate != nil {

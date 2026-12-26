@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/trainstar/synchro/api/go/internal/jsonnumber"
@@ -21,8 +22,60 @@ const (
 	maxJSONNestingDepth = 128
 )
 
+func (h *Handler) admitSyncRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	route, userID, clientID string,
+	isRebuild bool,
+) (func(), bool) {
+	if h.draining.Load() {
+		if h.observer != nil {
+			h.observer.ObserveRequest(RequestMetrics{Route: route, Status: http.StatusServiceUnavailable, RejectedBy: "draining"})
+		}
+		writeRetryAfterError(w, http.StatusServiceUnavailable, "temporary_unavailable", "server is shutting down", 5)
+		return nil, false
+	}
+	if h.admission == nil {
+		return func() {}, true
+	}
+	release, retryAfter, status, code, ok := h.admission.Acquire(r.Context(), userID, clientID, isRebuild)
+	if !ok {
+		if h.observer != nil {
+			h.observer.ObserveRequest(RequestMetrics{Route: route, Status: status, RejectedBy: code})
+		}
+		msg := "service temporarily unavailable"
+		if code == "retry_later" {
+			msg = "request rate exceeded"
+		}
+		writeRetryAfterError(w, status, code, msg, retryAfter)
+		return nil, false
+	}
+	return release, true
+}
+
+func (h *Handler) withRequestBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := h.requestTimeout
+	if budget <= 0 {
+		budget = DefaultRequestTimeout
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+func extractStringMember(members map[string]json.RawMessage, name string) (string, bool) {
+	raw, exists := members[name]
+	if !exists {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil || value == "" {
+		return "", false
+	}
+	return value, true
+}
+
 // serveConnect handles POST /sync/connect.
 func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
@@ -35,6 +88,9 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "missing user identity")
 		return
 	}
+
+	reqCtx, cancel := h.withRequestBudget(r.Context())
+	defer cancel()
 
 	raw, members, ok := decodeJSONBodyObject(w, r, connectRequestMembers...)
 	if !ok {
@@ -44,15 +100,21 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 	if !requireStringMember(w, members, "client_id") {
 		return
 	}
+	clientID, _ := extractStringMember(members, "client_id")
+	release, admitted := h.admitSyncRequest(w, r, "/sync/connect", userID, clientID, false)
+	if !admitted {
+		return
+	}
+	defer release()
 
 	resp, err := h.queryJSONB(
-		r.Context(),
+		reqCtx,
 		"SELECT synchro.synchro_connect($1, $2::pg_catalog.jsonb)",
 		userID,
 		string(raw),
 	)
 	if err != nil {
-		mapSQLError(w, err)
+		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
 	if mapPGError(w, resp) {
@@ -62,11 +124,14 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 	if h.capabilitiesHeader != "" {
 		w.Header().Set("X-Synchro-Capabilities", h.capabilitiesHeader)
 	}
-	writeJSONBResponse(w, resp)
+	if ok, compressed := writeJSONBResponse(w, r, resp); ok && h.observer != nil {
+		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/connect", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
+	}
 }
 
 // servePull handles POST /sync/pull.
 func (h *Handler) servePull(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
@@ -79,6 +144,9 @@ func (h *Handler) servePull(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "missing user identity")
 		return
 	}
+
+	reqCtx, cancel := h.withRequestBudget(r.Context())
+	defer cancel()
 
 	raw, members, ok := decodeJSONBodyObject(w, r, pullRequestMembers...)
 	if !ok {
@@ -88,25 +156,35 @@ func (h *Handler) servePull(w http.ResponseWriter, r *http.Request) {
 	if !requireStringMember(w, members, "client_id") {
 		return
 	}
+	clientID, _ := extractStringMember(members, "client_id")
+	release, admitted := h.admitSyncRequest(w, r, "/sync/pull", userID, clientID, false)
+	if !admitted {
+		return
+	}
+	defer release()
+
 	resp, err := h.queryJSONB(
-		r.Context(),
+		reqCtx,
 		"SELECT synchro.synchro_pull($1, $2::pg_catalog.jsonb)",
 		userID,
 		string(raw),
 	)
 	if err != nil {
-		mapSQLError(w, err)
+		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
 	if mapPGError(w, resp) {
 		return
 	}
 
-	writeJSONBResponse(w, resp)
+	if ok, compressed := writeJSONBResponse(w, r, resp); ok && h.observer != nil {
+		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/pull", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
+	}
 }
 
 // servePush handles POST /sync/push.
 func (h *Handler) servePush(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
@@ -119,6 +197,9 @@ func (h *Handler) servePush(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "missing user identity")
 		return
 	}
+
+	reqCtx, cancel := h.withRequestBudget(r.Context())
+	defer cancel()
 
 	raw, members, ok := decodeJSONBodyObject(w, r, pushRequestMembers...)
 	if !ok {
@@ -132,12 +213,18 @@ func (h *Handler) servePush(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	clientID, _ := extractStringMember(members, "client_id")
+	release, admitted := h.admitSyncRequest(w, r, "/sync/push", userID, clientID, false)
+	if !admitted {
+		return
+	}
+	defer release()
 
 	var resp []byte
 	var err error
 	if h.preparePush == nil {
 		resp, err = h.queryJSONB(
-			r.Context(),
+			reqCtx,
 			"SELECT synchro.synchro_push($1, $2::pg_catalog.jsonb)",
 			userID,
 			string(raw),
@@ -147,8 +234,8 @@ func (h *Handler) servePush(w http.ResponseWriter, r *http.Request) {
 		if queryTimeout <= 0 {
 			queryTimeout = DefaultDatabaseQueryTimeout
 		}
-		queryContext, cancel := context.WithTimeout(r.Context(), queryTimeout)
-		defer cancel()
+		queryContext, cancelQuery := context.WithTimeout(reqCtx, queryTimeout)
+		defer cancelQuery()
 
 		tx, beginErr := h.db.BeginTx(queryContext, nil)
 		err = beginErr
@@ -172,7 +259,7 @@ func (h *Handler) servePush(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		mapSQLError(w, err)
+		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
 	if mapPGError(w, resp) {
@@ -180,12 +267,16 @@ func (h *Handler) servePush(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The push result is the stored canonical response TEXT, and a replay
-	// must return exactly those bytes.
-	writeRawJSON(w, http.StatusOK, resp)
+	// returns those exact bytes (losslessly gzipped on the wire when negotiated).
+	compressed := writeNegotiatedJSON(w, r, http.StatusOK, resp)
+	if h.observer != nil {
+		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/push", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
+	}
 }
 
 // serveRebuild handles POST /sync/rebuild.
 func (h *Handler) serveRebuild(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
@@ -199,6 +290,9 @@ func (h *Handler) serveRebuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqCtx, cancel := h.withRequestBudget(r.Context())
+	defer cancel()
+
 	raw, members, ok := decodeJSONBodyObject(w, r, rebuildRequestMembers...)
 	if !ok {
 		return
@@ -207,21 +301,30 @@ func (h *Handler) serveRebuild(w http.ResponseWriter, r *http.Request) {
 	if !requireStringMember(w, members, "client_id") || !requireStringMember(w, members, "scope") {
 		return
 	}
+	clientID, _ := extractStringMember(members, "client_id")
+	release, admitted := h.admitSyncRequest(w, r, "/sync/rebuild", userID, clientID, true)
+	if !admitted {
+		return
+	}
+	defer release()
+
 	resp, err := h.queryJSONB(
-		r.Context(),
+		reqCtx,
 		"SELECT synchro.synchro_rebuild($1, $2::pg_catalog.jsonb)",
 		userID,
 		string(raw),
 	)
 	if err != nil {
-		mapSQLError(w, err)
+		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
 	if mapPGError(w, resp) {
 		return
 	}
 
-	writeJSONBResponse(w, resp)
+	if ok, compressed := writeJSONBResponse(w, r, resp); ok && h.observer != nil {
+		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/rebuild", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
+	}
 }
 
 // serveSchema handles GET /sync/schema.
@@ -232,11 +335,11 @@ func (h *Handler) serveSchema(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := h.queryJSONB(r.Context(), "SELECT synchro.synchro_schema_manifest()")
 	if err != nil {
-		mapSQLError(w, err)
+		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
 
-	writeJSONBResponse(w, raw)
+	writeJSONBResponse(w, r, raw)
 }
 
 // serveTables handles GET /sync/tables.
@@ -247,11 +350,11 @@ func (h *Handler) serveTables(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := h.queryJSONB(r.Context(), "SELECT synchro.synchro_tables()")
 	if err != nil {
-		mapSQLError(w, err)
+		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
 
-	writeJSONBResponse(w, raw)
+	writeJSONBResponse(w, r, raw)
 }
 
 // queryJSONB executes one extension function call and scans its result as raw bytes.
@@ -279,14 +382,14 @@ func (h *Handler) queryJSONB(ctx context.Context, query string, args ...any) ([]
 // PostgreSQL prints JSONB numbers as numeric text, for example 1e-7 as 0.0000001.
 // Native clients accept only RFC 8785 number text, so the writer replaces each
 // number token that differs and keeps every other byte.
-func writeJSONBResponse(w http.ResponseWriter, raw []byte) {
+func writeJSONBResponse(w http.ResponseWriter, r *http.Request, raw []byte) (bool, bool) {
 	body, err := jsonnumber.CanonicalizeTokens(raw)
 	if err != nil {
 		log.Printf("[synchro] JSONB response rejected: %v", err)
 		writeProtocolError(w, http.StatusInternalServerError, "sync_integrity_failure", "sync operation failed", false)
-		return
+		return false, false
 	}
-	writeRawJSON(w, http.StatusOK, body)
+	return true, writeNegotiatedJSON(w, r, http.StatusOK, body)
 }
 
 // writeRawJSON writes pre-encoded JSON bytes as an HTTP response.
