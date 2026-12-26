@@ -739,3 +739,57 @@ fn test_withdrawn_seeded_scope_first_connect_removes() {
         "{non_null_cursor}"
     );
 }
+
+#[pg_test]
+fn test_portable_seed_keyset_pagination_returns_all_rows() {
+    setup_test_tables();
+    register_shared_scope("catalog", true);
+
+    let ids = [
+        "10000000-0000-4000-8000-000000000001",
+        "10000000-0000-4000-8000-000000000002",
+        "10000000-0000-4000-8000-000000000003",
+        "10000000-0000-4000-8000-000000000004",
+        "10000000-0000-4000-8000-000000000005",
+    ];
+    for (idx, id) in ids.iter().enumerate() {
+        Spi::run_with_args(
+            "INSERT INTO test_orders (id, user_id, title, internal_notes)
+             VALUES ($1::uuid, 'catalog_owner', $2, 'secret')",
+            &[(*id).into(), format!("Catalog Item {idx}").into()],
+        )
+        .unwrap();
+        insert_changelog("catalog", "test_orders", id, 1);
+        insert_edge("test_orders", id, "catalog");
+    }
+
+    // Backfill row_identity so keyset pagination runs on the indexed path.
+    Spi::run(
+        "UPDATE sync_bucket_edges edge
+         SET row_identity =
+             pg_catalog.convert_to('synchro:v3:row-identity:v1', 'UTF8')
+             || pg_catalog.decode('00', 'hex')
+             || pg_catalog.int8send(pg_catalog.octet_length(reg.table_id::text)::bigint)
+             || pg_catalog.convert_to(reg.table_id::text, 'UTF8')
+             || pg_catalog.int8send(pg_catalog.octet_length(reg.primary_key_field_id::text)::bigint)
+             || pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8')
+             || pg_catalog.decode('0101', 'hex')
+             || pg_catalog.int8send(pg_catalog.octet_length(edge.record_id)::bigint)
+             || pg_catalog.convert_to(edge.record_id, 'UTF8')
+         FROM sync_registry_generations gen
+         JOIN sync_registry reg ON reg.registry_generation = gen.generation
+         WHERE gen.state = 'active'
+           AND reg.relation_id = edge.relation_id
+           AND edge.bucket_id = 'catalog'",
+    )
+    .unwrap();
+
+    let pages = crate::portable_seed::export_seed_keyset_pages_for_test("catalog", 2)
+        .expect("keyset seed pages");
+    assert_eq!(pages.len(), 3, "5 rows at limit 2 must span exactly 3 pages: {pages:?}");
+    let seen_pks: Vec<String> = pages.into_iter().flatten().collect();
+    assert_eq!(seen_pks.len(), 5);
+    let mut sorted_expected: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    sorted_expected.sort();
+    assert_eq!(seen_pks, sorted_expected);
+}

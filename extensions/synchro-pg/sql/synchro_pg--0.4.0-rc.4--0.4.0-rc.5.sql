@@ -19,6 +19,554 @@ ALTER TABLE synchro.sync_clients
         )
     );
 
+ALTER TABLE synchro.sync_bucket_edges
+    ADD COLUMN row_identity BYTEA
+    CHECK (row_identity IS NULL OR pg_catalog.octet_length(row_identity) > 0);
+
+UPDATE synchro.sync_bucket_edges AS edge
+SET row_identity =
+    pg_catalog.convert_to('synchro:v3:row-identity:v1', 'UTF8')
+    || pg_catalog.decode('00', 'hex')
+    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.table_id::text, 'UTF8'))::bigint)
+    || pg_catalog.convert_to(reg.table_id::text, 'UTF8')
+    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8'))::bigint)
+    || pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8')
+    || CASE pk_field.portable_type
+        WHEN 'string' THEN
+            pg_catalog.decode('0101', 'hex')
+            || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(edge.record_id, 'UTF8'))::bigint)
+            || pg_catalog.convert_to(edge.record_id, 'UTF8')
+        WHEN 'int' THEN
+            pg_catalog.decode('0201', 'hex')
+            || pg_catalog.int4send(edge.record_id::integer)
+        WHEN 'int64' THEN
+            pg_catalog.decode('0301', 'hex')
+            || pg_catalog.int8send(edge.record_id::bigint)
+        ELSE NULL
+    END
+FROM synchro.sync_registry_generations gen
+JOIN synchro.sync_registry reg
+  ON reg.registry_generation = gen.generation
+ AND reg.registration_kind = 'synced'
+JOIN synchro.sync_registry_fields pk_field
+  ON pk_field.registry_generation = reg.registry_generation
+ AND pk_field.relation_id = reg.relation_id
+ AND pk_field.field_id = reg.primary_key_field_id
+WHERE gen.state = 'active'
+  AND edge.relation_id = reg.relation_id
+  AND edge.row_identity IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
+    ON synchro.sync_bucket_edges (bucket_id, row_identity)
+    WHERE row_identity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_missing_identity
+    ON synchro.sync_bucket_edges (bucket_id)
+    WHERE row_identity IS NULL;
+
+DO $single_scope_check$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_bucket_edges edge
+        JOIN synchro.sync_registry_generations gen
+          ON gen.state = 'active'
+        JOIN synchro.sync_registry reg
+          ON reg.registry_generation = gen.generation
+         AND reg.relation_id = edge.relation_id
+         AND reg.registration_kind = 'synced'
+         AND reg.composition_class = 'single_scope'
+        GROUP BY edge.relation_id, edge.record_id
+        HAVING count(DISTINCT edge.bucket_id) > 1
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: single_scope relation has persisted multi-scope edges';
+    END IF;
+END
+$single_scope_check$;
+
+CREATE INDEX IF NOT EXISTS idx_sync_rebuild_scope_boundary
+    ON synchro.sync_rebuild_sessions (scope_id, stream_generation, boundary_commit_lsn, expires_at);
+
+CREATE TABLE IF NOT EXISTS synchro.sync_slot_operations (
+    operation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slot_name NAME NOT NULL,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN (
+        'create_active', 'advance_active', 'advance_candidate'
+    )),
+    stream_generation TEXT NOT NULL,
+    expected_previous_lsn PG_LSN,
+    target_lsn PG_LSN,
+    state TEXT NOT NULL CHECK (state IN (
+        'pending', 'completed', 'reconciled', 'failed'
+    )),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON synchro.sync_slot_operations (slot_name, operation_kind, stream_generation)
+    WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_terminal
+    ON synchro.sync_slot_operations (completed_at)
+    WHERE state IN ('completed', 'reconciled', 'failed');
+ALTER TABLE synchro.sync_slot_operations OWNER TO synchro_owner;
+REVOKE ALL ON TABLE synchro.sync_slot_operations FROM PUBLIC;
+GRANT SELECT, INSERT, UPDATE ON synchro.sync_slot_operations TO synchro_worker;
+
+CREATE OR REPLACE FUNCTION synchro.synchro_replay_registry_activation_requests()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+DECLARE
+    request RECORD;
+    v_payload BYTEA;
+BEGIN
+    IF OLD.active_slot_name IS NULL AND NEW.active_slot_name IS NOT NULL THEN
+        FOR request IN
+            SELECT activation.registry_generation
+            FROM sync_registry_activation_requests activation
+            JOIN sync_registry_generations generation
+              ON generation.generation = activation.registry_generation
+             AND generation.state = 'pending'
+             AND generation.validated
+            ORDER BY activation.registry_generation
+            FOR UPDATE OF activation
+        LOOP
+            v_payload := convert_to(
+                format(
+                    '{"generation":%s,"action":"activate"}',
+                    request.registry_generation
+                ),
+                'UTF8'
+            );
+            IF octet_length(v_payload) > 4096 THEN
+                RAISE EXCEPTION 'Synchro capture control exceeds limit'
+                    USING ERRCODE = '22001';
+            END IF;
+            PERFORM pg_logical_emit_message(
+                true,
+                'synchro_registry',
+                v_payload
+            );
+            UPDATE sync_registry_activation_requests
+            SET emitted_at = now()
+            WHERE registry_generation = request.registry_generation;
+        END LOOP;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+ALTER FUNCTION synchro.synchro_replay_registry_activation_requests() OWNER TO synchro_owner;
+
+CREATE OR REPLACE FUNCTION synchro.synchro_capture_fence_record()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+DECLARE
+    v_fence_id UUID := gen_random_uuid();
+    v_row_version UUID := gen_random_uuid();
+    v_xid XID8 := pg_current_xact_id();
+    v_ordinal BIGINT;
+    v_registration_kind TEXT;
+    v_table_id UUID;
+    v_key_columns TEXT[];
+    v_old_record_id TEXT;
+    v_new_record_id TEXT;
+    v_old_capture_key JSONB;
+    v_new_capture_key JSONB;
+    v_mutation_id TEXT;
+    v_user_id TEXT;
+    v_client_id TEXT;
+    v_deleted BOOLEAN;
+    v_version_rows INTEGER;
+    v_message JSONB;
+    v_payload BYTEA;
+BEGIN
+    IF TG_NARGS <> 5 THEN
+        RAISE EXCEPTION 'capture fence trigger arguments are invalid'
+            USING ERRCODE = '22023';
+    END IF;
+    v_registration_kind := TG_ARGV[1];
+    IF v_registration_kind NOT IN ('synced', 'capture_dependency') THEN
+        RAISE EXCEPTION 'capture fence registration kind is invalid'
+            USING ERRCODE = '22023';
+    END IF;
+    SELECT array_agg(key_column ORDER BY ordinal)
+      INTO v_key_columns
+      FROM jsonb_array_elements_text(TG_ARGV[3]::jsonb)
+           WITH ORDINALITY AS key_columns(key_column, ordinal);
+    IF v_key_columns IS NULL
+       OR cardinality(v_key_columns) <> 1
+       OR v_key_columns[1] = '' THEN
+        RAISE EXCEPTION 'capture fence key metadata is invalid'
+            USING ERRCODE = '22023';
+    END IF;
+    IF v_registration_kind = 'synced' THEN
+        IF TG_ARGV[2] = '' THEN
+            RAISE EXCEPTION 'synced capture fence table identity is missing'
+                USING ERRCODE = '22023';
+        END IF;
+        v_table_id := TG_ARGV[2]::uuid;
+    ELSIF TG_ARGV[2] <> '' THEN
+        RAISE EXCEPTION 'capture dependency fence must not include table identity'
+            USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock_shared(1936876389::bigint);
+    PERFORM pg_advisory_xact_lock_shared(
+        pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
+    );
+    IF TG_OP <> 'INSERT' THEN
+        SELECT jsonb_object_agg(key_column, row_data -> key_column)
+          INTO v_old_capture_key
+          FROM unnest(v_key_columns) AS key_columns(key_column)
+          CROSS JOIN LATERAL (SELECT to_jsonb(OLD) AS row_data) AS old_row;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        SELECT jsonb_object_agg(key_column, row_data -> key_column)
+          INTO v_new_capture_key
+          FROM unnest(v_key_columns) AS key_columns(key_column)
+          CROSS JOIN LATERAL (SELECT to_jsonb(NEW) AS row_data) AS new_row;
+    END IF;
+    IF v_registration_kind = 'synced' THEN
+        IF v_old_capture_key IS NOT NULL THEN
+            v_old_record_id := v_old_capture_key ->> v_key_columns[1];
+        END IF;
+        IF v_new_capture_key IS NOT NULL THEN
+            v_new_record_id := v_new_capture_key ->> v_key_columns[1];
+        END IF;
+        v_old_capture_key := NULL;
+        v_new_capture_key := NULL;
+    END IF;
+
+    v_ordinal := COALESCE(
+        NULLIF(current_setting('synchro.dml_ordinal', true), '')::bigint,
+        0
+    ) + 1;
+    PERFORM set_config('synchro.dml_ordinal', v_ordinal::text, true);
+
+    IF v_registration_kind = 'synced' THEN
+        v_mutation_id := NULLIF(current_setting('synchro.mutation_id', true), '');
+        v_user_id := NULLIF(current_setting('synchro.user_id', true), '');
+        v_client_id := NULLIF(current_setting('synchro.client_id', true), '');
+    END IF;
+    v_deleted := TG_OP = 'DELETE';
+    IF v_registration_kind = 'synced' AND TG_OP <> 'DELETE' AND TG_ARGV[4] <> '' THEN
+        v_deleted := COALESCE(
+            (to_jsonb(NEW) -> TG_ARGV[4]) <> 'null'::jsonb,
+            false
+        );
+    END IF;
+
+    INSERT INTO sync_write_fences (
+        fence_id,
+        transaction_xid,
+        dml_ordinal,
+        relation_id,
+        record_id,
+        old_capture_key,
+        new_capture_key,
+        operation,
+        row_version,
+        mutation_id,
+        user_id,
+        client_id,
+        created_at
+    ) VALUES (
+        v_fence_id,
+        v_xid,
+        v_ordinal,
+        TG_ARGV[0]::uuid,
+        COALESCE(v_new_record_id, v_old_record_id),
+        v_old_capture_key,
+        v_new_capture_key,
+        lower(TG_OP),
+        v_row_version,
+        v_mutation_id,
+        v_user_id,
+        v_client_id,
+        now()
+    );
+
+    IF v_registration_kind = 'synced' THEN
+        INSERT INTO sync_row_versions (
+            relation_id,
+            record_id,
+            row_version,
+            fence_id,
+            reset_id,
+            deleted,
+            updated_at
+        ) VALUES (
+            TG_ARGV[0]::uuid,
+            COALESCE(v_new_record_id, v_old_record_id),
+            v_row_version,
+            v_fence_id,
+            NULL,
+            v_deleted,
+            now()
+        )
+        ON CONFLICT (relation_id, record_id) DO UPDATE SET
+            row_version = EXCLUDED.row_version,
+            fence_id = EXCLUDED.fence_id,
+            reset_id = NULL,
+            deleted = EXCLUDED.deleted,
+            updated_at = now()
+        WHERE NOT (sync_row_versions.deleted AND NOT EXCLUDED.deleted);
+
+        GET DIAGNOSTICS v_version_rows = ROW_COUNT;
+        IF v_version_rows <> 1 THEN
+            RAISE EXCEPTION 'registered row identity is deleted'
+                USING ERRCODE = '23514';
+        END IF;
+    END IF;
+
+    v_message := jsonb_build_object(
+        'fence_id', v_fence_id,
+        'dml_ordinal', v_ordinal,
+        'registration_kind', v_registration_kind,
+        'relation_id', TG_ARGV[0]::uuid,
+        'physical_schema', TG_TABLE_SCHEMA,
+        'physical_relation', TG_TABLE_NAME,
+        'physical_relation_oid', TG_RELID::bigint,
+        'operation', lower(TG_OP),
+        'row_version', v_row_version
+    );
+    IF v_registration_kind = 'synced' THEN
+        v_message := v_message || jsonb_build_object(
+            'table_id', v_table_id,
+            'old_record_id', v_old_record_id,
+            'new_record_id', v_new_record_id
+        );
+    ELSE
+        v_message := v_message || jsonb_build_object(
+            'old_capture_key', v_old_capture_key,
+            'new_capture_key', v_new_capture_key
+        );
+    END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit'
+            USING ERRCODE = '22001';
+    END IF;
+    PERFORM pg_logical_emit_message(
+        true,
+        'synchro_fence',
+        v_payload
+    );
+
+    RETURN COALESCE(NEW, OLD);
+END;
+$$;
+ALTER FUNCTION synchro.synchro_capture_fence_record() OWNER TO synchro_owner;
+
+ALTER TABLE synchro.sync_registry_fields
+    ADD COLUMN IF NOT EXISTS physical_type_oid OID,
+    ADD COLUMN IF NOT EXISTS physical_typmod INTEGER;
+
+UPDATE synchro.sync_registry_fields AS field
+SET physical_type_oid = attr.atttypid,
+    physical_typmod = attr.atttypmod
+FROM synchro.sync_registry reg
+JOIN pg_catalog.pg_attribute attr
+  ON attr.attrelid = reg.physical_relation_oid
+ AND attr.attnum > 0
+ AND NOT attr.attisdropped
+WHERE field.registry_generation = reg.registry_generation
+  AND field.relation_id = reg.relation_id
+  AND attr.attname = field.physical_column
+  AND field.physical_type_oid IS NULL;
+
+ALTER TABLE synchro.sync_capture_dependency_fields
+    ADD COLUMN IF NOT EXISTS physical_type_oid OID,
+    ADD COLUMN IF NOT EXISTS physical_typmod INTEGER;
+
+UPDATE synchro.sync_capture_dependency_fields AS field
+SET physical_type_oid = attr.atttypid,
+    physical_typmod = attr.atttypmod
+FROM synchro.sync_registry reg
+JOIN pg_catalog.pg_attribute attr
+  ON attr.attrelid = reg.physical_relation_oid
+ AND attr.attnum > 0
+ AND NOT attr.attisdropped
+WHERE field.registry_generation = reg.registry_generation
+  AND field.relation_id = reg.relation_id
+  AND attr.attname = field.physical_column
+  AND field.physical_type_oid IS NULL;
+
+DO $physical_type_check$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_registry_fields field
+        JOIN synchro.sync_registry_generations gen
+          ON gen.generation = field.registry_generation
+         AND gen.state IN ('active', 'pending')
+        WHERE field.physical_type_oid IS NULL
+           OR (field.portable_type = 'datetime' AND field.physical_type_oid NOT IN (1114, 1184))
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: active or pending registry field is missing valid physical type metadata';
+    END IF;
+END
+$physical_type_check$;
+
+CREATE TABLE IF NOT EXISTS synchro.sync_integrity_faults (
+    fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    fault_class TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    scope_id TEXT,
+    lifecycle TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active', 'resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,
+    CHECK ((lifecycle = 'resolved') = (resolved_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_integrity_faults_active
+    ON synchro.sync_integrity_faults (created_at)
+    WHERE lifecycle = 'active';
+ALTER TABLE synchro.sync_integrity_faults OWNER TO synchro_owner;
+REVOKE ALL ON TABLE synchro.sync_integrity_faults FROM PUBLIC;
+GRANT SELECT, INSERT, UPDATE ON synchro.sync_integrity_faults TO synchro_worker;
+
+DO $fingerprints$
+DECLARE
+    prior_path text := pg_catalog.current_setting('search_path');
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, synchro, pg_temp', true);
+
+    -- Verify every live (active or pending) registered membership, impact, and
+    -- assignment function still matches its rc.4 definition fingerprint before
+    -- migrating to the v1 metadata-inclusive fingerprint so pre-existing drift
+    -- cannot be silently rebaselined while retired historical generations whose
+    -- functions were legitimately dropped do not block upgrade.
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_registry reg
+        JOIN synchro.sync_registry_generations gen
+          ON gen.generation = reg.registry_generation
+         AND gen.state IN ('active', 'pending')
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = reg.membership_function_oid
+        WHERE reg.membership_function_oid IS NOT NULL
+          AND (
+              p.oid IS NULL
+              OR reg.membership_function_fingerprint IS NULL
+              OR reg.membership_function_fingerprint IS DISTINCT FROM pg_catalog.sha256(
+                  pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+              )
+          )
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: registered membership function has drifted from its rc.4 fingerprint';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_membership_dependencies dep
+        JOIN synchro.sync_registry_generations gen
+          ON gen.generation = dep.registry_generation
+         AND gen.state IN ('active', 'pending')
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = dep.impact_function_oid
+        WHERE p.oid IS NULL
+           OR dep.impact_function_fingerprint IS NULL
+           OR dep.impact_function_fingerprint IS DISTINCT FROM pg_catalog.sha256(
+               pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+           )
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: registered impact function has drifted from its rc.4 fingerprint';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_assignment_function assign_fn
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = assign_fn.function_oid
+        WHERE p.oid IS NULL
+           OR assign_fn.definition_sha256 IS NULL
+           OR assign_fn.definition_sha256 IS DISTINCT FROM pg_catalog.encode(
+               pg_catalog.sha256(
+                   pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+               ),
+               'hex'
+           )
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: registered assignment function has drifted from its rc.4 fingerprint';
+    END IF;
+
+    UPDATE synchro.sync_registry reg
+    SET membership_function_fingerprint = pg_catalog.sha256(
+        pg_catalog.convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(p.proowner::bigint::text, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+    )
+    FROM synchro.sync_registry_generations gen,
+         pg_catalog.pg_proc p
+    WHERE gen.generation = reg.registry_generation
+      AND gen.state IN ('active', 'pending')
+      AND reg.membership_function_oid = p.oid
+      AND reg.membership_function_fingerprint IS NOT NULL;
+
+    UPDATE synchro.sync_membership_dependencies dep
+    SET impact_function_fingerprint = pg_catalog.sha256(
+        pg_catalog.convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(p.proowner::bigint::text, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+        || pg_catalog.decode('00', 'hex')
+        || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+    )
+    FROM synchro.sync_registry_generations gen,
+         pg_catalog.pg_proc p
+    WHERE gen.generation = dep.registry_generation
+      AND gen.state IN ('active', 'pending')
+      AND dep.impact_function_oid = p.oid;
+
+    UPDATE synchro.sync_assignment_function assign_fn
+    SET definition_sha256 = pg_catalog.encode(
+        pg_catalog.sha256(
+            pg_catalog.convert_to('synchro:v3:fn-fingerprint:v1', 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(p.proowner::bigint::text, 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(CASE WHEN p.prosecdef THEN '1' ELSE '0' END, 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(COALESCE(p.proacl::text, ''), 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(COALESCE(p.proconfig::text, ''), 'UTF8')
+            || pg_catalog.decode('00', 'hex')
+            || pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+        ),
+        'hex'
+    )
+    FROM pg_catalog.pg_proc p
+    WHERE assign_fn.function_oid = p.oid;
+
+    PERFORM pg_catalog.set_config('search_path', prior_path, true);
+END
+$fingerprints$;
+
+CREATE FUNCTION synchro."synchro_wakeup_routing_keys"(
+    "p_user_id" TEXT,
+    "p_client_id" TEXT
+) RETURNS jsonb
+STRICT
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'synchro_wakeup_routing_keys_wrapper';
+ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) OWNER TO synchro_owner;
+ALTER FUNCTION synchro.synchro_wakeup_routing_keys(text, text) SECURITY DEFINER SET search_path = pg_catalog, synchro, pg_temp;
+REVOKE ALL ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.synchro_wakeup_routing_keys(text, text) TO synchro_adapter;
+
 UPDATE synchro.sync_extension_build
 SET installed_fingerprint = synchro.synchro_build_fingerprint(),
     installed_at = pg_catalog.now()

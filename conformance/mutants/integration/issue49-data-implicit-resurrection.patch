@@ -1,10 +1,10 @@
 diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.rs
 --- a/extensions/synchro-pg/src/push.rs
 +++ b/extensions/synchro-pg/src/push.rs
-@@ -1460,21 +1460,6 @@ fn evaluate_mutation(
-         },
-     );
- 
+@@ -1525,21 +1525,6 @@ fn evaluate_mutation(
+             registered_target(table_reg, &pk_field_id, &pk_value, row_identity),
+         );
+     }
 -    if existing.as_ref().is_some_and(|row| row.deleted) {
 -        return conflict_evaluation(
 -            mutation,
@@ -20,6 +20,6 @@ diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.
 -            },
 -        );
 -    }
-     if existing
-         .as_ref()
-         .is_some_and(RowState::hidden_by_row_security)
+ 
+     match mutation.op {
+         Operation::Insert => {

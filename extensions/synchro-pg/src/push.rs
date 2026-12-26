@@ -4,6 +4,7 @@ use base64::Engine;
 use chrono::{SecondsFormat, Timelike, Utc};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
+use sha2::{Digest, Sha256};
 use synchro_core::checksum::{
     encode_typed_value, row_digest, row_identity, CanonicalRow, ChecksumObject, FieldSpec,
     PortableType, SchemaHash,
@@ -92,14 +93,16 @@ struct RowState {
     data: Option<serde_json::Value>,
     row_version: Option<String>,
     deleted: bool,
+    deleted_in_current_tx: bool,
 }
 
 impl RowState {
     /// The capture fence trigger updates `sync_row_versions` in the transaction of each
-    /// source write. Thus, a live version without a visible source row identifies a
-    /// present row that the row security of the source relation hides from the caller.
+    /// source write. A live version without a visible source row identifies an RLS-hidden
+    /// live row, and a hard-deleted version from a prior transaction has no remaining source
+    /// row for RLS to authorize. Both must return policy_rejected with no conflict metadata.
     fn hidden_by_row_security(&self) -> bool {
-        self.data.is_none() && !self.deleted
+        self.data.is_none() && !(self.deleted && self.deleted_in_current_tx)
     }
 }
 
@@ -395,9 +398,13 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
             );
         }
 
-        crate::registry::acquire_registry_write_lock(client)
+        if !crate::schema::has_published_schema_manifest(client) {
+            // Cold-start publication requires the exclusive registry lock; run it
+            // before taking the shared lock so fresh pushes never upgrade locks.
+            crate::schema::ensure_schema_manifest(client);
+        }
+        crate::registry::acquire_registry_read_lock(client)
             .unwrap_or_else(|_| pgrx::error!("locking active registry failed"));
-        crate::schema::ensure_schema_manifest(client);
         let current_manifest = crate::schema::load_latest_schema_manifest(client);
         let current_schema = SchemaRef {
             version: current_manifest.schema_version,
@@ -456,6 +463,10 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
         };
 
         require_no_pending_deferred_trigger_events(client);
+        // Serialize fresh mutations targeting the same logical record identity in
+        // deterministic sorted order so disjoint pushes overlap while concurrent
+        // inserts and opposite-order overlapping batches never race or deadlock.
+        acquire_record_identity_locks(client, &request.mutations, &stored_mutations, &registry);
         // This claim and every later source write remain in the same SPI transaction.
         claim_batch_ledger(client, p_user_id, &request, &fingerprints)
             .unwrap_or_else(|_| pgrx::error!("claiming push batch ledger failed"));
@@ -465,18 +476,25 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
             evaluate_atomic_group(client, p_user_id, &request, &evaluation_context)
         } else {
             let mut evaluated = Vec::with_capacity(request.mutations.len());
+            let mut accepted_mutation_ids: Vec<String> = Vec::new();
             for mutation in &request.mutations {
                 if let Some(stored) = stored_mutations.get(&mutation.mutation_id) {
                     evaluated.push(replayed_mutation(mutation, stored));
                     continue;
                 }
 
-                evaluated.push(evaluate_mutation(
+                let evaluation = evaluate_mutation(
                     client,
                     p_user_id,
+                    &request.client_id,
                     mutation,
                     &evaluation_context,
-                ));
+                    &accepted_mutation_ids,
+                );
+                if evaluation.accepted {
+                    accepted_mutation_ids.push(mutation.mutation_id.clone());
+                }
+                evaluated.push(evaluation);
             }
             evaluated
         };
@@ -657,23 +675,71 @@ enum GenerationGate {
     Operational,
 }
 
+fn record_identity_lock_key(relation_id: &str, row_identity: &[u8]) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"synchro:v3:push-record-lock:v1\0");
+    hasher.update((relation_id.len() as u64).to_be_bytes());
+    hasher.update(relation_id.as_bytes());
+    hasher.update((row_identity.len() as u64).to_be_bytes());
+    hasher.update(row_identity);
+    let digest = hasher.finalize();
+    i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+fn acquire_record_identity_locks(
+    client: &SpiClient<'_>,
+    mutations: &[Mutation],
+    stored_mutations: &HashMap<String, StoredMutation>,
+    registry: &HashMap<String, TableRegistration>,
+) {
+    let mut keys = Vec::new();
+    for mutation in mutations {
+        if stored_mutations.contains_key(&mutation.mutation_id) {
+            continue;
+        }
+        let Some(table_reg) = registry.get(&mutation.table) else {
+            continue;
+        };
+        let Some(pk_value) = mutation.pk.get(&table_reg.primary_key_field_id) else {
+            continue;
+        };
+        if let Some(identity) = logical_row_identity(table_reg, pk_value) {
+            keys.push(record_identity_lock_key(&table_reg.relation_id, &identity));
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    client
+        .select(
+            "SELECT pg_catalog.pg_advisory_xact_lock(lock_key)
+             FROM unnest($1::bigint[]) AS lock_key",
+            None,
+            &[keys.into()],
+        )
+        .unwrap_or_else(|_| pgrx::error!("locking push record identities failed"));
+}
+
 fn check_client_generation(
     client: &SpiClient<'_>,
     user_id: &str,
     client_id: &str,
     presented: i64,
 ) -> Result<i64, GenerationGate> {
+    let query = format!(
+        "SELECT client_generation,
+                {} AS current_and_active
+         FROM sync_clients
+         WHERE user_id = $1 AND client_id = $2
+         FOR UPDATE",
+        crate::client::CLIENT_GENERATION_CURRENT_SQL,
+    );
     let rows = client
-        .select(
-            "SELECT client_generation,
-                    is_active,
-                    generation_expires_at IS NULL OR generation_expires_at > now() AS unexpired
-             FROM sync_clients
-             WHERE user_id = $1 AND client_id = $2
-             FOR UPDATE",
-            None,
-            &[user_id.into(), client_id.into()],
-        )
+        .select(&query, None, &[user_id.into(), client_id.into()])
         .map_err(|_| GenerationGate::Operational)?;
     let Some(row) = rows.into_iter().next() else {
         return Err(GenerationGate::NotRegistered);
@@ -682,15 +748,11 @@ fn check_client_generation(
         .get_by_name::<i64, &str>("client_generation")
         .map_err(|_| GenerationGate::Operational)?
         .ok_or(GenerationGate::Operational)?;
-    let active = row
-        .get_by_name::<bool, &str>("is_active")
+    let current_and_active = row
+        .get_by_name::<bool, &str>("current_and_active")
         .map_err(|_| GenerationGate::Operational)?
         .unwrap_or(false);
-    let unexpired = row
-        .get_by_name::<bool, &str>("unexpired")
-        .map_err(|_| GenerationGate::Operational)?
-        .unwrap_or(false);
-    if current != presented || !active || !unexpired {
+    if current != presented || !current_and_active {
         return Err(GenerationGate::Expired(current));
     }
     Ok(current)
@@ -1226,8 +1288,10 @@ fn mutation_primary_key(mutation: &Mutation) -> (String, serde_json::Value) {
 fn evaluate_mutation(
     client: &mut SpiClient<'_>,
     user_id: &str,
+    client_id: &str,
     mutation: &Mutation,
     context: &EvaluationContext<'_>,
+    accepted_mutation_ids: &[String],
 ) -> EvaluatedMutation {
     let submitted_schema = context.submitted_schema;
     let authored_tables = context.authored_tables;
@@ -1451,8 +1515,21 @@ fn evaluate_mutation(
             }
             Operation::Upsert => pgrx::error!("push upsert passed contract validation"),
         },
+        user_id,
+        client_id,
+        accepted_mutation_ids,
     );
 
+    if existing
+        .as_ref()
+        .is_some_and(RowState::hidden_by_row_security)
+    {
+        return policy_evaluation(
+            mutation,
+            outcome_schema,
+            registered_target(table_reg, &pk_field_id, &pk_value, row_identity),
+        );
+    }
     if existing.as_ref().is_some_and(|row| row.deleted) {
         return conflict_evaluation(
             mutation,
@@ -1466,16 +1543,6 @@ fn evaluate_mutation(
                 record_id: &record_id,
                 row_identity,
             },
-        );
-    }
-    if existing
-        .as_ref()
-        .is_some_and(RowState::hidden_by_row_security)
-    {
-        return policy_evaluation(
-            mutation,
-            outcome_schema,
-            registered_target(table_reg, &pk_field_id, &pk_value, row_identity),
         );
     }
 
@@ -1526,6 +1593,9 @@ fn evaluate_mutation(
                         &record_id,
                         table_reg,
                         SourceStatement::NoRowWrite,
+                        user_id,
+                        client_id,
+                        accepted_mutation_ids,
                     )
                     .filter(|current| !current.hidden_by_row_security());
                     let Some(current) = current else {
@@ -2033,9 +2103,20 @@ fn evaluate_atomic_group(
             .update("SET CONSTRAINTS ALL DEFERRED", None, &[])
             .unwrap_or_else(|_| pgrx::error!("deferring atomic group constraints failed"));
         let mut evaluated = Vec::with_capacity(request.mutations.len());
+        let mut accepted_mutation_ids: Vec<String> = Vec::new();
         for mutation in &request.mutations {
-            let evaluation = evaluate_mutation(client, user_id, mutation, context);
+            let evaluation = evaluate_mutation(
+                client,
+                user_id,
+                &request.client_id,
+                mutation,
+                context,
+                &accepted_mutation_ids,
+            );
             let applied = evaluation.accepted;
+            if applied {
+                accepted_mutation_ids.push(mutation.mutation_id.clone());
+            }
             evaluated.push(evaluation);
             if !applied {
                 return (evaluated, false);
@@ -2228,7 +2309,15 @@ fn reread_group_conflict(
     context: &EvaluationContext<'_>,
 ) -> EvaluatedMutation {
     let (table_reg, record_id) = group_evaluation_record(client, failure, context);
-    let existing = load_existing_record(client, &record_id, table_reg, SourceStatement::NoRowWrite);
+    let existing = load_existing_record(
+        client,
+        &record_id,
+        table_reg,
+        SourceStatement::NoRowWrite,
+        "",
+        "",
+        &[],
+    );
     if existing
         .as_ref()
         .is_some_and(RowState::hidden_by_row_security)
@@ -2455,6 +2544,9 @@ fn load_existing_record(
     record_id: &str,
     table_reg: &TableRegistration,
     statement: SourceStatement,
+    user_id: &str,
+    client_id: &str,
+    accepted_mutation_ids: &[String],
 ) -> Option<RowState> {
     let deleted_at_expr = if table_reg.has_deleted_at {
         format!("{}::text", pg_quote_ident(&table_reg.deleted_at_col))
@@ -2549,25 +2641,70 @@ fn load_existing_record(
             })
     };
     let mut source = load_source(false);
-    let versions = client
-        .select(
-            "SELECT row_version::text AS row_version, deleted
-             FROM sync_row_versions
-             WHERE relation_id = $1::uuid AND record_id = $2
-             FOR UPDATE",
-            None,
-            &[table_reg.relation_id.as_str().into(), record_id.into()],
-        )
-        .unwrap_or_else(|_| pgrx::error!("locking authoritative row version failed"));
-    let version = versions.into_iter().next().map(|row| {
-        (
-            row.get_by_name::<String, &str>("row_version")
-                .unwrap_or(None),
-            row.get_by_name::<bool, &str>("deleted")
-                .unwrap_or(Some(false))
-                .unwrap_or(false),
-        )
-    });
+    let (version, deleted_in_current_tx) = if accepted_mutation_ids.is_empty() {
+        let versions = client
+            .select(
+                "SELECT row_version::text AS row_version, deleted
+                 FROM sync_row_versions
+                 WHERE relation_id = $1::uuid AND record_id = $2
+                 FOR UPDATE",
+                None,
+                &[table_reg.relation_id.as_str().into(), record_id.into()],
+            )
+            .unwrap_or_else(|_| pgrx::error!("locking authoritative row version failed"));
+        let version = versions.into_iter().next().map(|row| {
+            (
+                row.get_by_name::<String, &str>("row_version")
+                    .unwrap_or(None),
+                row.get_by_name::<bool, &str>("deleted")
+                    .unwrap_or(Some(false))
+                    .unwrap_or(false),
+            )
+        });
+        (version, false)
+    } else {
+        let versions = client
+            .select(
+                "SELECT v.row_version::text AS row_version,
+                        v.deleted,
+                        COALESCE(
+                            f.transaction_xid = pg_catalog.pg_current_xact_id()
+                            AND f.mutation_id = ANY($3::text[])
+                            AND f.user_id = $4
+                            AND f.client_id = $5,
+                            false
+                        ) AS deleted_in_current_tx
+                 FROM sync_row_versions v
+                 LEFT JOIN sync_write_fences f ON f.fence_id = v.fence_id
+                 WHERE v.relation_id = $1::uuid AND v.record_id = $2
+                 FOR UPDATE OF v",
+                None,
+                &[
+                    table_reg.relation_id.as_str().into(),
+                    record_id.into(),
+                    accepted_mutation_ids.to_vec().into(),
+                    user_id.into(),
+                    client_id.into(),
+                ],
+            )
+            .unwrap_or_else(|_| pgrx::error!("locking authoritative row version failed"));
+        let row_data = versions.into_iter().next().map(|row| {
+            (
+                row.get_by_name::<String, &str>("row_version")
+                    .unwrap_or(None),
+                row.get_by_name::<bool, &str>("deleted")
+                    .unwrap_or(Some(false))
+                    .unwrap_or(false),
+                row.get_by_name::<bool, &str>("deleted_in_current_tx")
+                    .unwrap_or(Some(false))
+                    .unwrap_or(false),
+            )
+        });
+        match row_data {
+            Some((rv, del, cur_tx)) => (Some((rv, del)), cur_tx),
+            None => (None, false),
+        }
+    };
     if source.is_none() && version.as_ref().is_some_and(|(_, deleted)| !deleted) {
         // A writer can commit a new row between the two reads. Each writer changes the version
         // row in its own transaction, so the locked version fixes the committed source state.
@@ -2584,6 +2721,7 @@ fn load_existing_record(
                 data,
                 row_version,
                 deleted: source_deleted || version_deleted,
+                deleted_in_current_tx,
             })
         }
     }

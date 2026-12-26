@@ -1,8 +1,7 @@
 diff --git a/extensions/synchro-pg/src/bgworker.rs b/extensions/synchro-pg/src/bgworker.rs
-index 6ab84a7..b53cc24 100644
 --- a/extensions/synchro-pg/src/bgworker.rs
 +++ b/extensions/synchro-pg/src/bgworker.rs
-@@ -3617,7 +3617,7 @@ fn materialize_transaction(
+@@ -4006,7 +4006,7 @@ fn materialize_transaction(
      effect_bases.retain(|key, _| existed_before.get(key).copied().unwrap_or(true));
      crate::materialize::activate_membership_stages(
          client,
@@ -11,7 +10,7 @@ index 6ab84a7..b53cc24 100644
          active_generation,
          &effect_bases,
          &stream_generation,
-@@ -7237,6 +7237,22 @@ fn activate_generations(
+@@ -7747,6 +7747,22 @@ fn activate_generations(
      let Some(final_generation) = activations.last().copied() else {
          return Ok(active_generation);
      };
@@ -31,6 +30,6 @@ index 6ab84a7..b53cc24 100644
 +        .map_err(|_| failure("scope_evaluation_failed", commit_lsn))?;
 +        source_generation = *generation;
 +    }
+     crate::registry::acquire_registry_write_lock(client)
+         .map_err(|_| failure("validation_failed", commit_lsn))?;
      crate::registry::remove_retired_capture_configuration(
-         client,
-         active_generation,

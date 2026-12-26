@@ -128,7 +128,8 @@ fn synchro_backfill_bucket_edges(
         // The only live-edge mutation happens after the complete stage has
         // passed verification.  The table lock and the surrounding SQL
         // transaction make replacement atomic to every public reader.
-        install_staged_edges(client, &table_names)
+        let registry_generation = tables[0].registry_generation;
+        install_staged_edges(client, &table_names, registry_generation)
             .unwrap_or_else(|error| pgrx::error!("installing staged membership edges: {error}"));
         advance_affected_generations(client, &affected_scopes, None).unwrap_or_else(|error| {
             pgrx::error!("invalidating affected membership generations: {error}")
@@ -234,6 +235,11 @@ pub(crate) fn resolve_membership_batch(
         for scopes in memberships.values_mut() {
             scopes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
             scopes.dedup();
+            if registration.composition == synchro_core::contract::CompositionClass::SingleScope
+                && scopes.len() > 1
+            {
+                pgrx::error!("single_scope membership function returned multiple distinct scopes");
+            }
         }
         Ok(memberships)
     })
@@ -340,7 +346,7 @@ pub(crate) fn activate_membership_stages(
     {
         return Err("declared affected scopes omit a changed scope".to_string());
     }
-    install_staged_edges(client, &table_names)?;
+    install_staged_edges(client, &table_names, evaluation_generation)?;
     advance_affected_generations(client, &affected_scopes, Some(last_stage))?;
 
     for stage in &stages {
@@ -1510,7 +1516,11 @@ fn changed_scopes(client: &SpiClient<'_>, table_names: &[String]) -> Result<Vec<
     Ok(scopes)
 }
 
-fn install_staged_edges(client: &mut SpiClient<'_>, table_names: &[String]) -> Result<(), String> {
+fn install_staged_edges(
+    client: &mut SpiClient<'_>,
+    table_names: &[String],
+    registry_generation: i64,
+) -> Result<(), String> {
     client
         .update(
             "DELETE FROM synchro.sync_bucket_edges
@@ -1519,19 +1529,65 @@ fn install_staged_edges(client: &mut SpiClient<'_>, table_names: &[String]) -> R
             &[table_names.to_vec().into()],
         )
         .map_err(|error| format!("removing replaced membership edges: {error}"))?;
-    client
-        .update(
-            "INSERT INTO synchro.sync_bucket_edges (
-                 relation_id, table_name, record_id, bucket_id,
-                 checksum, row_version, updated_at
-             )
-             SELECT relation_id, table_name, record_id, bucket_id,
-                    checksum, row_version, now()
-             FROM pg_temp.synchro_backfill_edges",
+    let expected_count = client
+        .select(
+            "SELECT count(*)::bigint AS total FROM pg_temp.synchro_backfill_edges",
             None,
             &[],
         )
-        .map_err(|error| format!("installing replacement membership edges: {error}"))?;
+        .map_err(|error| format!("counting staged membership edges: {error}"))?
+        .first()
+        .get_by_name::<i64, &str>("total")
+        .map_err(|error| format!("reading staged membership edge count: {error}"))?
+        .unwrap_or(0);
+    let inserted = client
+        .update(
+            "INSERT INTO synchro.sync_bucket_edges (
+                 relation_id, table_name, record_id, bucket_id,
+                 checksum, row_version, updated_at, row_identity
+             )
+             SELECT edge.relation_id, edge.table_name, edge.record_id, edge.bucket_id,
+                    edge.checksum, edge.row_version, now(),
+                    pg_catalog.convert_to('synchro:v3:row-identity:v1', 'UTF8')
+                    || pg_catalog.decode('00', 'hex')
+                    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.table_id::text, 'UTF8'))::bigint)
+                    || pg_catalog.convert_to(reg.table_id::text, 'UTF8')
+                    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8'))::bigint)
+                    || pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8')
+                    || CASE pk_field.portable_type
+                        WHEN 'string' THEN
+                            pg_catalog.decode('0101', 'hex')
+                            || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(edge.record_id, 'UTF8'))::bigint)
+                            || pg_catalog.convert_to(edge.record_id, 'UTF8')
+                        WHEN 'int' THEN
+                            pg_catalog.decode('0201', 'hex')
+                            || pg_catalog.int4send(edge.record_id::integer)
+                        WHEN 'int64' THEN
+                            pg_catalog.decode('0301', 'hex')
+                            || pg_catalog.int8send(edge.record_id::bigint)
+                        ELSE NULL
+                    END
+             FROM pg_temp.synchro_backfill_edges edge
+             JOIN synchro.sync_registry reg
+               ON reg.registry_generation = $1
+              AND reg.relation_id = edge.relation_id
+              AND reg.registration_kind = 'synced'
+             JOIN synchro.sync_registry_fields pk_field
+               ON pk_field.registry_generation = reg.registry_generation
+              AND pk_field.relation_id = reg.relation_id
+              AND pk_field.field_id = reg.primary_key_field_id
+             WHERE pk_field.portable_type IN ('string', 'int', 'int64')",
+            None,
+            &[registry_generation.into()],
+        )
+        .map_err(|error| format!("installing replacement membership edges: {error}"))?
+        .len();
+    if inserted as i64 != expected_count {
+        return Err(
+            "installing replacement membership edges failed: missing registry metadata for row_identity"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 

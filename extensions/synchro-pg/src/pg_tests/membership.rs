@@ -1838,6 +1838,43 @@ fn registration_rejects_owner_without_projection_source_access() {
         impact_function = fixture.impact_function,
     ))
     .expect("transfer projection source fixture to operator");
+    // Refresh fixture fingerprints after test ownership transfer so active generation
+    // validation reflects the transferred owner before testing target re-registration.
+    Spi::connect_mut(|client| {
+        for (table, col, oid_col, extra_where) in [
+            (
+                "synchro.sync_registry",
+                "membership_function_fingerprint",
+                "membership_function_oid",
+                format!("AND table_name <> '{}'", fixture.target_table),
+            ),
+            (
+                "synchro.sync_membership_dependencies",
+                "impact_function_fingerprint",
+                "impact_function_oid",
+                String::new(),
+            ),
+        ] {
+            let oids: Vec<i64> = client
+                .select(
+                    &format!("SELECT DISTINCT {oid_col}::bigint AS oid FROM {table} WHERE {oid_col} IS NOT NULL {extra_where}"),
+                    None,
+                    &[],
+                )?
+                .filter_map(|r| r.get_by_name::<i64, &str>("oid").ok().flatten())
+                .collect();
+            for oid in oids {
+                let fp = crate::registry::registered_function_fingerprint(client, oid as u32)?;
+                client.update(
+                    &format!("UPDATE {table} SET {col} = $1 WHERE {oid_col} = $2::oid"),
+                    None,
+                    &[fp.into(), oid.into()],
+                )?;
+            }
+        }
+        Ok::<_, pgrx::spi::Error>(())
+    })
+    .expect("refresh transferred fixture fingerprints");
     let register = || {
         Spi::run(&format!(
             "SET LOCAL ROLE {reader};

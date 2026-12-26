@@ -142,6 +142,8 @@ pub struct FieldRegistration {
     pub nullable: bool,
     pub writable: bool,
     pub primary_key: bool,
+    pub physical_type_oid: Option<u32>,
+    pub physical_typmod: Option<i32>,
 }
 
 /// Internal physical field metadata for a capture-only dependency projection.
@@ -151,6 +153,8 @@ pub(crate) struct CaptureFieldRegistration {
     pub portable_type: String,
     pub nullable: bool,
     pub capture_key: bool,
+    pub physical_type_oid: Option<u32>,
+    pub physical_typmod: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +184,8 @@ struct CatalogRelation {
 struct CatalogColumn {
     physical_column: String,
     sql_type: String,
+    type_oid: u32,
+    typmod: i32,
     nullable: bool,
     identity: String,
     generated: String,
@@ -1518,6 +1524,27 @@ fn quote_literal(client: &SpiClient<'_>, value: &str) -> Result<String, spi::Err
     Ok(literal)
 }
 
+fn compute_function_fingerprint(
+    owner_oid: u32,
+    security_definer: bool,
+    acl: &str,
+    config: &str,
+    definition: &str,
+) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"synchro:v3:fn-fingerprint:v1\0");
+    hasher.update(owner_oid.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(if security_definer { b"1" } else { b"0" });
+    hasher.update(b"\0");
+    hasher.update(acl.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(config.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(definition.as_bytes());
+    hasher.finalize().to_vec()
+}
+
 pub(crate) fn registered_function_fingerprint(
     client: &SpiClient<'_>,
     function_oid: u32,
@@ -1536,13 +1563,33 @@ pub(crate) fn registered_function_fingerprint(
         None,
         &[],
     )?;
-    let definition = client
+    let row = client
         .select(
-            "SELECT pg_catalog.pg_get_functiondef($1::oid) AS definition",
+            "SELECT p.proowner::bigint AS owner_oid,
+                    p.prosecdef AS security_definer,
+                    COALESCE(p.proacl::text, '') AS acl_text,
+                    COALESCE(p.proconfig::text, '') AS config_text,
+                    pg_catalog.pg_get_functiondef(p.oid) AS definition
+             FROM pg_catalog.pg_proc p
+             WHERE p.oid = $1::oid",
             None,
             &[i64::from(function_oid).into()],
         )?
-        .first()
+        .first();
+    let owner_oid = row
+        .get_by_name::<i64, &str>("owner_oid")?
+        .map(checked_oid)
+        .unwrap_or_else(|| pgrx::error!("registered function owner is missing"));
+    let security_definer = row
+        .get_by_name::<bool, &str>("security_definer")?
+        .unwrap_or(true);
+    let acl_text = row
+        .get_by_name::<String, &str>("acl_text")?
+        .unwrap_or_default();
+    let config_text = row
+        .get_by_name::<String, &str>("config_text")?
+        .unwrap_or_default();
+    let definition = row
         .get_by_name::<String, &str>("definition")?
         .unwrap_or_else(|| pgrx::error!("registered function definition is missing"));
     client.select(
@@ -1550,7 +1597,13 @@ pub(crate) fn registered_function_fingerprint(
         None,
         &[prior_search_path.as_str().into()],
     )?;
-    Ok(Sha256::digest(definition.as_bytes()).to_vec())
+    Ok(compute_function_fingerprint(
+        owner_oid,
+        security_definer,
+        &acl_text,
+        &config_text,
+        &definition,
+    ))
 }
 
 fn load_catalog_functions(
@@ -1669,6 +1722,8 @@ fn load_catalog_functions(
                       AND dependency.deptype = 'n'
                       AND called_namespace.nspname <> 'pg_catalog'
                 ) AS dependencies_valid,
+                COALESCE(procedure.proacl::text, '') AS acl_text,
+                COALESCE(procedure.proconfig::text, '') AS config_text,
                 pg_catalog.pg_get_functiondef(procedure.oid) AS definition
          FROM requested
          JOIN pg_catalog.pg_proc procedure ON procedure.oid = requested.function_oid
@@ -1695,10 +1750,19 @@ fn load_catalog_functions(
         let definition = row
             .get_by_name::<String, &str>("definition")?
             .unwrap_or_else(|| pgrx::error!("registered function definition is missing"));
+        let acl_text = row
+            .get_by_name::<String, &str>("acl_text")?
+            .unwrap_or_default();
+        let config_text = row
+            .get_by_name::<String, &str>("config_text")?
+            .unwrap_or_default();
         let owner_oid = row
             .get_by_name::<i64, &str>("owner_oid")?
             .map(checked_oid)
             .unwrap_or_else(|| pgrx::error!("catalog function has no owner"));
+        let security_definer = row
+            .get_by_name::<bool, &str>("security_definer")?
+            .unwrap_or(true);
         let variadic = row
             .get_by_name::<i64, &str>("variadic")?
             .map(checked_oid)
@@ -1714,9 +1778,7 @@ fn load_catalog_functions(
                 volatility: row
                     .get_by_name::<String, &str>("volatility")?
                     .unwrap_or_default(),
-                security_definer: row
-                    .get_by_name::<bool, &str>("security_definer")?
-                    .unwrap_or(true),
+                security_definer,
                 language: row
                     .get_by_name::<String, &str>("language")?
                     .unwrap_or_default(),
@@ -1752,7 +1814,13 @@ fn load_catalog_functions(
                 dependencies_valid: row
                     .get_by_name::<bool, &str>("dependencies_valid")?
                     .unwrap_or(false),
-                fingerprint: Sha256::digest(definition.as_bytes()).to_vec(),
+                fingerprint: compute_function_fingerprint(
+                    owner_oid,
+                    security_definer,
+                    &acl_text,
+                    &config_text,
+                    &definition,
+                ),
             },
         );
     }
@@ -2695,46 +2763,80 @@ fn validate_relation_privileges(
     Ok(())
 }
 
-fn validate_relation_rls(client: &SpiClient<'_>, relation_oid: u32) -> Result<(), spi::Error> {
-    let valid: bool = client
-        .select(
-            "WITH owner_role AS (
-                 SELECT oid
-                 FROM pg_catalog.pg_roles
-                 WHERE rolname = 'synchro_owner'
-             ), relation_policy AS (
-                 SELECT relation.relrowsecurity, relation.relowner
-                 FROM pg_catalog.pg_class relation
-                 WHERE relation.oid = $1::oid
-             )
-             SELECT EXISTS (
-                 SELECT 1
-                 FROM relation_policy
-                 CROSS JOIN owner_role
-                 WHERE relation_policy.relrowsecurity
-                   AND relation_policy.relowner <> owner_role.oid
-                   AND (
-                       SELECT count(*)
-                       FROM pg_catalog.pg_policy policy
-                       WHERE policy.polrelid = $1::oid
-                         AND policy.polpermissive
-                         AND policy.polcmd = '*'
-                         AND cardinality(policy.polroles) = 1
-                         AND policy.polroles[1] = owner_role.oid
-                         AND policy.polqual IS NOT NULL
-                         AND policy.polwithcheck IS NOT NULL
-                   ) = 1
-                   AND NOT EXISTS (
+/// Shared RLS policy composition predicate evaluated against one relation OID.
+/// Requires row security enabled, table not owned by synchro_owner, exactly one
+/// permissive ALL policy scoped exclusively to synchro_owner with non-null USING
+/// and WITH CHECK, and no other permissive policy applicable to PUBLIC or any
+/// role whose privileges synchro_owner inherits, except explicit shared-read
+/// SELECT policies scoped exclusively to synchro_owner with a non-null USING
+/// expression.
+fn relation_rls_valid_predicate(relation_oid_expr: &str) -> String {
+    format!(
+        "relation_policy.relrowsecurity
+         AND relation_policy.relowner <> owner_role.oid
+         AND (
+             SELECT count(*)
+             FROM pg_catalog.pg_policy policy
+             WHERE policy.polrelid = {relation_oid_expr}
+               AND policy.polpermissive
+               AND policy.polcmd = '*'
+               AND cardinality(policy.polroles) = 1
+               AND policy.polroles[1] = owner_role.oid
+               AND policy.polqual IS NOT NULL
+               AND policy.polwithcheck IS NOT NULL
+         ) = 1
+         AND NOT EXISTS (
+             SELECT 1
+             FROM pg_catalog.pg_policy policy
+             WHERE policy.polrelid = {relation_oid_expr}
+               AND policy.polpermissive
+               AND (
+                   0 = ANY(policy.polroles)
+                   OR EXISTS (
                        SELECT 1
-                       FROM pg_catalog.pg_policy policy
-                       WHERE policy.polrelid = $1::oid
-                         AND policy.polpermissive
-                         AND 0 = ANY(policy.polroles)
+                       FROM unnest(policy.polroles) AS pol_role(role_oid)
+                       WHERE pol_role.role_oid = 0
+                          OR pg_catalog.pg_has_role(owner_role.oid, pol_role.role_oid, 'USAGE')
                    )
-             ) AS valid",
-            None,
-            &[i64::from(relation_oid).into()],
-        )?
+               )
+               AND NOT (
+                   policy.polcmd = '*'
+                   AND cardinality(policy.polroles) = 1
+                   AND policy.polroles[1] = owner_role.oid
+                   AND policy.polqual IS NOT NULL
+                   AND policy.polwithcheck IS NOT NULL
+               )
+               AND NOT (
+                   policy.polcmd = 'r'
+                   AND cardinality(policy.polroles) = 1
+                   AND policy.polroles[1] = owner_role.oid
+                   AND policy.polqual IS NOT NULL
+               )
+         )"
+    )
+}
+
+fn validate_relation_rls(client: &SpiClient<'_>, relation_oid: u32) -> Result<(), spi::Error> {
+    let predicate = relation_rls_valid_predicate("$1::oid");
+    let query = format!(
+        "WITH owner_role AS (
+             SELECT oid
+             FROM pg_catalog.pg_roles
+             WHERE rolname = 'synchro_owner'
+         ), relation_policy AS (
+             SELECT relation.relrowsecurity, relation.relowner
+             FROM pg_catalog.pg_class relation
+             WHERE relation.oid = $1::oid
+         )
+         SELECT EXISTS (
+             SELECT 1
+             FROM relation_policy
+             CROSS JOIN owner_role
+             WHERE {predicate}
+         ) AS valid"
+    );
+    let valid: bool = client
+        .select(&query, None, &[i64::from(relation_oid).into()])?
         .first()
         .get_by_name("valid")?
         .unwrap_or(false);
@@ -2973,6 +3075,15 @@ pub(crate) fn acquire_registry_write_lock(client: &SpiClient<'_>) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn acquire_registry_read_lock(client: &SpiClient<'_>) -> Result<(), spi::Error> {
+    client.select(
+        "SELECT pg_catalog.pg_advisory_xact_lock_shared($1::bigint)",
+        None,
+        &[REGISTRY_WRITE_LOCK_KEY.into()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn acquire_source_write_gate(client: &SpiClient<'_>) -> Result<(), spi::Error> {
     client.select(
         "SELECT pg_catalog.pg_advisory_xact_lock($1::bigint)",
@@ -3127,11 +3238,11 @@ fn create_next_generation(
         "INSERT INTO synchro.sync_registry_fields (
              registry_generation, relation_id, field_id, physical_column,
              portable_type, native_json, decimal_precision, decimal_scale,
-             nullable, writable, primary_key
+             nullable, writable, primary_key, physical_type_oid, physical_typmod
          )
          SELECT $1, relation_id, field_id, physical_column,
                  portable_type, native_json, decimal_precision, decimal_scale,
-                nullable, writable, primary_key
+                nullable, writable, primary_key, physical_type_oid, physical_typmod
           FROM synchro.sync_registry_fields
          WHERE registry_generation = $2",
         None,
@@ -3140,10 +3251,10 @@ fn create_next_generation(
     client.update(
         "INSERT INTO synchro.sync_capture_dependency_fields (
              registry_generation, relation_id, physical_column,
-             portable_type, nullable, capture_key
+             portable_type, nullable, capture_key, physical_type_oid, physical_typmod
          )
          SELECT $1, relation_id, physical_column,
-                portable_type, nullable, capture_key
+                portable_type, nullable, capture_key, physical_type_oid, physical_typmod
          FROM synchro.sync_capture_dependency_fields
          WHERE registry_generation = $2",
         None,
@@ -3224,6 +3335,9 @@ fn emit_registry_activation(client: &mut SpiClient<'_>, generation: i64) -> Resu
         pgrx::error!("registry generation is invalid");
     }
     let payload = format!(r#"{{"generation":{generation},"action":"activate"}}"#);
+    if payload.len() > 4096 {
+        pgrx::error!("Synchro capture control exceeds limit");
+    }
     client.select(
         "SELECT pg_catalog.pg_logical_emit_message(
              true,
@@ -3436,6 +3550,8 @@ fn build_field_registrations(
     let rows = client.select(
         "SELECT a.attname::text AS physical_column,
                 pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
+                a.atttypid::bigint AS type_oid,
+                a.atttypmod::integer AS typmod,
                 NOT a.attnotnull AS nullable,
                 a.attidentity::text AS identity,
                 a.attgenerated::text AS generated
@@ -3489,6 +3605,8 @@ fn build_capture_field_registrations(
     let rows = client.select(
         "SELECT attribute.attname::text AS physical_column,
                  pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS sql_type,
+                 attribute.atttypid::bigint AS type_oid,
+                 attribute.atttypmod::integer AS typmod,
                  NOT attribute.attnotnull AS nullable,
                  attribute.attidentity::text AS identity,
                  attribute.attgenerated::text AS generated
@@ -3519,8 +3637,8 @@ fn insert_field_registrations(
             "INSERT INTO synchro.sync_registry_fields (
                  registry_generation, relation_id, field_id, physical_column,
                  portable_type, native_json, decimal_precision, decimal_scale,
-                 nullable, writable, primary_key
-             ) VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11)",
+                 nullable, writable, primary_key, physical_type_oid, physical_typmod
+             ) VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12::oid, $13)",
             None,
             &[
                 generation.into(),
@@ -3534,6 +3652,8 @@ fn insert_field_registrations(
                 field.nullable.into(),
                 field.writable.into(),
                 field.primary_key.into(),
+                field.physical_type_oid.map(i64::from).into(),
+                field.physical_typmod.into(),
             ],
         )?;
     }
@@ -3550,8 +3670,8 @@ fn insert_capture_field_registrations(
         client.update(
             "INSERT INTO synchro.sync_capture_dependency_fields (
                  registry_generation, relation_id, physical_column,
-                 portable_type, nullable, capture_key
-             ) VALUES ($1, $2::uuid, $3, $4, $5, $6)",
+                 portable_type, nullable, capture_key, physical_type_oid, physical_typmod
+             ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7::oid, $8)",
             None,
             &[
                 generation.into(),
@@ -3560,6 +3680,8 @@ fn insert_capture_field_registrations(
                 field.portable_type.as_str().into(),
                 field.nullable.into(),
                 field.capture_key.into(),
+                field.physical_type_oid.map(i64::from).into(),
+                field.physical_typmod.into(),
             ],
         )?;
     }
@@ -3574,6 +3696,11 @@ fn catalog_column_from_row(row: &SpiHeapTupleData<'_>) -> Result<CatalogColumn, 
         sql_type: row
             .get_by_name::<String, &str>("sql_type")?
             .unwrap_or_else(|| pgrx::error!("registered field has no SQL type")),
+        type_oid: row
+            .get_by_name::<i64, &str>("type_oid")?
+            .map(checked_oid)
+            .unwrap_or_else(|| pgrx::error!("registered field has no physical type OID")),
+        typmod: row.get_by_name::<i32, &str>("typmod")?.unwrap_or(-1),
         nullable: row
             .get_by_name::<bool, &str>("nullable")?
             .unwrap_or_else(|| pgrx::error!("registered field has no nullability")),
@@ -3635,6 +3762,8 @@ fn field_registrations_from_catalog(
             nullable: column.nullable,
             writable,
             primary_key,
+            physical_type_oid: Some(column.type_oid),
+            physical_typmod: Some(column.typmod),
         });
     }
     if fields.len() != sync_columns.len() {
@@ -3709,6 +3838,8 @@ fn capture_field_registrations_from_catalog(
             physical_column: column.physical_column.clone(),
             portable_type,
             nullable: column.nullable,
+            physical_type_oid: Some(column.type_oid),
+            physical_typmod: Some(column.typmod),
         });
     }
     if fields.len() != requested.len()
@@ -3731,7 +3862,9 @@ fn load_field_registrations(
         "SELECT field_id::text AS field_id,
                 physical_column::text AS physical_column,
                 portable_type, native_json, decimal_precision, decimal_scale,
-                nullable, writable, primary_key
+                nullable, writable, primary_key,
+                physical_type_oid::bigint AS physical_type_oid,
+                physical_typmod
          FROM synchro.sync_registry_fields
          WHERE registry_generation = $1 AND relation_id = $2::uuid
          ORDER BY field_id",
@@ -3754,7 +3887,9 @@ fn load_field_registrations_for_generation(
                 field_id::text AS field_id,
                 physical_column::text AS physical_column,
                 portable_type, native_json, decimal_precision, decimal_scale,
-                nullable, writable, primary_key
+                nullable, writable, primary_key,
+                physical_type_oid::bigint AS physical_type_oid,
+                physical_typmod
          FROM synchro.sync_registry_fields
          WHERE registry_generation = $1
          ORDER BY relation_id, field_id",
@@ -3801,6 +3936,10 @@ fn field_registration_from_row(
         primary_key: row
             .get_by_name::<bool, &str>("primary_key")?
             .unwrap_or_else(|| pgrx::error!("registry field has no primary-key state")),
+        physical_type_oid: row
+            .get_by_name::<i64, &str>("physical_type_oid")?
+            .map(checked_oid),
+        physical_typmod: row.get_by_name::<i32, &str>("physical_typmod")?,
     })
 }
 
@@ -3811,7 +3950,9 @@ fn load_capture_field_registrations(
 ) -> Result<Vec<CaptureFieldRegistration>, spi::Error> {
     let rows = client.select(
         "SELECT physical_column::text AS physical_column,
-                portable_type, nullable, capture_key
+                portable_type, nullable, capture_key,
+                physical_type_oid::bigint AS physical_type_oid,
+                physical_typmod
          FROM synchro.sync_capture_dependency_fields
          WHERE registry_generation = $1 AND relation_id = $2::uuid
          ORDER BY physical_column",
@@ -3832,7 +3973,9 @@ fn load_capture_field_registrations_for_generation(
     let rows = client.select(
         "SELECT relation_id::text AS relation_id,
                 physical_column::text AS physical_column,
-                portable_type, nullable, capture_key
+                portable_type, nullable, capture_key,
+                physical_type_oid::bigint AS physical_type_oid,
+                physical_typmod
          FROM synchro.sync_capture_dependency_fields
          WHERE registry_generation = $1
          ORDER BY relation_id, physical_column",
@@ -3868,6 +4011,10 @@ fn capture_field_registration_from_row(
         capture_key: row
             .get_by_name::<bool, &str>("capture_key")?
             .unwrap_or_else(|| pgrx::error!("capture dependency field has no key state")),
+        physical_type_oid: row
+            .get_by_name::<i64, &str>("physical_type_oid")?
+            .map(checked_oid),
+        physical_typmod: row.get_by_name::<i32, &str>("physical_typmod")?,
     })
 }
 
@@ -4588,6 +4735,8 @@ fn load_catalog_for_registrations(
         "SELECT attribute.attrelid::bigint AS physical_relation_oid,
                 attribute.attname::text AS physical_column,
                 pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS sql_type,
+                attribute.atttypid::bigint AS type_oid,
+                attribute.atttypmod::integer AS typmod,
                 NOT attribute.attnotnull AS nullable,
                 attribute.attidentity::text AS identity,
                 attribute.attgenerated::text AS generated
@@ -4751,7 +4900,8 @@ fn load_catalog_for_registrations(
         relation_privileges.insert(relation_oid, valid);
     }
 
-    let rls_rows = client.select(
+    let rls_predicate = relation_rls_valid_predicate("relation_policy.physical_relation_oid");
+    let rls_query = format!(
         "WITH owner_role AS (
              SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'synchro_owner'
          ), relation_policy AS (
@@ -4767,28 +4917,12 @@ fn load_catalog_for_registrations(
                 EXISTS (
                     SELECT 1
                     FROM owner_role
-                    WHERE relation_policy.relrowsecurity
-                      AND relation_policy.relowner <> owner_role.oid
-                      AND (
-                          SELECT count(*)
-                          FROM pg_catalog.pg_policy policy
-                          WHERE policy.polrelid = relation_policy.physical_relation_oid
-                            AND policy.polpermissive
-                            AND policy.polcmd = '*'
-                            AND cardinality(policy.polroles) = 1
-                            AND policy.polroles[1] = owner_role.oid
-                            AND policy.polqual IS NOT NULL
-                            AND policy.polwithcheck IS NOT NULL
-                      ) = 1
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM pg_catalog.pg_policy policy
-                          WHERE policy.polrelid = relation_policy.physical_relation_oid
-                            AND policy.polpermissive
-                            AND 0 = ANY(policy.polroles)
-                      )
+                    WHERE {rls_predicate}
                 ) AS valid
-         FROM relation_policy",
+         FROM relation_policy"
+    );
+    let rls_rows = client.select(
+        &rls_query,
         None,
         &[generation.into(), relation_oids.clone().into()],
     )?;

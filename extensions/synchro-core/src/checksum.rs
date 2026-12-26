@@ -640,6 +640,85 @@ pub fn scope_digest(
     Ok(Sha256Digest::from_bytes(bytes))
 }
 
+/// Streams a canonical scope digest in ascending unsigned-byte row_identity
+/// order without allocating the full scope preimage in memory.
+pub struct ScopeDigestWriter {
+    hasher: Sha256,
+    expected_cardinality: u64,
+    pushed: u64,
+    last_identity: Option<Vec<u8>>,
+}
+
+impl ScopeDigestWriter {
+    /// Initializes a streaming scope digest for the exact expected cardinality.
+    pub fn new(
+        schema_hash: SchemaHash,
+        scope_id: &str,
+        cardinality: u64,
+    ) -> Result<Self, DigestError> {
+        require_nonempty_text(scope_id, "scope_id")?;
+        let mut header = Vec::with_capacity(
+            SCOPE_DIGEST_DOMAIN.len() + schema_hash.as_bytes().len() + scope_id.len() + 16,
+        );
+        header.extend_from_slice(SCOPE_DIGEST_DOMAIN);
+        header.extend_from_slice(schema_hash.as_bytes());
+        append_text(&mut header, scope_id)?;
+        append_u64(&mut header, cardinality);
+        let mut hasher = Sha256::new();
+        hasher.update(&header);
+        Ok(Self {
+            hasher,
+            expected_cardinality: cardinality,
+            pushed: 0,
+            last_identity: None,
+        })
+    }
+
+    /// Feeds the next row identity and 32-byte row digest in strict ascending byte order.
+    pub fn push(
+        &mut self,
+        row_identity: &[u8],
+        row_digest: Sha256Digest,
+    ) -> Result<(), DigestError> {
+        if row_identity.is_empty() {
+            return Err(DigestError::new("row identity is empty"));
+        }
+        if let Some(previous) = self.last_identity.as_deref() {
+            if row_identity <= previous {
+                return Err(DigestError::new(
+                    "streaming scope digest received duplicate or out-of-order row identity",
+                ));
+            }
+        }
+        if self.pushed >= self.expected_cardinality {
+            return Err(DigestError::new(
+                "streaming scope digest exceeded declared cardinality",
+            ));
+        }
+        let len =
+            u64::try_from(row_identity.len()).map_err(|_| DigestError::new("blob exceeds u64"))?;
+        self.hasher.update(len.to_be_bytes());
+        self.hasher.update(row_identity);
+        self.hasher.update(row_digest.as_bytes());
+        self.last_identity = Some(row_identity.to_vec());
+        self.pushed += 1;
+        Ok(())
+    }
+
+    /// Finalizes the scope digest after verifying exact declared cardinality.
+    pub fn finish(self) -> Result<Sha256Digest, DigestError> {
+        if self.pushed != self.expected_cardinality {
+            return Err(DigestError::new(
+                "streaming scope digest cardinality does not match declared count",
+            ));
+        }
+        let digest = self.hasher.finalize();
+        let mut bytes = [0_u8; 32];
+        bytes.copy_from_slice(&digest);
+        Ok(Sha256Digest::from_bytes(bytes))
+    }
+}
+
 fn encode_row_body(table: &CanonicalTable, row: &CanonicalRow) -> Result<Vec<u8>, DigestError> {
     if row.fields.len() != table.fields.len() {
         return Err(DigestError::new("row field count does not match table"));
@@ -1949,5 +2028,156 @@ mod tests {
         assert!(
             RowIdentity::from_bytes(&identity.as_bytes()[..identity.as_bytes().len() - 1]).is_err()
         );
+    }
+
+    #[test]
+    fn scope_digest_writer_matches_batch_scope_digest_and_rejects_out_of_order() {
+        let schema_hash = SchemaHash::from_bytes([0xaa; 32]);
+        let scope_id = "user:42";
+        let mut entries = Vec::new();
+        for (table_id, pk_val, byte) in [
+            ("notes", "\"a\"", 0x11u8),
+            ("notes", "\"b\"", 0x22u8),
+            ("tasks", "\"1\"", 0x33u8),
+        ] {
+            let table = CanonicalTable::new(
+                table_id,
+                "id",
+                vec![CanonicalField::new(
+                    "id",
+                    FieldSpec::new(PortableType::String, false, None, None).unwrap(),
+                )
+                .unwrap()],
+            )
+            .unwrap();
+            let id = row_identity(&table, pk_val).unwrap();
+            let digest = Sha256Digest::from_bytes([byte; 32]);
+            entries.push(ScopeDigestEntry::new(id, digest));
+        }
+
+        let batch = scope_digest(schema_hash, scope_id, &entries).unwrap();
+
+        let mut sorted = entries.clone();
+        sorted.sort_by(|a, b| a.row_identity.as_bytes().cmp(b.row_identity.as_bytes()));
+        let mut writer =
+            ScopeDigestWriter::new(schema_hash, scope_id, sorted.len() as u64).unwrap();
+        for entry in &sorted {
+            writer
+                .push(entry.row_identity.as_bytes(), entry.row_digest)
+                .unwrap();
+        }
+        assert_eq!(writer.finish().unwrap(), batch);
+
+        // Rejects duplicate or out-of-order identities
+        let mut dup_writer = ScopeDigestWriter::new(schema_hash, scope_id, 2).unwrap();
+        dup_writer
+            .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)
+            .unwrap();
+        assert!(dup_writer
+            .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)
+            .is_err());
+
+        let mut ooo_writer = ScopeDigestWriter::new(schema_hash, scope_id, 2).unwrap();
+        ooo_writer
+            .push(sorted[1].row_identity.as_bytes(), sorted[1].row_digest)
+            .unwrap();
+        assert!(ooo_writer
+            .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)
+            .is_err());
+
+        // Rejects cardinality mismatch (underfeed and overfeed)
+        let under_writer = ScopeDigestWriter::new(schema_hash, scope_id, 1).unwrap();
+        assert!(under_writer.finish().is_err());
+
+        let mut over_writer = ScopeDigestWriter::new(schema_hash, scope_id, 1).unwrap();
+        over_writer
+            .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)
+            .unwrap();
+        assert!(over_writer
+            .push(sorted[1].row_identity.as_bytes(), sorted[1].row_digest)
+            .is_err());
+
+        // Empty scope matches batch scope_digest
+        let empty_batch = scope_digest(schema_hash, "empty:scope", &[]).unwrap();
+        let empty_writer = ScopeDigestWriter::new(schema_hash, "empty:scope", 0).unwrap();
+        assert_eq!(empty_writer.finish().unwrap(), empty_batch);
+
+        // Mixed primary key types (string with non-ASCII + long value, int32 min/max/neg, int64 min/max/neg)
+        let str_table = CanonicalTable::new(
+            "t_str",
+            "id",
+            vec![CanonicalField::new(
+                "id",
+                FieldSpec::new(PortableType::String, false, None, None).unwrap(),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let int_table = CanonicalTable::new(
+            "t_int",
+            "id",
+            vec![CanonicalField::new(
+                "id",
+                FieldSpec::new(PortableType::Int, false, None, None).unwrap(),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let int64_table = CanonicalTable::new(
+            "t_i64",
+            "id",
+            vec![CanonicalField::new(
+                "id",
+                FieldSpec::new(PortableType::Int64, false, None, None).unwrap(),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let long_id = format!("\"{}\"", "x".repeat(512));
+        let mut mixed_entries = vec![
+            ScopeDigestEntry::new(
+                row_identity(&str_table, "\"héllo-世界-🚀\"").unwrap(),
+                Sha256Digest::from_bytes([0x01; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&str_table, &long_id).unwrap(),
+                Sha256Digest::from_bytes([0x02; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int_table, "-2147483648").unwrap(),
+                Sha256Digest::from_bytes([0x03; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int_table, "-1").unwrap(),
+                Sha256Digest::from_bytes([0x04; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int_table, "2147483647").unwrap(),
+                Sha256Digest::from_bytes([0x05; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int64_table, "\"-9223372036854775808\"").unwrap(),
+                Sha256Digest::from_bytes([0x06; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int64_table, "\"-1\"").unwrap(),
+                Sha256Digest::from_bytes([0x07; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int64_table, "\"9223372036854775807\"").unwrap(),
+                Sha256Digest::from_bytes([0x08; 32]),
+            ),
+        ];
+        let mixed_batch = scope_digest(schema_hash, "mixed:boundary", &mixed_entries).unwrap();
+        mixed_entries.sort_by(|a, b| a.row_identity.as_bytes().cmp(b.row_identity.as_bytes()));
+        let mut mixed_writer =
+            ScopeDigestWriter::new(schema_hash, "mixed:boundary", mixed_entries.len() as u64)
+                .unwrap();
+        for entry in &mixed_entries {
+            mixed_writer
+                .push(entry.row_identity.as_bytes(), entry.row_digest)
+                .unwrap();
+        }
+        assert_eq!(mixed_writer.finish().unwrap(), mixed_batch);
     }
 }

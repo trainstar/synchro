@@ -1,9 +1,9 @@
 diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-index d23af00..8bd558b 100644
 --- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 +++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-@@ -1699,7 +1699,7 @@ DECLARE
+@@ -1814,7 +1814,7 @@
      v_message JSONB;
+     v_payload BYTEA;
  BEGIN
      IF TG_NARGS <> 5 THEN
 -        RAISE EXCEPTION 'capture fence trigger arguments are invalid'
@@ -12,11 +12,11 @@ index d23af00..8bd558b 100644
      END IF;
      v_registration_kind := TG_ARGV[1];
 diff --git a/extensions/synchro-pg/src/lib.rs b/extensions/synchro-pg/src/lib.rs
-index 1941c5e..1a5007f 100644
 --- a/extensions/synchro-pg/src/lib.rs
 +++ b/extensions/synchro-pg/src/lib.rs
-@@ -1727,7 +1727,7 @@ DECLARE
+@@ -1845,7 +1845,7 @@
      v_message JSONB;
+     v_payload BYTEA;
  BEGIN
      IF TG_NARGS <> 5 THEN
 -        RAISE EXCEPTION 'capture fence trigger arguments are invalid'

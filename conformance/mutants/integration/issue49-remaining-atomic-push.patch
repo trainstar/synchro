@@ -1,18 +1,27 @@
 diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.rs
 --- a/extensions/synchro-pg/src/push.rs
 +++ b/extensions/synchro-pg/src/push.rs
-@@ -417,12 +417,19 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
+@@ -483,16 +483,27 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
                      continue;
                  }
  
--                evaluated.push(evaluate_mutation(
+-                let evaluation = evaluate_mutation(
 -                    client,
 -                    p_user_id,
+-                    &request.client_id,
 -                    mutation,
 -                    &evaluation_context,
--                ));
+-                    &accepted_mutation_ids,
+-                );
 +                let evaluation = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-+                    evaluate_mutation(client, p_user_id, mutation, &evaluation_context)
++                    evaluate_mutation(
++                        client,
++                        p_user_id,
++                        &request.client_id,
++                        mutation,
++                        &evaluation_context,
++                        &accepted_mutation_ids,
++                    )
 +                })) {
 +                    Ok(evaluation) => evaluation,
 +                    Err(_) => {
@@ -23,7 +32,8 @@ diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.
 +                        )
 +                    }
 +                };
-+                evaluated.push(evaluation);
+                 if evaluation.accepted {
+                     accepted_mutation_ids.push(mutation.mutation_id.clone());
+                 }
+                 evaluated.push(evaluation);
              }
-             evaluated
-         };

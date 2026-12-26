@@ -726,3 +726,54 @@
         assert_eq!(retained.0["active"], true);
         assert_eq!(retained.0["effect_count"], before);
     }
+
+    #[pg_test]
+    fn test_compact_collects_expired_rebuild_sessions() {
+        setup_pull_fixtures();
+
+        let first_page = rebuild_client("u1", "c1", "user:u1", None, 1);
+        assert!(first_page.get("error").is_none(), "{first_page}");
+        assert_eq!(first_page["has_more"].as_bool(), Some(true), "{first_page}");
+
+        let counts = || -> (i64, i64, i64) {
+            let row: pgrx::JsonB = Spi::get_one(
+                "SELECT jsonb_build_object(
+                     'sessions', (SELECT count(*) FROM sync_rebuild_sessions),
+                     'staged', (SELECT count(*) FROM sync_rebuild_staged_rows),
+                     'pages', (SELECT count(*) FROM sync_rebuild_pages)
+                 )",
+            )
+            .unwrap()
+            .expect("rebuild counts");
+            (
+                row.0["sessions"].as_i64().unwrap(),
+                row.0["staged"].as_i64().unwrap(),
+                row.0["pages"].as_i64().unwrap(),
+            )
+        };
+
+        let (s_before, r_before, p_before) = counts();
+        assert_eq!(s_before, 1);
+        assert!(r_before >= 2);
+        assert_eq!(p_before, 1);
+
+        // Unexpired rebuild session must survive compaction.
+        Spi::get_one::<pgrx::JsonB>("SELECT synchro_compact('30 days', 10000)").unwrap();
+        assert_eq!(counts(), (s_before, r_before, p_before));
+
+        // Simulate 24h expiry (the immutability trigger forbids updating expires_at directly,
+        // so disable it only for the test timestamp shift and re-enable before compaction).
+        Spi::run(
+            "ALTER TABLE synchro.sync_rebuild_sessions DISABLE TRIGGER USER;
+             UPDATE synchro.sync_rebuild_sessions
+             SET created_at = created_at - interval '25 hours',
+                 expires_at = expires_at - interval '25 hours';
+             ALTER TABLE synchro.sync_rebuild_sessions ENABLE TRIGGER USER;",
+        )
+        .unwrap();
+        let summary: pgrx::JsonB =
+            Spi::get_one("SELECT synchro_compact('30 days', 10000)")
+                .unwrap()
+                .expect("compaction summary");
+        assert_eq!(counts(), (0, 0, 0), "expired rebuild should be collected: {summary:?}");
+    }

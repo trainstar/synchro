@@ -1,7 +1,7 @@
 diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 --- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 +++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-@@ -1751,10 +1751,7 @@
+@@ -1783,10 +1783,7 @@
  SET search_path = pg_catalog, synchro, pg_temp
  AS $$
  BEGIN
@@ -13,19 +13,19 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
      RETURN NEW;
  END;
  $$;
-@@ -2580,7 +2577,7 @@
+@@ -2652,7 +2649,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2029
-+-- synchro-pg/src/lib.rs:2026
+--- synchro-pg/src/lib.rs:2092
++-- synchro-pg/src/lib.rs:2089
  -- finalize
  
  DO $roles$
 diff --git a/extensions/synchro-pg/src/lib.rs b/extensions/synchro-pg/src/lib.rs
 --- a/extensions/synchro-pg/src/lib.rs
 +++ b/extensions/synchro-pg/src/lib.rs
-@@ -1780,10 +1780,7 @@
+@@ -1814,10 +1814,7 @@
  SET search_path = pg_catalog, synchro, pg_temp
  AS $$
  BEGIN

@@ -15,6 +15,7 @@ mod materialize;
 mod portable_seed;
 mod pull;
 mod push;
+mod read_snapshot;
 mod rebuild;
 mod rebuild_token;
 mod registry;
@@ -24,6 +25,7 @@ mod seed_token;
 mod spi_helpers;
 mod stream_position;
 mod stream_reset;
+mod wakeup;
 mod wal_decoder;
 
 pgrx::pg_module_magic!();
@@ -138,6 +140,7 @@ SET search_path = pg_catalog, synchro, pg_temp
 AS $$
 DECLARE
     request RECORD;
+    v_payload BYTEA;
 BEGIN
     IF OLD.active_slot_name IS NULL AND NEW.active_slot_name IS NOT NULL THEN
         FOR request IN
@@ -150,16 +153,21 @@ BEGIN
             ORDER BY activation.registry_generation
             FOR UPDATE OF activation
         LOOP
+            v_payload := convert_to(
+                format(
+                    '{"generation":%s,"action":"activate"}',
+                    request.registry_generation
+                ),
+                'UTF8'
+            );
+            IF octet_length(v_payload) > 4096 THEN
+                RAISE EXCEPTION 'Synchro capture control exceeds limit'
+                    USING ERRCODE = '22001';
+            END IF;
             PERFORM pg_logical_emit_message(
                 true,
                 'synchro_registry',
-                convert_to(
-                    format(
-                        '{"generation":%s,"action":"activate"}',
-                        request.registry_generation
-                    ),
-                    'UTF8'
-                )
+                v_payload
             );
             UPDATE sync_registry_activation_requests
             SET emitted_at = now()
@@ -259,6 +267,8 @@ CREATE TABLE IF NOT EXISTS sync_registry_fields (
     nullable BOOLEAN NOT NULL,
     writable BOOLEAN NOT NULL,
     primary_key BOOLEAN NOT NULL,
+    physical_type_oid OID,
+    physical_typmod INTEGER,
     PRIMARY KEY (registry_generation, relation_id, field_id),
     UNIQUE (registry_generation, relation_id, physical_column),
     FOREIGN KEY (registry_generation, relation_id)
@@ -278,6 +288,8 @@ CREATE TABLE IF NOT EXISTS sync_capture_dependency_fields (
     portable_type TEXT NOT NULL,
     nullable BOOLEAN NOT NULL,
     capture_key BOOLEAN NOT NULL,
+    physical_type_oid OID,
+    physical_typmod INTEGER,
     PRIMARY KEY (registry_generation, relation_id, physical_column),
     FOREIGN KEY (registry_generation, relation_id)
         REFERENCES sync_registry(registry_generation, relation_id) ON DELETE CASCADE
@@ -760,9 +772,16 @@ CREATE TABLE IF NOT EXISTS sync_bucket_edges (
     checksum BYTEA NOT NULL CHECK (octet_length(checksum) = 32),
     row_version UUID,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    row_identity BYTEA CHECK (row_identity IS NULL OR octet_length(row_identity) > 0),
     PRIMARY KEY (table_name, record_id, bucket_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_bucket ON sync_bucket_edges (bucket_id, table_name, record_id);
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
+    ON sync_bucket_edges (bucket_id, row_identity)
+    WHERE row_identity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_missing_identity
+    ON sync_bucket_edges (bucket_id)
+    WHERE row_identity IS NULL;
 
 CREATE TABLE IF NOT EXISTS sync_scope_digest_cache (
     scope_id TEXT PRIMARY KEY,
@@ -1652,6 +1671,8 @@ CREATE TABLE IF NOT EXISTS sync_rebuild_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_rebuild_sessions_expiry
     ON sync_rebuild_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_sync_rebuild_scope_boundary
+    ON sync_rebuild_sessions (scope_id, stream_generation, boundary_commit_lsn, expires_at);
 
 CREATE TABLE IF NOT EXISTS sync_rebuild_staged_rows (
     session_id UUID NOT NULL
@@ -1825,6 +1846,7 @@ DECLARE
     v_deleted BOOLEAN;
     v_version_rows INTEGER;
     v_message JSONB;
+    v_payload BYTEA;
 BEGIN
     IF TG_NARGS <> 5 THEN
         RAISE EXCEPTION 'capture fence trigger arguments are invalid'
@@ -1997,15 +2019,56 @@ BEGIN
             'new_capture_key', v_new_capture_key
         );
     END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit'
+            USING ERRCODE = '22001';
+    END IF;
     PERFORM pg_logical_emit_message(
         true,
         'synchro_fence',
-        convert_to(v_message::text, 'UTF8')
+        v_payload
     );
 
     RETURN COALESCE(NEW, OLD);
 END;
 $$;
+
+CREATE TABLE IF NOT EXISTS sync_slot_operations (
+    operation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slot_name NAME NOT NULL,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN (
+        'create_active', 'advance_active', 'advance_candidate'
+    )),
+    stream_generation TEXT NOT NULL,
+    expected_previous_lsn PG_LSN,
+    target_lsn PG_LSN,
+    state TEXT NOT NULL CHECK (state IN (
+        'pending', 'completed', 'reconciled', 'failed'
+    )),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON sync_slot_operations (slot_name, operation_kind, stream_generation)
+    WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_terminal
+    ON sync_slot_operations (completed_at)
+    WHERE state IN ('completed', 'reconciled', 'failed');
+
+CREATE TABLE IF NOT EXISTS sync_integrity_faults (
+    fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    fault_class TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    scope_id TEXT,
+    lifecycle TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active', 'resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,
+    CHECK ((lifecycle = 'resolved') = (resolved_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_integrity_faults_active
+    ON sync_integrity_faults (created_at)
+    WHERE lifecycle = 'active';
 
 CREATE OR REPLACE FUNCTION synchro_capture_truncate_guard()
 RETURNS trigger
@@ -2149,7 +2212,7 @@ BEGIN
             WHEN function_record.proname IN (
                 'synchro_contract_info', 'synchro_connect', 'synchro_pull', 'synchro_push',
                 'synchro_rebuild', 'synchro_schema_manifest', 'synchro_tables', 'synchro_readiness',
-                'synchro_build_fingerprint'
+                'synchro_build_fingerprint', 'synchro_wakeup_routing_keys'
             ) THEN 'synchro_adapter'
              WHEN function_record.proname IN (
                  'synchro_portable_seed_manifest', 'synchro_portable_seed_scope'
@@ -2239,7 +2302,8 @@ GRANT SELECT ON synchro.sync_logical_ids, synchro.sync_registry,
 GRANT SELECT, UPDATE ON synchro.sync_write_fences TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_wal_transactions,
     synchro.sync_wal_events, synchro.sync_wal_progress,
-    synchro.sync_wal_poison, synchro.sync_wal_worker_state TO synchro_worker;
+    synchro.sync_wal_poison, synchro.sync_wal_worker_state,
+    synchro.sync_slot_operations, synchro.sync_integrity_faults TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_captured_rows,
     synchro.sync_capture_dependency_rows, synchro.sync_bucket_edges TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_captured_projections TO synchro_worker;
@@ -2312,6 +2376,10 @@ pub(crate) static MAX_WAL_LAG_BYTES_GUC: GucSetting<i32> = GucSetting::<i32>::ne
 /// Maximum accepted age of the oldest unmaterialized registered write, in seconds.
 // Thirty seconds permits brief materialization bursts while detecting sustained capture delay.
 pub(crate) static MAX_WAL_LAG_SECONDS_GUC: GucSetting<i32> = GucSetting::<i32>::new(30);
+
+/// Maximum accepted retained WAL held by a Synchro replication slot, in MiB.
+// 1024 MiB (1 GiB) bounds WAL disk retention before readiness fails.
+pub(crate) static MAX_RETAINED_WAL_MIB_GUC: GucSetting<i32> = GucSetting::<i32>::new(1024);
 
 pub(crate) fn configured_worker_login() -> Option<String> {
     WORKER_LOGIN_GUC
@@ -2397,6 +2465,17 @@ pub extern "C-unwind" fn _PG_init() {
         c"Maximum accepted WAL time lag.",
         c"Readiness fails when the oldest unmaterialized registered write exceeds this positive seconds limit.",
         &MAX_WAL_LAG_SECONDS_GUC,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c"synchro.max_retained_wal_mib",
+        c"Maximum accepted retained WAL per replication slot in MiB.",
+        c"Readiness fails when current WAL exceeds slot restart_lsn by more than this positive MiB limit.",
+        &MAX_RETAINED_WAL_MIB_GUC,
         0,
         i32::MAX,
         GucContext::Sighup,

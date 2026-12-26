@@ -692,6 +692,20 @@ pub(crate) fn load_latest_schema_manifest(client: &SpiClient<'_>) -> SchemaManif
     immutable_manifest(stored)
 }
 
+pub(crate) fn has_published_schema_manifest(client: &SpiClient<'_>) -> bool {
+    client
+        .select(
+            "SELECT EXISTS (SELECT 1 FROM synchro.sync_schema_manifest) AS published",
+            None,
+            &[],
+        )
+        .unwrap_or_else(|error| pgrx::error!("checking schema manifest publication: {}", error))
+        .first()
+        .get_one::<bool>()
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest publication: {}", error))
+        .unwrap_or(false)
+}
+
 pub(crate) fn ensure_schema_manifest(client: &mut SpiClient<'_>) {
     let _ = load_or_publish_latest_manifest(client);
 }
@@ -700,8 +714,7 @@ pub(crate) fn resolve_schema_lineage(
     client: &SpiClient<'_>,
     source: &SchemaRef,
 ) -> SchemaLineageDecision {
-    let history = load_manifest_history(client);
-    let Some(latest) = history.first() else {
+    let Some(latest) = load_latest_manifest(client) else {
         pgrx::error!("there is no published schema manifest");
     };
     if latest.version == source.version && latest.hash == source.hash {
@@ -711,6 +724,10 @@ pub(crate) fn resolve_schema_lineage(
             affected_scopes: Vec::new(),
         };
     }
+    let history = load_manifest_history(client);
+    let Some(latest) = history.first() else {
+        pgrx::error!("there is no published schema manifest");
+    };
     if !history
         .iter()
         .any(|manifest| manifest.version == source.version && manifest.hash == source.hash)
@@ -795,7 +812,19 @@ fn load_or_publish_latest_manifest(client: &mut SpiClient<'_>) -> StoredManifest
 }
 
 fn load_latest_manifest(client: &SpiClient<'_>) -> Option<StoredManifest> {
-    load_manifest_history(client).into_iter().next()
+    let rows = client
+        .select(
+            "SELECT schema_version, schema_hash, canonical_manifest_body,
+                    parent_schema_version, parent_schema_hash, transition_class,
+                    compatibility_floor, affected_scopes, registry_generation
+              FROM synchro.sync_schema_manifest
+             ORDER BY schema_version DESC
+             LIMIT 1",
+            None,
+            &[],
+        )
+        .unwrap_or_else(|error| pgrx::error!("loading latest schema manifest: {}", error));
+    rows.into_iter().next().map(decode_stored_manifest_row)
 }
 
 fn load_manifest_history(client: &SpiClient<'_>) -> Vec<StoredManifest> {
@@ -810,89 +839,86 @@ fn load_manifest_history(client: &SpiClient<'_>) -> Vec<StoredManifest> {
             &[],
         )
         .unwrap_or_else(|error| pgrx::error!("loading schema manifest: {}", error));
-    let mut manifests = Vec::new();
-    for row in rows {
-        let version = row
-            .get_by_name::<i64, &str>("schema_version")
-            .unwrap_or_else(|error| pgrx::error!("reading schema manifest version: {}", error))
-            .unwrap_or_else(|| pgrx::error!("schema manifest has no version"));
-        let hash = row
-            .get_by_name::<String, &str>("schema_hash")
-            .unwrap_or_else(|error| pgrx::error!("reading schema manifest hash: {}", error))
-            .unwrap_or_else(|| pgrx::error!("schema manifest has no hash"));
-        let body_text = row
-            .get_by_name::<String, &str>("canonical_manifest_body")
-            .unwrap_or_else(|error| pgrx::error!("reading schema manifest body: {}", error))
-            .unwrap_or_else(|| pgrx::error!("schema manifest has no body"));
-        let parent_version = row
-            .get_by_name::<i64, &str>("parent_schema_version")
-            .unwrap_or_else(|error| {
-                pgrx::error!("reading schema manifest parent version: {}", error)
-            });
-        let parent_hash = row
-            .get_by_name::<String, &str>("parent_schema_hash")
-            .unwrap_or_else(|error| pgrx::error!("reading schema manifest parent hash: {}", error));
-        let transition_class = row
-            .get_by_name::<String, &str>("transition_class")
-            .unwrap_or_else(|error| pgrx::error!("reading schema transition class: {}", error))
-            .unwrap_or_else(|| pgrx::error!("schema transition class is missing"));
-        let compatibility_floor = row
-            .get_by_name::<i64, &str>("compatibility_floor")
-            .unwrap_or_else(|error| pgrx::error!("reading schema compatibility floor: {}", error))
-            .unwrap_or_else(|| pgrx::error!("schema compatibility floor is missing"));
-        let mut affected_scopes = row
-            .get_by_name::<Vec<String>, &str>("affected_scopes")
-            .unwrap_or_else(|error| pgrx::error!("reading affected schema scopes: {}", error))
-            .unwrap_or_else(|| pgrx::error!("affected schema scopes are missing"));
-        affected_scopes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
-        if affected_scopes.windows(2).any(|pair| pair[0] == pair[1]) {
-            pgrx::error!("affected schema scopes contain duplicates");
-        }
-        let registry_generation = row
-            .get_by_name::<i64, &str>("registry_generation")
-            .unwrap_or_else(|error| pgrx::error!("reading schema manifest registry: {}", error))
-            .unwrap_or_else(|| pgrx::error!("schema manifest registry generation is missing"));
+    rows.into_iter().map(decode_stored_manifest_row).collect()
+}
 
-        let body: ManifestBody = serde_json::from_str(&body_text)
-            .unwrap_or_else(|error| pgrx::error!("decoding stored schema manifest: {}", error));
-        if body.schema_version != version {
-            pgrx::error!("stored schema manifest version does not match its body");
-        }
-        if body.parent_schema.as_ref().map(|parent| parent.version) != parent_version
-            || body
-                .parent_schema
-                .as_ref()
-                .map(|parent| parent.hash.as_str())
-                != parent_hash.as_deref()
-            || transition_class_name(body.transition_class) != transition_class
-            || body.compatibility_floor != compatibility_floor
-        {
-            pgrx::error!("stored schema manifest metadata does not match its body");
-        }
-        if body.transition_class != SchemaTransitionClass::Class3 && !affected_scopes.is_empty() {
-            pgrx::error!("only a class 3 schema manifest can have affected scopes");
-        }
-        let canonical = serde_json_canonicalizer::to_vec(&body).unwrap_or_else(|error| {
-            pgrx::error!("canonicalizing stored schema manifest: {}", error)
-        });
-        if canonical != body_text.as_bytes() {
-            pgrx::error!("stored schema manifest body is not canonical");
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(SCHEMA_MANIFEST_DOMAIN);
-        hasher.update(&canonical);
-        if format!("{:x}", hasher.finalize()) != hash {
-            pgrx::error!("stored schema manifest hash does not match its body");
-        }
-        manifests.push(StoredManifest {
-            version,
-            hash,
-            body,
-            affected_scopes,
-            registry_generation,
-        });
+fn decode_stored_manifest_row(row: pgrx::spi::SpiHeapTupleData<'_>) -> StoredManifest {
+    let version = row
+        .get_by_name::<i64, &str>("schema_version")
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest version: {}", error))
+        .unwrap_or_else(|| pgrx::error!("schema manifest has no version"));
+    let hash = row
+        .get_by_name::<String, &str>("schema_hash")
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest hash: {}", error))
+        .unwrap_or_else(|| pgrx::error!("schema manifest has no hash"));
+    let body_text = row
+        .get_by_name::<String, &str>("canonical_manifest_body")
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest body: {}", error))
+        .unwrap_or_else(|| pgrx::error!("schema manifest has no body"));
+    let parent_version = row
+        .get_by_name::<i64, &str>("parent_schema_version")
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest parent version: {}", error));
+    let parent_hash = row
+        .get_by_name::<String, &str>("parent_schema_hash")
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest parent hash: {}", error));
+    let transition_class = row
+        .get_by_name::<String, &str>("transition_class")
+        .unwrap_or_else(|error| pgrx::error!("reading schema transition class: {}", error))
+        .unwrap_or_else(|| pgrx::error!("schema transition class is missing"));
+    let compatibility_floor = row
+        .get_by_name::<i64, &str>("compatibility_floor")
+        .unwrap_or_else(|error| pgrx::error!("reading schema compatibility floor: {}", error))
+        .unwrap_or_else(|| pgrx::error!("schema compatibility floor is missing"));
+    let mut affected_scopes = row
+        .get_by_name::<Vec<String>, &str>("affected_scopes")
+        .unwrap_or_else(|error| pgrx::error!("reading affected schema scopes: {}", error))
+        .unwrap_or_else(|| pgrx::error!("affected schema scopes are missing"));
+    affected_scopes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    if affected_scopes.windows(2).any(|pair| pair[0] == pair[1]) {
+        pgrx::error!("affected schema scopes contain duplicates");
     }
-    manifests
+    let registry_generation = row
+        .get_by_name::<i64, &str>("registry_generation")
+        .unwrap_or_else(|error| pgrx::error!("reading schema manifest registry: {}", error))
+        .unwrap_or_else(|| pgrx::error!("schema manifest registry generation is missing"));
+
+    let body: ManifestBody = serde_json::from_str(&body_text)
+        .unwrap_or_else(|error| pgrx::error!("decoding stored schema manifest: {}", error));
+    if body.schema_version != version {
+        pgrx::error!("stored schema manifest version does not match its body");
+    }
+    if body.parent_schema.as_ref().map(|parent| parent.version) != parent_version
+        || body
+            .parent_schema
+            .as_ref()
+            .map(|parent| parent.hash.as_str())
+            != parent_hash.as_deref()
+        || transition_class_name(body.transition_class) != transition_class
+        || body.compatibility_floor != compatibility_floor
+    {
+        pgrx::error!("stored schema manifest metadata does not match its body");
+    }
+    if body.transition_class != SchemaTransitionClass::Class3 && !affected_scopes.is_empty() {
+        pgrx::error!("only a class 3 schema manifest can have affected scopes");
+    }
+    let canonical = serde_json_canonicalizer::to_vec(&body)
+        .unwrap_or_else(|error| pgrx::error!("canonicalizing stored schema manifest: {}", error));
+    if canonical != body_text.as_bytes() {
+        pgrx::error!("stored schema manifest body is not canonical");
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(SCHEMA_MANIFEST_DOMAIN);
+    hasher.update(&canonical);
+    if format!("{:x}", hasher.finalize()) != hash {
+        pgrx::error!("stored schema manifest hash does not match its body");
+    }
+    StoredManifest {
+        version,
+        hash,
+        body,
+        affected_scopes,
+        registry_generation,
+    }
 }
 
 fn immutable_manifest(stored: StoredManifest) -> SchemaManifest {

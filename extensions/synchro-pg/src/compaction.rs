@@ -67,10 +67,13 @@ fn synchro_compact(
             .unwrap_or_else(|| pgrx::error!("compaction stale inputs are invalid"));
         validate_stale_inputs(client, p_stale_threshold);
         let deactivated = deactivate_stale_clients(client, p_stale_threshold, p_batch_size);
+        let deleted_expired_rebuilds = collect_expired_rebuilds(client, p_batch_size);
+        let _ = collect_terminal_slot_operations(client, p_batch_size);
         let (deleted_entries, last_deleted_seq) = delete_acknowledged_effects(client, p_batch_size);
 
         pgrx::JsonB(serde_json::json!({
             "deactivated_clients": deactivated,
+            "deleted_expired_rebuild_sessions": deleted_expired_rebuilds,
             "safe_seq": last_deleted_seq,
             "deleted_entries": deleted_entries,
         }))
@@ -144,15 +147,12 @@ fn deactivate_stale_clients(client: &mut SpiClient<'_>, threshold: &str, batch_s
                      generation_expires_at IS NOT NULL
                      AND generation_expires_at <= pg_catalog.statement_timestamp()
                  )
-                 OR GREATEST(
-                     generation_created_at,
-                     COALESCE(last_sync_at, '-infinity'::timestamptz),
-                     COALESCE(last_acknowledged_at, '-infinity'::timestamptz)
-                 ) < pg_catalog.statement_timestamp() - $1::interval
+                 OR COALESCE(last_acknowledged_at, generation_created_at)
+                    <= pg_catalog.statement_timestamp() - $1::interval
              )
              ORDER BY user_id, client_id
              LIMIT $2
-             FOR UPDATE
+             FOR UPDATE SKIP LOCKED
          )
          UPDATE sync_clients target
          SET is_active = false, updated_at = now()
@@ -165,6 +165,129 @@ fn deactivate_stale_clients(client: &mut SpiClient<'_>, threshold: &str, batch_s
         Ok(tup) => tup.len() as i64,
         Err(error) => pgrx::error!("deactivating stale clients: {}", error),
     }
+}
+
+fn collect_expired_rebuilds(client: &mut SpiClient<'_>, batch_size: i32) -> i64 {
+    let mut remaining_budget = i64::from(batch_size.clamp(1, MAX_COMPACTION_BATCH_SIZE));
+    let session_limit = batch_size.clamp(1, 250);
+    let session_ids: Vec<String> = client
+        .select(
+            "SELECT session_id::text AS session_id
+             FROM synchro.sync_rebuild_sessions
+             WHERE expires_at <= pg_catalog.now()
+             ORDER BY expires_at, session_id
+             LIMIT $1
+             FOR UPDATE SKIP LOCKED",
+            None,
+            &[session_limit.into()],
+        )
+        .unwrap_or_else(|error| pgrx::error!("selecting expired rebuild sessions: {error}"))
+        .filter_map(|row| {
+            row.get_by_name::<String, &str>("session_id")
+                .unwrap_or_else(|error| pgrx::error!("reading expired rebuild session id: {error}"))
+        })
+        .collect();
+    if session_ids.is_empty() {
+        return 0;
+    }
+
+    let mut deleted_sessions = 0_i64;
+    for session_id in session_ids {
+        if remaining_budget <= 0 {
+            break;
+        }
+        // Delete child pages and staged rows within the global remaining row budget
+        // before removing the session row (foreign keys use ON DELETE RESTRICT and
+        // immutability triggers permit deletion once expires_at <= now()).
+        let pages_deleted = client
+            .update(
+                "WITH doomed AS (
+                     SELECT ctid
+                     FROM synchro.sync_rebuild_pages
+                     WHERE session_id = $1::uuid
+                     LIMIT $2
+                 )
+                 DELETE FROM synchro.sync_rebuild_pages target
+                 USING doomed
+                 WHERE target.ctid = doomed.ctid
+                 RETURNING target.session_id",
+                None,
+                &[session_id.as_str().into(), remaining_budget.into()],
+            )
+            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild pages: {error}"))
+            .len() as i64;
+        remaining_budget = remaining_budget.saturating_sub(pages_deleted);
+        if remaining_budget <= 0 {
+            break;
+        }
+        let staged_deleted = client
+            .update(
+                "WITH doomed AS (
+                     SELECT ctid
+                     FROM synchro.sync_rebuild_staged_rows
+                     WHERE session_id = $1::uuid
+                     LIMIT $2
+                 )
+                 DELETE FROM synchro.sync_rebuild_staged_rows target
+                 USING doomed
+                 WHERE target.ctid = doomed.ctid
+                 RETURNING target.session_id",
+                None,
+                &[session_id.as_str().into(), remaining_budget.into()],
+            )
+            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild staged rows: {error}"))
+            .len() as i64;
+        remaining_budget = remaining_budget.saturating_sub(staged_deleted);
+        if remaining_budget <= 0 {
+            break;
+        }
+        let deleted = client
+            .update(
+                "DELETE FROM synchro.sync_rebuild_sessions s
+                 WHERE s.session_id = $1::uuid
+                   AND s.expires_at <= pg_catalog.now()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synchro.sync_rebuild_pages p
+                       WHERE p.session_id = s.session_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synchro.sync_rebuild_staged_rows r
+                       WHERE r.session_id = s.session_id
+                   )
+                 RETURNING s.session_id",
+                None,
+                &[session_id.as_str().into()],
+            )
+            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild session: {error}"))
+            .len() as i64;
+        deleted_sessions += deleted;
+        remaining_budget = remaining_budget.saturating_sub(deleted);
+    }
+    deleted_sessions
+}
+
+fn collect_terminal_slot_operations(client: &mut SpiClient<'_>, batch_size: i32) -> i64 {
+    let limit = i64::from(batch_size.clamp(1, MAX_COMPACTION_BATCH_SIZE));
+    client
+        .update(
+            "WITH doomed AS (
+                 SELECT operation_id
+                 FROM synchro.sync_slot_operations
+                 WHERE state IN ('completed', 'reconciled', 'failed')
+                   AND completed_at IS NOT NULL
+                   AND completed_at <= pg_catalog.now() - interval '7 days'
+                 ORDER BY completed_at, operation_id
+                 LIMIT $1
+             )
+             DELETE FROM synchro.sync_slot_operations target
+             USING doomed
+             WHERE target.operation_id = doomed.operation_id
+             RETURNING target.operation_id",
+            None,
+            &[limit.into()],
+        )
+        .unwrap_or_else(|error| pgrx::error!("deleting terminal slot operations: {error}"))
+        .len() as i64
 }
 
 fn delete_acknowledged_effects(client: &mut SpiClient<'_>, batch_size: i32) -> (i64, i64) {

@@ -1,28 +1,28 @@
 diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 --- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 +++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-@@ -2135,7 +2135,7 @@
+@@ -2209,7 +2209,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/health.rs:1171
-+-- synchro-pg/src/health.rs:1172
+--- synchro-pg/src/health.rs:1317
++-- synchro-pg/src/health.rs:1318
  -- synchro_pg::health::synchro_health_detail
  CREATE  FUNCTION "synchro_health_detail"() RETURNS jsonb /* pgrx::datum::json::JsonB */
  STRICT
-@@ -2347,7 +2347,7 @@
+@@ -2421,7 +2421,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/health.rs:1164
-+-- synchro-pg/src/health.rs:1165
+--- synchro-pg/src/health.rs:1310
++-- synchro-pg/src/health.rs:1311
  -- synchro_pg::health::synchro_readiness
  CREATE  FUNCTION "synchro_readiness"() RETURNS jsonb /* pgrx::datum::json::JsonB */
  STRICT
 diff --git a/extensions/synchro-pg/src/health.rs b/extensions/synchro-pg/src/health.rs
 --- a/extensions/synchro-pg/src/health.rs
 +++ b/extensions/synchro-pg/src/health.rs
-@@ -1025,7 +1025,8 @@
+@@ -1142,7 +1142,8 @@
      );
      status.set(
          "relation_identity",

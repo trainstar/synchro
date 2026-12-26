@@ -1391,6 +1391,7 @@
                 max_heartbeat_age_seconds: 30,
                 max_wal_lag_bytes: i32::MAX,
                 max_wal_lag_seconds: 30,
+                max_retained_wal_mib: 1024,
             },
         )
         .detail();

@@ -7,7 +7,7 @@ The ordering of items is not stable, it is driven by a dependency graph.
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:40
+-- synchro-pg/src/lib.rs:42
 -- bootstrap
 
 CREATE TABLE IF NOT EXISTS sync_runtime_state (
@@ -109,6 +109,7 @@ SET search_path = pg_catalog, synchro, pg_temp
 AS $$
 DECLARE
     request RECORD;
+    v_payload BYTEA;
 BEGIN
     IF OLD.active_slot_name IS NULL AND NEW.active_slot_name IS NOT NULL THEN
         FOR request IN
@@ -121,16 +122,21 @@ BEGIN
             ORDER BY activation.registry_generation
             FOR UPDATE OF activation
         LOOP
+            v_payload := convert_to(
+                format(
+                    '{"generation":%s,"action":"activate"}',
+                    request.registry_generation
+                ),
+                'UTF8'
+            );
+            IF octet_length(v_payload) > 4096 THEN
+                RAISE EXCEPTION 'Synchro capture control exceeds limit'
+                    USING ERRCODE = '22001';
+            END IF;
             PERFORM pg_logical_emit_message(
                 true,
                 'synchro_registry',
-                convert_to(
-                    format(
-                        '{"generation":%s,"action":"activate"}',
-                        request.registry_generation
-                    ),
-                    'UTF8'
-                )
+                v_payload
             );
             UPDATE sync_registry_activation_requests
             SET emitted_at = now()
@@ -230,6 +236,8 @@ CREATE TABLE IF NOT EXISTS sync_registry_fields (
     nullable BOOLEAN NOT NULL,
     writable BOOLEAN NOT NULL,
     primary_key BOOLEAN NOT NULL,
+    physical_type_oid OID,
+    physical_typmod INTEGER,
     PRIMARY KEY (registry_generation, relation_id, field_id),
     UNIQUE (registry_generation, relation_id, physical_column),
     FOREIGN KEY (registry_generation, relation_id)
@@ -249,6 +257,8 @@ CREATE TABLE IF NOT EXISTS sync_capture_dependency_fields (
     portable_type TEXT NOT NULL,
     nullable BOOLEAN NOT NULL,
     capture_key BOOLEAN NOT NULL,
+    physical_type_oid OID,
+    physical_typmod INTEGER,
     PRIMARY KEY (registry_generation, relation_id, physical_column),
     FOREIGN KEY (registry_generation, relation_id)
         REFERENCES sync_registry(registry_generation, relation_id) ON DELETE CASCADE
@@ -731,9 +741,16 @@ CREATE TABLE IF NOT EXISTS sync_bucket_edges (
     checksum BYTEA NOT NULL CHECK (octet_length(checksum) = 32),
     row_version UUID,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    row_identity BYTEA CHECK (row_identity IS NULL OR octet_length(row_identity) > 0),
     PRIMARY KEY (table_name, record_id, bucket_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_bucket ON sync_bucket_edges (bucket_id, table_name, record_id);
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
+    ON sync_bucket_edges (bucket_id, row_identity)
+    WHERE row_identity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_missing_identity
+    ON sync_bucket_edges (bucket_id)
+    WHERE row_identity IS NULL;
 
 CREATE TABLE IF NOT EXISTS sync_scope_digest_cache (
     scope_id TEXT PRIMARY KEY,
@@ -1623,6 +1640,8 @@ CREATE TABLE IF NOT EXISTS sync_rebuild_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_rebuild_sessions_expiry
     ON sync_rebuild_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_sync_rebuild_scope_boundary
+    ON sync_rebuild_sessions (scope_id, stream_generation, boundary_commit_lsn, expires_at);
 
 CREATE TABLE IF NOT EXISTS sync_rebuild_staged_rows (
     session_id UUID NOT NULL
@@ -1796,6 +1815,7 @@ DECLARE
     v_deleted BOOLEAN;
     v_version_rows INTEGER;
     v_message JSONB;
+    v_payload BYTEA;
 BEGIN
     IF TG_NARGS <> 5 THEN
         RAISE EXCEPTION 'capture fence trigger arguments are invalid'
@@ -1968,15 +1988,56 @@ BEGIN
             'new_capture_key', v_new_capture_key
         );
     END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit'
+            USING ERRCODE = '22001';
+    END IF;
     PERFORM pg_logical_emit_message(
         true,
         'synchro_fence',
-        convert_to(v_message::text, 'UTF8')
+        v_payload
     );
 
     RETURN COALESCE(NEW, OLD);
 END;
 $$;
+
+CREATE TABLE IF NOT EXISTS sync_slot_operations (
+    operation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slot_name NAME NOT NULL,
+    operation_kind TEXT NOT NULL CHECK (operation_kind IN (
+        'create_active', 'advance_active', 'advance_candidate'
+    )),
+    stream_generation TEXT NOT NULL,
+    expected_previous_lsn PG_LSN,
+    target_lsn PG_LSN,
+    state TEXT NOT NULL CHECK (state IN (
+        'pending', 'completed', 'reconciled', 'failed'
+    )),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON sync_slot_operations (slot_name, operation_kind, stream_generation)
+    WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_terminal
+    ON sync_slot_operations (completed_at)
+    WHERE state IN ('completed', 'reconciled', 'failed');
+
+CREATE TABLE IF NOT EXISTS sync_integrity_faults (
+    fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    fault_class TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    scope_id TEXT,
+    lifecycle TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active', 'resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,
+    CHECK ((lifecycle = 'resolved') = (resolved_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_integrity_faults_active
+    ON sync_integrity_faults (created_at)
+    WHERE lifecycle = 'active';
 
 CREATE OR REPLACE FUNCTION synchro_capture_truncate_guard()
 RETURNS trigger
@@ -2092,7 +2153,7 @@ AS 'MODULE_PATHNAME', 'synchro_complete_stream_reset_cleanup_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/client.rs:145
+-- synchro-pg/src/client.rs:148
 -- synchro_pg::client::synchro_connect
 CREATE  FUNCTION "synchro_connect"(
 	"p_user_id" TEXT, /* &str */
@@ -2104,7 +2165,7 @@ AS 'MODULE_PATHNAME', 'synchro_connect_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/client.rs:67
+-- synchro-pg/src/client.rs:72
 -- synchro_pg::client::synchro_contract_info
 CREATE  FUNCTION "synchro_contract_info"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2136,7 +2197,7 @@ AS 'MODULE_PATHNAME', 'synchro_emit_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:215
+-- synchro-pg/src/portable_seed.rs:217
 -- synchro_pg::portable_seed::synchro_grant_user_scope
 CREATE  FUNCTION "synchro_grant_user_scope"(
 	"p_user_id" TEXT, /* &str */
@@ -2148,7 +2209,7 @@ AS 'MODULE_PATHNAME', 'synchro_grant_user_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/health.rs:1171
+-- synchro-pg/src/health.rs:1317
 -- synchro_pg::health::synchro_health_detail
 CREATE  FUNCTION "synchro_health_detail"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2157,7 +2218,7 @@ AS 'MODULE_PATHNAME', 'synchro_health_detail_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/compaction.rs:81
+-- synchro-pg/src/compaction.rs:84
 -- synchro_pg::compaction::synchro_inject_client_retention_expiry
 CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
 	"p_user_id" TEXT, /* core::option::Option<&str> */
@@ -2191,7 +2252,7 @@ AS 'MODULE_PATHNAME', 'synchro_mark_stream_reset_snapshot_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:520
+-- synchro-pg/src/portable_seed.rs:607
 -- synchro_pg::portable_seed::synchro_portable_seed_manifest
 CREATE  FUNCTION "synchro_portable_seed_manifest"(
 	"p_page_limit" INT DEFAULT 1000 /* i32 */
@@ -2202,7 +2263,7 @@ AS 'MODULE_PATHNAME', 'synchro_portable_seed_manifest_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:693
+-- synchro-pg/src/portable_seed.rs:787
 -- synchro_pg::portable_seed::synchro_portable_seed_scope
 CREATE  FUNCTION "synchro_portable_seed_scope"(
 	"p_scope_id" TEXT, /* &str */
@@ -2229,7 +2290,7 @@ AS 'MODULE_PATHNAME', 'synchro_prepare_projection_bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:284
+-- synchro-pg/src/registry.rs:290
 -- synchro_pg::registry::synchro_prepare_projection_view
 CREATE  FUNCTION "synchro_prepare_projection_view"(
 	"p_relation_name" TEXT, /* &str */
@@ -2348,7 +2409,7 @@ AS 'MODULE_PATHNAME', 'synchro_pull_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/push.rs:171
+-- synchro-pg/src/push.rs:174
 -- synchro_pg::push::synchro_push
 CREATE  FUNCTION "synchro_push"(
 	"p_user_id" TEXT, /* &str */
@@ -2360,7 +2421,7 @@ AS 'MODULE_PATHNAME', 'synchro_push_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/health.rs:1164
+-- synchro-pg/src/health.rs:1310
 -- synchro_pg::health::synchro_readiness
 CREATE  FUNCTION "synchro_readiness"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2369,7 +2430,7 @@ AS 'MODULE_PATHNAME', 'synchro_readiness_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:99
+-- synchro-pg/src/rebuild.rs:96
 -- synchro_pg::rebuild::synchro_rebuild
 CREATE  FUNCTION "synchro_rebuild"(
 	"p_user_id" TEXT, /* &str */
@@ -2381,7 +2442,7 @@ AS 'MODULE_PATHNAME', 'synchro_rebuild_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:293
+-- synchro-pg/src/portable_seed.rs:295
 -- synchro_pg::portable_seed::synchro_register_assignment_function
 CREATE  FUNCTION "synchro_register_assignment_function"(
 	"p_function" TEXT, /* core::option::Option<&str> */
@@ -2392,7 +2453,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_assignment_function_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:804
+-- synchro-pg/src/registry.rs:810
 -- synchro_pg::registry::synchro_register_capture_dependency
 CREATE  FUNCTION "synchro_register_capture_dependency"(
 	"p_relation_name" TEXT, /* &str */
@@ -2405,7 +2466,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_capture_dependency_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:1085
+-- synchro-pg/src/registry.rs:1091
 -- synchro_pg::registry::synchro_register_membership_dependency
 CREATE  FUNCTION "synchro_register_membership_dependency"(
 	"p_dependency_table_name" TEXT, /* &str */
@@ -2420,7 +2481,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_membership_dependency_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:141
+-- synchro-pg/src/portable_seed.rs:143
 -- synchro_pg::portable_seed::synchro_register_shared_scope
 CREATE  FUNCTION "synchro_register_shared_scope"(
 	"p_scope_id" TEXT, /* &str */
@@ -2432,7 +2493,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_shared_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:481
+-- synchro-pg/src/registry.rs:487
 -- synchro_pg::registry::synchro_register_table
 CREATE  FUNCTION "synchro_register_table"(
 	"p_table_name" TEXT, /* &str */
@@ -2464,7 +2525,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:860
+-- synchro-pg/src/bgworker.rs:891
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2473,7 +2534,7 @@ AS 'MODULE_PATHNAME', 'synchro_retry_wal_poison_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:247
+-- synchro-pg/src/portable_seed.rs:249
 -- synchro_pg::portable_seed::synchro_revoke_user_scope
 CREATE  FUNCTION "synchro_revoke_user_scope"(
 	"p_user_id" TEXT, /* &str */
@@ -2539,7 +2600,7 @@ AS 'MODULE_PATHNAME', 'synchro_tables_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:336
+-- synchro-pg/src/portable_seed.rs:338
 -- synchro_pg::portable_seed::synchro_unregister_assignment_function
 CREATE  FUNCTION "synchro_unregister_assignment_function"() RETURNS void
 STRICT
@@ -2548,7 +2609,7 @@ AS 'MODULE_PATHNAME', 'synchro_unregister_assignment_function_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:479
+-- synchro-pg/src/portable_seed.rs:566
 -- synchro_pg::portable_seed::synchro_unregister_shared_scope
 CREATE  FUNCTION "synchro_unregister_shared_scope"(
 	"p_scope_id" TEXT /* &str */
@@ -2559,7 +2620,7 @@ AS 'MODULE_PATHNAME', 'synchro_unregister_shared_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:1039
+-- synchro-pg/src/registry.rs:1045
 -- synchro_pg::registry::synchro_unregister_table
 CREATE  FUNCTION "synchro_unregister_table"(
 	"p_table_name" TEXT /* &str */
@@ -2567,6 +2628,18 @@ CREATE  FUNCTION "synchro_unregister_table"(
 STRICT
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'synchro_unregister_table_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
+-- synchro-pg/src/wakeup.rs:62
+-- synchro_pg::wakeup::synchro_wakeup_routing_keys
+CREATE  FUNCTION "synchro_wakeup_routing_keys"(
+	"p_user_id" TEXT, /* &str */
+	"p_client_id" TEXT /* &str */
+) RETURNS jsonb /* pgrx::datum::json::JsonB */
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'synchro_wakeup_routing_keys_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
@@ -2579,7 +2652,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2029
+-- synchro-pg/src/lib.rs:2092
 -- finalize
 
 DO $roles$
@@ -2703,7 +2776,7 @@ BEGIN
             WHEN function_record.proname IN (
                 'synchro_contract_info', 'synchro_connect', 'synchro_pull', 'synchro_push',
                 'synchro_rebuild', 'synchro_schema_manifest', 'synchro_tables', 'synchro_readiness',
-                'synchro_build_fingerprint'
+                'synchro_build_fingerprint', 'synchro_wakeup_routing_keys'
             ) THEN 'synchro_adapter'
              WHEN function_record.proname IN (
                  'synchro_portable_seed_manifest', 'synchro_portable_seed_scope'
@@ -2793,7 +2866,8 @@ GRANT SELECT ON synchro.sync_logical_ids, synchro.sync_registry,
 GRANT SELECT, UPDATE ON synchro.sync_write_fences TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_wal_transactions,
     synchro.sync_wal_events, synchro.sync_wal_progress,
-    synchro.sync_wal_poison, synchro.sync_wal_worker_state TO synchro_worker;
+    synchro.sync_wal_poison, synchro.sync_wal_worker_state,
+    synchro.sync_slot_operations, synchro.sync_integrity_faults TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_captured_rows,
     synchro.sync_capture_dependency_rows, synchro.sync_bucket_edges TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_captured_projections TO synchro_worker;

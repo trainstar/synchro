@@ -455,6 +455,13 @@ SELECT
     (
         NOT EXISTS (SELECT 1 FROM active_poison)
     ) AS poison_clear,
+    (
+        NOT EXISTS (
+            SELECT 1
+            FROM synchro.sync_integrity_faults fault
+            WHERE fault.lifecycle = 'active'
+        )
+    ) AS integrity_faults_clear,
     (SELECT failure_class FROM active_poison) AS poison_failure_class,
     (SELECT failure_detail FROM active_poison) AS poison_failure_detail,
     (SELECT commit_lsn FROM active_poison) AS poison_commit_lsn,
@@ -555,6 +562,70 @@ SELECT
           AND slot.confirmed_flush_lsn <= pg_catalog.pg_current_wal_lsn()
     ) AS wal_lag_bytes,
     (
+        SELECT least(
+                   greatest(
+                       pg_catalog.pg_wal_lsn_diff(
+                           pg_catalog.pg_current_wal_lsn(),
+                           slot.restart_lsn
+                       ),
+                       0::numeric
+                   ),
+                   9223372036854775807::numeric
+               )::bigint
+        FROM runtime_slot slot
+        WHERE slot.restart_lsn IS NOT NULL
+          AND slot.restart_lsn <= pg_catalog.pg_current_wal_lsn()
+    ) AS retained_wal_bytes,
+    (SELECT slot.wal_status::text FROM runtime_slot slot) AS wal_status,
+    (SELECT slot.safe_wal_size::bigint FROM runtime_slot slot) AS safe_wal_size,
+    (SELECT slot.invalidation_reason::text FROM runtime_slot slot) AS invalidation_reason,
+    NOT EXISTS (
+        SELECT 1
+        FROM synchro.sync_stream_resets reset
+        CROSS JOIN current_database_state database
+        LEFT JOIN pg_catalog.pg_replication_slots candidate_slot
+          ON candidate_slot.slot_name = reset.candidate_slot_name
+        WHERE reset.lifecycle IN ('baseline_staged', 'catching_up')
+          AND reset.candidate_slot_name IS NOT NULL
+          AND (
+              candidate_slot.slot_name IS NULL
+              OR candidate_slot.slot_type <> 'logical'
+              OR candidate_slot.plugin <> 'pgoutput'
+              OR candidate_slot.database::text <> database.database_name
+              OR candidate_slot.temporary
+              OR candidate_slot.invalidation_reason IS NOT NULL
+              OR candidate_slot.wal_status IN ('lost', 'unreserved')
+              OR candidate_slot.restart_lsn IS NULL
+              OR candidate_slot.confirmed_flush_lsn IS NULL
+          )
+    ) AS candidate_slot_valid,
+    (
+        SELECT max(
+            least(
+                greatest(
+                    pg_catalog.pg_wal_lsn_diff(
+                        pg_catalog.pg_current_wal_lsn(),
+                        candidate_slot.restart_lsn
+                    ),
+                    0::numeric
+                ),
+                9223372036854775807::numeric
+            )::bigint
+        )
+        FROM synchro.sync_stream_resets reset
+        CROSS JOIN current_database_state database
+        JOIN pg_catalog.pg_replication_slots candidate_slot
+          ON candidate_slot.slot_name = reset.candidate_slot_name
+        WHERE reset.lifecycle IN ('preparing', 'baseline_staged', 'catching_up')
+          AND reset.candidate_slot_name IS NOT NULL
+          AND candidate_slot.slot_type = 'logical'
+          AND candidate_slot.plugin = 'pgoutput'
+          AND candidate_slot.database::text = database.database_name
+          AND NOT candidate_slot.temporary
+          AND candidate_slot.restart_lsn IS NOT NULL
+          AND candidate_slot.restart_lsn <= pg_catalog.pg_current_wal_lsn()
+    ) AS candidate_retained_wal_bytes,
+    (
         SELECT CASE
             WHEN worker.oldest_unmaterialized_commit_timestamp IS NOT NULL THEN
                 extract(
@@ -622,6 +693,7 @@ pub(crate) struct ReadinessConfiguration {
     pub(crate) max_heartbeat_age_seconds: i32,
     pub(crate) max_wal_lag_bytes: i32,
     pub(crate) max_wal_lag_seconds: i32,
+    pub(crate) max_retained_wal_mib: i32,
 }
 
 impl ReadinessConfiguration {
@@ -633,6 +705,7 @@ impl ReadinessConfiguration {
             max_heartbeat_age_seconds: crate::MAX_WORKER_HEARTBEAT_AGE_SECONDS_GUC.get(),
             max_wal_lag_bytes: crate::MAX_WAL_LAG_BYTES_GUC.get(),
             max_wal_lag_seconds: crate::MAX_WAL_LAG_SECONDS_GUC.get(),
+            max_retained_wal_mib: crate::MAX_RETAINED_WAL_MIB_GUC.get(),
         }
     }
 }
@@ -688,6 +761,11 @@ struct HealthObservations {
     heartbeat_age_seconds: Option<f64>,
     wal_lag_bytes: Option<i64>,
     wal_lag_seconds: Option<f64>,
+    retained_wal_bytes: Option<i64>,
+    candidate_retained_wal_bytes: Option<i64>,
+    wal_status: Option<String>,
+    safe_wal_size: Option<i64>,
+    invalidation_reason: Option<String>,
     poison: Option<PoisonObservation>,
 }
 
@@ -725,11 +803,13 @@ impl Default for ReadinessStatus {
             "replication_slot",
             "stream_reset",
             "poison",
+            "integrity_faults",
             "materialization_progress",
             "worker",
             "heartbeat",
             "wal_byte_lag",
             "wal_time_lag",
+            "wal_retention",
             "assignment_function",
         ] {
             checks.insert(name, HealthCheck::unknown("health_query_unavailable"));
@@ -782,6 +862,7 @@ struct RawReadiness {
     replication_slot_valid: bool,
     worker_state_valid: bool,
     poison_clear: bool,
+    integrity_faults_clear: bool,
     poison: Option<PoisonObservation>,
     active_slot_name: Option<String>,
     stream_reset_clear: bool,
@@ -790,6 +871,12 @@ struct RawReadiness {
     heartbeat_age_seconds: Option<f64>,
     wal_lag_bytes: Option<i64>,
     wal_lag_seconds: Option<f64>,
+    retained_wal_bytes: Option<i64>,
+    candidate_retained_wal_bytes: Option<i64>,
+    wal_status: Option<String>,
+    safe_wal_size: Option<i64>,
+    invalidation_reason: Option<String>,
+    candidate_slot_valid: bool,
     schema: Option<StoredSchemaState>,
 }
 
@@ -874,6 +961,7 @@ fn load_raw_readiness(
         replication_slot_valid: required_bool(&row, "replication_slot_valid")?,
         worker_state_valid: required_bool(&row, "worker_state_valid")?,
         poison_clear: required_bool(&row, "poison_clear")?,
+        integrity_faults_clear: required_bool(&row, "integrity_faults_clear")?,
         poison,
         active_slot_name: optional_value(&row, "active_slot_name")?,
         stream_reset_clear: required_bool(&row, "stream_reset_clear")?,
@@ -882,6 +970,12 @@ fn load_raw_readiness(
         heartbeat_age_seconds: optional_value(&row, "heartbeat_age_seconds")?,
         wal_lag_bytes: optional_value(&row, "wal_lag_bytes")?,
         wal_lag_seconds: optional_value(&row, "wal_lag_seconds")?,
+        retained_wal_bytes: optional_value(&row, "retained_wal_bytes")?,
+        candidate_retained_wal_bytes: optional_value(&row, "candidate_retained_wal_bytes")?,
+        wal_status: optional_value(&row, "wal_status")?,
+        safe_wal_size: optional_value(&row, "safe_wal_size")?,
+        invalidation_reason: optional_value(&row, "invalidation_reason")?,
+        candidate_slot_valid: required_bool(&row, "candidate_slot_valid")?,
         schema,
     })
 }
@@ -992,6 +1086,9 @@ pub(crate) fn load_readiness_status_with_configuration(
     if configuration.max_wal_lag_seconds <= 0 {
         status.set("wal_time_lag", HealthCheck::failed("invalid_limit"));
     }
+    if configuration.max_retained_wal_mib <= 0 {
+        status.set("wal_retention", HealthCheck::failed("invalid_limit"));
+    }
     if installed_fingerprint.as_deref() != Some(library_fingerprint) {
         return status;
     }
@@ -1062,6 +1159,10 @@ pub(crate) fn load_readiness_status_with_configuration(
         known_check(raw.replication_slot_valid, "replication_slot_invalid"),
     );
     status.set("poison", known_check(raw.poison_clear, "blocking_poison"));
+    status.set(
+        "integrity_faults",
+        known_check(raw.integrity_faults_clear, "active_integrity_fault"),
+    );
     status.set(
         "assignment_function",
         known_check(assignment_current, "assignment_function_drifted"),
@@ -1149,6 +1250,51 @@ pub(crate) fn load_readiness_status_with_configuration(
                         HealthCheck::ok()
                     }
                     Some(_) => HealthCheck::failed("wal_lag_exceeded"),
+                }
+            },
+        );
+    }
+
+    let max_observed_retained = match (
+        raw.retained_wal_bytes.filter(|value| *value >= 0),
+        raw.candidate_retained_wal_bytes.filter(|value| *value >= 0),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    status.observations.retained_wal_bytes = max_observed_retained;
+    status.observations.candidate_retained_wal_bytes =
+        raw.candidate_retained_wal_bytes.filter(|value| *value >= 0);
+    status.observations.wal_status = raw.wal_status.clone();
+    status.observations.safe_wal_size = raw.safe_wal_size;
+    status.observations.invalidation_reason = raw.invalidation_reason.clone();
+    if configuration.max_retained_wal_mib > 0 {
+        let max_retained_bytes = i64::from(configuration.max_retained_wal_mib)
+            .saturating_mul(1024)
+            .saturating_mul(1024);
+        status.set(
+            "wal_retention",
+            if !raw.candidate_slot_valid {
+                HealthCheck::failed("candidate_slot_invalid")
+            } else if raw.invalidation_reason.is_some()
+                || matches!(raw.wal_status.as_deref(), Some("lost" | "unreserved"))
+            {
+                HealthCheck::failed("slot_invalidated")
+            } else if raw
+                .candidate_retained_wal_bytes
+                .is_some_and(|bytes| bytes > max_retained_bytes)
+            {
+                HealthCheck::failed("candidate_wal_retention_exceeded")
+            } else if !raw.replication_slot_valid {
+                HealthCheck::unknown("wal_retention_unknown")
+            } else {
+                match raw.retained_wal_bytes {
+                    None => HealthCheck::unknown("wal_retention_unknown"),
+                    Some(value) if value < 0 => HealthCheck::failed("wal_retention_invalid"),
+                    Some(value) if value <= max_retained_bytes => HealthCheck::ok(),
+                    Some(_) => HealthCheck::failed("wal_retention_exceeded"),
                 }
             },
         );

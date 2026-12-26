@@ -1305,3 +1305,99 @@
         );
         assert_eq!(response["error"]["current_client_generation"], 1);
     }
+
+    #[pg_test]
+    fn test_pull_set_based_multi_scope_limit_and_remaining_cursors() {
+        setup_test_tables();
+        register_shared_scope("shared:alpha", false);
+        let connect = register_client("u1", "c1");
+        let scope_set_version = connect["scope_set_version"].as_i64().unwrap();
+
+        let id1 = "b1111111-1111-4111-8111-111111111111";
+        let id2 = "b2222222-2222-4222-8222-222222222222";
+        let id3 = "b3333333-3333-4333-8333-333333333333";
+        Spi::run(&format!(
+            "INSERT INTO test_orders (id, user_id, title, internal_notes) VALUES
+             ('{id1}', 'u1', 'User 1', 'n1'),
+             ('{id2}', 'u1', 'Shared 1', 'n2'),
+             ('{id3}', 'u1', 'User 2', 'n3')"
+        ))
+        .unwrap();
+
+        insert_changelog("user:u1", "test_orders", id1, 1);
+        insert_changelog("shared:alpha", "test_orders", id2, 1);
+        insert_changelog("user:u1", "test_orders", id3, 1);
+        insert_edge("test_orders", id1, "user:u1");
+        insert_edge("test_orders", id2, "shared:alpha");
+        insert_edge("test_orders", id3, "user:u1");
+
+        // Pull with limit=2 across both scopes: id1 (user:u1) and id2 (shared:alpha) fit;
+        // id3 (user:u1) remains, so shared:alpha is exhausted while user:u1 is partial.
+        let first = pull_client(
+            "u1",
+            "c1",
+            scope_set_version,
+            json!({
+                "user:u1": { "cursor": scope_cursor_ref("u1", "c1", "user:u1", 0)["cursor"] },
+                "shared:alpha": { "cursor": scope_cursor_ref("u1", "c1", "shared:alpha", 0)["cursor"] }
+            }),
+            2,
+        );
+        assert!(first.get("error").is_none(), "{first}");
+        assert_eq!(first["has_more"].as_bool(), Some(true), "{first}");
+        let changes = first["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2, "{first}");
+        let id_field = field_id("test_orders", "id");
+        assert_eq!(changes[0]["pk"][&id_field].as_str(), Some(id1));
+        assert_eq!(changes[1]["pk"][&id_field].as_str(), Some(id2));
+
+        let user_cursor_1 = first["scope_cursors"]["user:u1"].as_str().unwrap();
+        let shared_cursor_1 = first["scope_cursors"]["shared:alpha"].as_str().unwrap();
+
+        // Second pull finishes user:u1 and returns terminal checksums for both scopes.
+        let second = pull_client(
+            "u1",
+            "c1",
+            scope_set_version,
+            json!({
+                "user:u1": { "cursor": user_cursor_1 },
+                "shared:alpha": { "cursor": shared_cursor_1 }
+            }),
+            10,
+        );
+        assert!(second.get("error").is_none(), "{second}");
+        assert_eq!(second["has_more"].as_bool(), Some(false), "{second}");
+        let changes2 = second["changes"].as_array().unwrap();
+        assert_eq!(changes2.len(), 1, "{second}");
+        assert_eq!(changes2[0]["pk"][&id_field].as_str(), Some(id3));
+        assert!(second["checksums"]["user:u1"]["digest"].as_str().is_some());
+        assert!(second["checksums"]["shared:alpha"]["digest"].as_str().is_some());
+    }
+
+    #[pg_test]
+    fn test_wakeup_routing_keys_returns_opaque_keys_for_client() {
+        setup_test_tables();
+        register_shared_scope("shared:live", false);
+        register_client("u1", "c1");
+
+        let resp: pgrx::JsonB =
+            Spi::get_one("SELECT synchro_wakeup_routing_keys('u1', 'c1')")
+                .unwrap()
+                .expect("wakeup routing keys");
+        assert!(resp.0.get("error").is_none(), "{}", resp.0);
+        let keys = resp.0["routing_keys"]
+            .as_array()
+            .expect("routing_keys array");
+        assert_eq!(keys.len(), 2, "{}", resp.0);
+        for key in keys {
+            let s = key.as_str().expect("hex routing key");
+            assert_eq!(s.len(), 32);
+            assert!(!s.contains("u1") && !s.contains("shared"));
+        }
+
+        let unknown: pgrx::JsonB =
+            Spi::get_one("SELECT synchro_wakeup_routing_keys('nobody', 'c9')")
+                .unwrap()
+                .expect("unknown wakeup response");
+        assert_eq!(unknown.0["error"]["code"].as_str(), Some("auth_required"));
+    }

@@ -1,48 +1,55 @@
 diff --git a/extensions/synchro-pg/src/pull.rs b/extensions/synchro-pg/src/pull.rs
 --- a/extensions/synchro-pg/src/pull.rs
 +++ b/extensions/synchro-pg/src/pull.rs
-@@ -96,13 +96,6 @@
-         }
-         if let Err(error) = validate_schema_ref(client, &request.schema) {
-             return error;
--        }
--        if client_has_pending_fence(client, p_user_id, &request.client_id) {
+@@ -199,13 +199,5 @@
+                 );
+             }
+         };
+-        if client_has_pending_fence_snapshot(&snapshot, p_user_id, &request.client_id) {
+-            snapshot.release();
 -            return protocol_error_response(
 -                ProtocolErrorCode::CapturePending,
 -                "accepted writes are pending capture",
 -                true,
 -            );
-         }
+-        }
  
-         if request.scope_set_version > client_state.scope_set_version {
+         let (scope_positions, parsed_stale_scopes) =
 diff --git a/extensions/synchro-pg/src/rebuild.rs b/extensions/synchro-pg/src/rebuild.rs
 --- a/extensions/synchro-pg/src/rebuild.rs
 +++ b/extensions/synchro-pg/src/rebuild.rs
-@@ -203,13 +203,6 @@
-             if !session_is_current(&session, &request, &client_state, &scope_binding, &boundary) {
+@@ -232,18 +232,6 @@
+                 snapshot.release();
                  return rebuild_restart_response(&request.scope);
              }
--            if crate::pull::client_has_pending_fence(client, p_user_id, &request.client_id) {
+-            if crate::pull::client_has_pending_fence_snapshot(
+-                &snapshot,
+-                p_user_id,
+-                &request.client_id,
+-            ) {
+-                snapshot.release();
 -                return protocol_error_response(
 -                    ProtocolErrorCode::CapturePending,
 -                    "accepted writes are pending capture",
 -                    true,
 -                );
 -            }
+             snapshot.release();
              let row_ordinal = continuation
                  .as_ref()
-                 .map(|continuation| continuation.next_row_ordinal)
-@@ -234,13 +227,6 @@
- 
-         if continuation.is_some() || !scope_authorized {
+@@ -272,15 +260,6 @@
+             snapshot.release();
              return invalid_request_response();
--        }
--        if crate::pull::client_has_pending_fence(client, p_user_id, &request.client_id) {
+         }
+-        if crate::pull::client_has_pending_fence_snapshot(&snapshot, p_user_id, &request.client_id)
+-        {
+-            snapshot.release();
 -            return protocol_error_response(
 -                ProtocolErrorCode::CapturePending,
 -                "accepted writes are pending capture",
 -                true,
 -            );
-         }
-         let boundary = match load_materialized_boundary(client) {
+-        }
+         let boundary = match crate::stream_position::load_materialized_boundary_snapshot(&snapshot)
+         {
              Ok(boundary) => boundary,

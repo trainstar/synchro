@@ -1318,14 +1318,18 @@ fn emit_projection_bootstrap_barrier(
         return Err("projection bootstrap baseline is not staged".to_string());
     }
     validate_active_reset_binding(client, &reset)?;
+    let barrier_payload = bootstrap_id.as_bytes();
+    if barrier_payload.len() > 4096 {
+        return Err("Synchro capture control exceeds limit".to_string());
+    }
     let marker = client
         .select(
             "SELECT pg_catalog.pg_logical_emit_message(
                  true, 'synchro_projection_bootstrap',
-                 pg_catalog.convert_to($1, 'UTF8')
+                 $1::bytea
              )::text AS marker_lsn",
             None,
-            &[bootstrap_id.into()],
+            &[barrier_payload.into()],
         )
         .map_err(|_| "emitting projection bootstrap barrier failed".to_string())?
         .first();
@@ -3498,20 +3502,71 @@ fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
             ],
         )
         .map_err(|_| "installing reset capture dependency rows failed".to_string())?;
-    client
-        .update(
-            "INSERT INTO synchro.sync_bucket_edges (
-                 relation_id, table_name, record_id, bucket_id,
-                 checksum, row_version, updated_at
-             )
-             SELECT relation_id, table_name, record_id, scope_id,
-                    checksum, row_version, now()
+    let target_registry_generation = reset
+        .target_registry_generation
+        .unwrap_or(reset.source_registry_generation);
+    let expected_edges = client
+        .select(
+            "SELECT count(*)::bigint AS total
              FROM synchro.sync_stream_reset_membership_edges
              WHERE reset_id = $1::uuid",
             None,
             &[reset.reset_id.as_str().into()],
         )
-        .map_err(|_| "installing reset membership failed".to_string())?;
+        .map_err(|_| "counting staged reset membership failed".to_string())?
+        .first()
+        .get_by_name::<i64, &str>("total")
+        .map_err(|_| "reading staged reset membership count failed".to_string())?
+        .unwrap_or(0);
+    let inserted_edges = client
+        .update(
+            "INSERT INTO synchro.sync_bucket_edges (
+                 relation_id, table_name, record_id, bucket_id,
+                 checksum, row_version, updated_at, row_identity
+             )
+             SELECT edge.relation_id, edge.table_name, edge.record_id, edge.scope_id,
+                    edge.checksum, edge.row_version, now(),
+                    pg_catalog.convert_to('synchro:v3:row-identity:v1', 'UTF8')
+                    || pg_catalog.decode('00', 'hex')
+                    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.table_id::text, 'UTF8'))::bigint)
+                    || pg_catalog.convert_to(reg.table_id::text, 'UTF8')
+                    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8'))::bigint)
+                    || pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8')
+                    || CASE pk_field.portable_type
+                        WHEN 'string' THEN
+                            pg_catalog.decode('0101', 'hex')
+                            || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(edge.record_id, 'UTF8'))::bigint)
+                            || pg_catalog.convert_to(edge.record_id, 'UTF8')
+                        WHEN 'int' THEN
+                            pg_catalog.decode('0201', 'hex')
+                            || pg_catalog.int4send(edge.record_id::integer)
+                        WHEN 'int64' THEN
+                            pg_catalog.decode('0301', 'hex')
+                            || pg_catalog.int8send(edge.record_id::bigint)
+                        ELSE NULL
+                    END
+             FROM synchro.sync_stream_reset_membership_edges edge
+             JOIN synchro.sync_registry reg
+               ON reg.registry_generation = $2
+              AND reg.relation_id = edge.relation_id
+              AND reg.registration_kind = 'synced'
+             JOIN synchro.sync_registry_fields pk_field
+               ON pk_field.registry_generation = reg.registry_generation
+              AND pk_field.relation_id = reg.relation_id
+              AND pk_field.field_id = reg.primary_key_field_id
+             WHERE edge.reset_id = $1::uuid
+               AND pk_field.portable_type IN ('string', 'int', 'int64')",
+            None,
+            &[
+                reset.reset_id.as_str().into(),
+                target_registry_generation.into(),
+            ],
+        )
+        .map_err(|_| "installing reset membership failed".to_string())?
+        .len();
+    if inserted_edges as i64 != expected_edges {
+        return Err("installing reset membership failed: missing registry metadata".to_string());
+    }
     Ok(())
 }
 
