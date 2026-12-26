@@ -2268,7 +2268,7 @@ fn push_constraint_validation_evaluation(evaluation: &EvaluatedMutation) -> Eval
 }
 
 /// Runs `body` in one internal subtransaction. `body` returns its value and whether to keep its writes.
-fn run_in_subtransaction<T>(body: impl FnOnce() -> (T, bool)) -> T {
+pub(super) fn run_in_subtransaction<T>(body: impl FnOnce() -> (T, bool)) -> T {
     // SAFETY: This is the PL/pgSQL exec_stmt_block sequence. It saves the memory context and
     // resource owner, begins an internal subtransaction, runs the body in the outer memory context,
     // then releases or rolls back the subtransaction and restores both. The catch is required

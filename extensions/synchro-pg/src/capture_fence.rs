@@ -33,6 +33,7 @@ fn synchro_capture_fence<'a>(
     if let Some(entry) = write.record {
         record_write_order(entry);
     }
+    crate::worker_wake::mark_captured();
     Ok(None)
 }
 

@@ -26,6 +26,27 @@ pub(crate) fn compute_routing_key(cursor_secret: &str, scope_id: &str) -> String
     hex
 }
 
+// Bound routing memory and notification queue use per worker commit.
+pub(crate) const MAX_BATCH_KEYS: usize = MAX_WAKEUP_KEYS_PER_NOTIFY * 8;
+
+pub(crate) fn batch_payloads(secret: &str, distinct_scopes: &[String]) -> Vec<String> {
+    if secret.is_empty() || distinct_scopes.is_empty() {
+        return Vec::new();
+    }
+    if distinct_scopes.len() > MAX_BATCH_KEYS {
+        return vec![serde_json::json!({ "v": 1, "all": true }).to_string()];
+    }
+    let mut keys: Vec<_> = distinct_scopes
+        .iter()
+        .map(|scope| compute_routing_key(secret, scope))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.chunks(MAX_WAKEUP_KEYS_PER_NOTIFY)
+        .map(|keys| serde_json::json!({ "v": 1, "keys": keys }).to_string())
+        .collect()
+}
+
 pub(crate) fn build_wakeup_payload(
     cursor_secret: &str,
     affected_scopes: &[String],
@@ -36,13 +57,7 @@ pub(crate) fn build_wakeup_payload(
     if affected_scopes.len() > MAX_WAKEUP_KEYS_PER_NOTIFY {
         return Some(serde_json::json!({ "v": 1, "all": true }).to_string());
     }
-    let mut keys: Vec<String> = affected_scopes
-        .iter()
-        .map(|scope| compute_routing_key(cursor_secret, scope))
-        .collect();
-    keys.sort();
-    keys.dedup();
-    Some(serde_json::json!({ "v": 1, "keys": keys }).to_string())
+    batch_payloads(cursor_secret, affected_scopes).pop()
 }
 
 pub(crate) fn emit_wakeup_payload(
@@ -184,6 +199,32 @@ fn synchro_wakeup_routing_keys(p_user_id: &str, p_client_id: &str) -> pgrx::Json
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_notifications_are_deduplicated_bounded_and_opaque() {
+        let mut scopes: Vec<_> = (0..65).map(|i| format!("private:{i}")).collect();
+        scopes.push(scopes[0].clone());
+        let notifications = batch_payloads("secret", &scopes);
+        assert_eq!(notifications.len(), 2);
+        let mut observed = std::collections::HashSet::new();
+        for payload in notifications {
+            assert!(!payload.contains("private:"));
+            let json: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let keys = json["keys"].as_array().unwrap();
+            assert!(keys.len() <= 64);
+            for key in keys {
+                assert!(observed.insert(key.as_str().unwrap().to_owned()));
+            }
+        }
+        assert_eq!(observed.len(), 65);
+        let many: Vec<_> = (0..=MAX_BATCH_KEYS).map(|i| i.to_string()).collect();
+        let broad = batch_payloads("secret", &many);
+        assert_eq!(broad.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&broad[0]).unwrap(),
+            serde_json::json!({"v": 1, "all": true})
+        );
+    }
 
     #[test]
     fn wakeup_routing_key_is_deterministic_opaque_hex() {

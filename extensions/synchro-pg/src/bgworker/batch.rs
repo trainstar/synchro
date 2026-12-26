@@ -1,0 +1,491 @@
+//! Bounded active-stream materialization. The ordered path remains authoritative
+//! for replay, transitions, dependent rows and diagnosis of any failed attempt.
+use super::*;
+
+const MAX_MATERIALIZE_TRANSACTIONS: usize = 128;
+const MAX_MATERIALIZE_EVENTS: usize = 500;
+const MAX_MATERIALIZE_BYTES: usize = 16 * 1024 * 1024;
+
+fn ordinary(tx: &WalTransaction) -> bool {
+    tx.truncates.is_empty()
+        && !tx.events.is_empty()
+        && tx
+            .messages
+            .iter()
+            .all(|message| message.prefix == FENCE_PREFIX)
+        && tx.messages.len() == tx.events.len()
+}
+
+fn window(transactions: &[WalTransaction], sizes: &[usize]) -> usize {
+    let mut bytes = 0;
+    let mut events = 0;
+    let mut count = 0;
+    for (tx, size) in transactions
+        .iter()
+        .zip(sizes)
+        .take(MAX_MATERIALIZE_TRANSACTIONS)
+    {
+        if !ordinary(tx)
+            || *size > MAX_MATERIALIZE_BYTES - bytes
+            || tx.events.len() > MAX_MATERIALIZE_EVENTS - events
+        {
+            break;
+        }
+        bytes += size;
+        events += tx.events.len();
+        count += 1;
+    }
+    count.max(1)
+}
+
+// The caller owns the durable slot intent. It receives a boundary only after
+// every source in this peek has committed, including any sequential retries.
+pub(super) fn process(
+    transactions: &[WalTransaction],
+    sizes: &[usize],
+    mut batch: impl FnMut(&[WalTransaction]) -> Result<MaterializedTransaction, PoisonFailure>,
+    mut single: impl FnMut(&WalTransaction) -> Result<MaterializedTransaction, PollFailure>,
+    mut committed: impl FnMut(usize, &MaterializedTransaction) -> Result<(), PollFailure>,
+) -> Result<Option<(u64, u64)>, PollFailure> {
+    let mut start = 0;
+    let mut boundary = None;
+    while start < transactions.len() {
+        let end = start + window(&transactions[start..], &sizes[start..]);
+        let sources = &transactions[start..end];
+        let mut next = start;
+        while next < end {
+            let tx = &transactions[next];
+            if boundary.is_some_and(|(commit, _)| commit >= tx.commit_lsn) {
+                return Err(PollFailure::Poison(PoisonFailure {
+                    class: "validation_failed",
+                    detail: "decoded transactions were not in commit order".to_string(),
+                    commit_lsn: tx.commit_lsn,
+                    relation_id: infer_transaction_relation_id(tx),
+                    commit_timestamp: Some(tx.commit_timestamp),
+                }));
+            }
+            let started = std::time::Instant::now();
+            let attempt = if next == start && sources.len() > 1 {
+                batch(sources)
+                    .inspect_err(|error| {
+                        wal_debug!(
+                            "synchro WAL ordered retry sources={} class={}",
+                            sources.len(),
+                            error.class
+                        );
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let (result, count) = match attempt {
+                Some(result) => (result, sources.len()),
+                None => (single(tx)?, 1),
+            };
+            next += count;
+            wal_debug!(
+                "synchro WAL materialized sources={count} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+            boundary = Some((transactions[next - 1].commit_lsn, result.end_lsn));
+            committed(next, &result)?;
+        }
+        start = end;
+    }
+    Ok(boundary)
+}
+
+pub(super) fn attempt(
+    sources: &[WalTransaction],
+) -> Result<MaterializedTransaction, PoisonFailure> {
+    recover_worker_error(
+        || run_worker_transaction(|| Spi::connect_mut(|client| materialize(client, sources))),
+        |_| failure("materialization_failed", sources[0].commit_lsn),
+    )
+}
+
+// PostgreSQL DDL and grants need not take the registry advisory lock. Discard
+// the whole attempt on a relcache or relevant syscache invalidation, including
+// events processed by SPI during evaluation. No validated metadata survives.
+static mut WATCHING: bool = false;
+static mut INVALIDATED: bool = false;
+
+unsafe extern "C-unwind" fn relation_changed(_: pg_sys::Datum, _: pg_sys::Oid) {
+    unsafe { INVALIDATED = true };
+}
+
+unsafe extern "C-unwind" fn catalog_changed(_: pg_sys::Datum, _: i32, _: u32) {
+    unsafe { INVALIDATED = true };
+}
+
+fn watch_catalog() {
+    use pg_sys::SysCacheIdentifier as cache;
+    // Backend-local callbacks have process lifetime and no borrowed state.
+    unsafe {
+        if !WATCHING {
+            pg_sys::CacheRegisterRelcacheCallback(Some(relation_changed), 0usize.into());
+            for id in [
+                cache::PROCOID,
+                cache::AUTHOID,
+                cache::AUTHMEMROLEMEM,
+                cache::NAMESPACEOID,
+                cache::PUBLICATIONOID,
+                cache::PUBLICATIONREL,
+                cache::PUBLICATIONNAMESPACE,
+                cache::TYPEOID,
+                cache::RELOID,
+                cache::ATTNUM,
+            ] {
+                pg_sys::CacheRegisterSyscacheCallback(
+                    id as i32,
+                    Some(catalog_changed),
+                    0usize.into(),
+                );
+            }
+            WATCHING = true;
+        }
+        pg_sys::AcceptInvalidationMessages();
+        INVALIDATED = false;
+    }
+}
+
+fn check_catalog(commit: u64) -> Result<(), PoisonFailure> {
+    unsafe {
+        pg_sys::AcceptInvalidationMessages();
+        if INVALIDATED {
+            return Err(failure("registered_relation_drift", commit));
+        }
+    }
+    Ok(())
+}
+
+fn lock_registry(
+    client: &mut SpiClient<'_>,
+    first: &WalTransaction,
+    last: &WalTransaction,
+) -> Result<(String, i64), PoisonFailure> {
+    let invalid = || failure("validation_failed", first.commit_lsn);
+    crate::registry::acquire_registry_read_lock(client).map_err(|_| invalid())?;
+    let stream = active_stream_generation(client).map_err(|_| invalid())?;
+    let generation = active_registry_generation(client).map_err(|_| invalid())?;
+    validate_progress_order(client, &stream, first)?;
+    let rows = client.select(
+        "SELECT DISTINCT registry.physical_relation_oid::bigint AS oid
+         FROM synchro.sync_registry registry
+         JOIN synchro.sync_registry_generations generation
+           ON generation.generation = registry.registry_generation
+         JOIN synchro.sync_wal_progress progress ON progress.singleton
+         WHERE registry.registry_generation = $1
+           AND generation.stream_generation = $2
+           AND progress.registry_generation = $1
+           AND NOT EXISTS (SELECT 1 FROM synchro.sync_wal_transactions
+                           WHERE stream_generation = $2
+                             AND commit_lsn BETWEEN $3::pg_lsn AND $4::pg_lsn)
+           AND NOT EXISTS (SELECT 1 FROM synchro.sync_registry_generations WHERE state = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM synchro.sync_stream_resets
+                           WHERE lifecycle IN ('preparing','baseline_staged','catching_up','activated'))
+           AND NOT EXISTS (SELECT 1 FROM synchro.sync_wal_poison WHERE lifecycle = 'active')
+         ORDER BY oid", None, &[generation.into(), stream.as_str().into(),
+         format_lsn(first.commit_lsn).as_str().into(), format_lsn(last.commit_lsn).as_str().into()])
+         .map_err(|_| invalid())?;
+    if rows.is_empty() {
+        return Err(invalid());
+    }
+    for row in rows {
+        let oid = row
+            .get_by_name::<i64, _>("oid")
+            .map_err(|_| invalid())?
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(invalid)?;
+        // Lock in OID order before checking live relation identity and controls.
+        unsafe { pg_sys::LockRelationOid(oid.into(), pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    }
+    Ok((stream, generation))
+}
+
+pub(super) fn materialize(
+    client: &mut SpiClient<'_>,
+    sources: &[WalTransaction],
+) -> Result<MaterializedTransaction, PoisonFailure> {
+    let first = &sources[0];
+    let last = &sources[sources.len() - 1];
+    let invalid = || failure("validation_failed", first.commit_lsn);
+    if sources.len() > MAX_MATERIALIZE_TRANSACTIONS
+        || sources
+            .iter()
+            .any(|tx| !ordinary(tx) || tx.commit_lsn > tx.end_lsn)
+        || sources.iter().map(|tx| tx.events.len()).sum::<usize>() > MAX_MATERIALIZE_EVENTS
+        || sources.windows(2).any(|pair| {
+            pair[0].commit_lsn >= pair[1].commit_lsn || pair[0].end_lsn > pair[1].commit_lsn
+        })
+    {
+        return Err(invalid());
+    }
+
+    let started = std::time::Instant::now();
+    let (stream, generation) = lock_registry(client, first, last)?;
+    watch_catalog();
+    let loaded = load_registry_generation_entries(client, generation, true, true)
+        .map_err(|_| failure("registered_relation_drift", first.commit_lsn))?;
+    let registry = &loaded.registrations;
+    let indexes = registration_indexes(registry);
+    let target = ProjectionTarget::Active {
+        stream_generation: &stream,
+    };
+    let mut events = Vec::new();
+    let mut validation = Vec::new();
+    let mut ledgers = Vec::with_capacity(sources.len());
+    let mut owners = HashMap::new();
+    let mut fence_ids = HashSet::new();
+    let registry_us = started.elapsed().as_micros();
+    for tx in sources {
+        let fences = parse_fence_messages(tx)?;
+        let correlated = correlate_event_rows(
+            client,
+            tx,
+            registry,
+            &indexes,
+            &fences,
+            &mut validation,
+            0..u64::MAX,
+        )?;
+        if correlated.len() != tx.events.len() {
+            return Err(invalid());
+        }
+        for event in &correlated {
+            let relation = &event.registration.relation_id;
+            if !event.registration.is_synced()
+                || loaded
+                    .membership_dependencies
+                    .iter()
+                    .any(|dep| dep.dependency_relation_id == *relation)
+                || !fence_ids.insert(event.fence_id.clone())
+                || owners
+                    .insert((relation.as_str(), event.record_id.clone()), tx.commit_lsn)
+                    .is_some_and(|previous| previous != tx.commit_lsn)
+            {
+                return Err(invalid());
+            }
+        }
+        ledgers.push(serde_json::json!({
+            "commit_lsn": format_lsn(tx.commit_lsn),
+            "end_lsn": format_lsn(tx.end_lsn),
+            "source_xid": tx.xid,
+            "events": correlated.len(),
+            "hash": lower_hex(&transaction_content_hash(tx, TRANSACTION_HASH_FORMAT)),
+            "ts": tx.commit_timestamp,
+        }));
+        events.extend(correlated);
+    }
+    validate_fence_rows(client, first, FenceTarget::Active, &validation)
+        .map_err(|_| failure("fence_correlation_failed", first.commit_lsn))?;
+    let fence_us = started.elapsed().as_micros() - registry_us;
+    let inserted = client
+        .update(
+            "INSERT INTO synchro.sync_wal_transactions (
+             stream_generation, commit_lsn, end_lsn, source_xid, registry_generation,
+             event_count, effect_count, content_hash, content_hash_format, commit_timestamp)
+         SELECT $2, commit_lsn, end_lsn, source_xid::xid, $3, events, 0, decode(hash, 'hex'), $4,
+                '2000-01-01 00:00:00+00'::timestamptz + (ts * interval '1 microsecond')
+         FROM jsonb_to_recordset($1) AS input(commit_lsn pg_lsn, end_lsn pg_lsn,
+              source_xid text, events bigint, hash text, ts bigint)
+         ORDER BY commit_lsn RETURNING commit_lsn",
+            None,
+            &[
+                pgrx::JsonB(ledgers.clone().into()).into(),
+                stream.as_str().into(),
+                generation.into(),
+                TRANSACTION_HASH_FORMAT.into(),
+            ],
+        )
+        .map_err(|_| invalid())?;
+    if inserted.len() != sources.len() {
+        return Err(invalid());
+    }
+    persist_event_rows(client, target, first, &events)?;
+    let hashes = load_schema_hashes(client, &events).map_err(|_| invalid())?;
+    let mut page = fold_projection_page(client, target, first, registry, &events, &hashes)?;
+    let projection_us = started.elapsed().as_micros() - registry_us - fence_us;
+    let mut impacts = Vec::new();
+    let mut memberships = Memberships::new();
+    let mut current_plans = CurrentPlans::default();
+    let mut membership_plans = MembershipPlans::new();
+    let mut direct = page.persisted.direct_impacts.into_iter().peekable();
+    // Even functions with no declared dependencies can read other rows of
+    // their own projection. Never publish a later current image prematurely.
+    for tx in sources {
+        let writes = page.current.remove(&tx.commit_lsn).ok_or_else(invalid)?;
+        write_synced_current_batches(client, target, tx, &writes, &mut current_plans)?;
+        let mut source = PersistedEvents::default();
+        while direct
+            .peek()
+            .is_some_and(|impact| impact.commit_lsn == tx.commit_lsn)
+        {
+            source
+                .direct_impacts
+                .push(direct.next().ok_or_else(invalid)?);
+        }
+        if source.direct_impacts.len() != tx.events.len() {
+            return Err(invalid());
+        }
+        let rows = collect_membership_impacts(client, target, tx, registry, vec![(&[], source)])?;
+        check_catalog(tx.commit_lsn)?;
+        evaluate_memberships(
+            client,
+            registry,
+            &rows,
+            &mut membership_plans,
+            &mut memberships,
+            tx.commit_lsn,
+        )?;
+        impacts.extend(rows);
+    }
+    if direct.next().is_some() || !page.current.is_empty() || owners.len() != impacts.len() {
+        return Err(invalid());
+    }
+    let membership_us = started.elapsed().as_micros() - registry_us - fence_us - projection_us;
+    let mut counts = persist_active_impacts(
+        client,
+        &stream,
+        first,
+        registry,
+        &impacts,
+        &mut HashMap::new(),
+        Some(memberships),
+    )?;
+    for (ledger, tx) in ledgers.iter_mut().zip(sources) {
+        ledger["effects"] = counts
+            .by_source
+            .remove(&tx.commit_lsn)
+            .ok_or_else(invalid)?
+            .into();
+    }
+    if !counts.by_source.is_empty() {
+        return Err(invalid());
+    }
+    let result = finalize(client, &stream, generation, last, ledgers, counts.scopes)?;
+    check_catalog(last.commit_lsn)?;
+    wal_debug!("synchro WAL batch registry_us={registry_us} fences_us={fence_us} projections_us={projection_us} membership_us={membership_us} effects_us={}", started.elapsed().as_micros()-registry_us-fence_us-projection_us-membership_us);
+    Ok(result)
+}
+
+fn finalize(
+    client: &mut SpiClient<'_>,
+    stream: &str,
+    generation: i64,
+    last: &WalTransaction,
+    ledgers: Vec<serde_json::Value>,
+    scopes: HashSet<String>,
+) -> Result<MaterializedTransaction, PoisonFailure> {
+    let invalid = || failure("transaction_commit_failed", last.commit_lsn);
+    let expected = ledgers.len() as i64;
+    let rows = client.update(
+        "WITH input AS (
+             SELECT * FROM jsonb_to_recordset($1) AS i(commit_lsn pg_lsn, end_lsn pg_lsn,
+                 source_xid text, events bigint, effects bigint, hash text, ts bigint)
+         ), updated AS (
+             UPDATE synchro.sync_wal_transactions tx SET effect_count = i.effects
+             FROM input i
+             WHERE tx.stream_generation = $2 AND tx.commit_lsn = i.commit_lsn
+               AND tx.end_lsn = i.end_lsn AND tx.source_xid = i.source_xid::xid
+               AND tx.registry_generation = $3 AND tx.event_count = i.events
+               AND tx.content_hash = decode(i.hash, 'hex') AND tx.content_hash_format = $6
+               AND tx.commit_timestamp = '2000-01-01 00:00:00+00'::timestamptz + (i.ts * interval '1 microsecond')
+               AND i.events = (
+                   SELECT count(*) FROM synchro.sync_wal_events e
+                   JOIN synchro.sync_write_fences f
+                     USING (stream_generation, commit_lsn, event_ordinal, relation_id, fence_id)
+                   JOIN synchro.sync_captured_projections p
+                     USING (stream_generation, commit_lsn, event_ordinal, relation_id)
+                   WHERE e.stream_generation = $2 AND e.commit_lsn = i.commit_lsn
+                     AND f.coverage = 'materialized'
+                     AND p.registry_generation = $3
+                     AND p.record_id = COALESCE(f.new_record_id, f.old_record_id)
+                     AND p.image_kind = CASE WHEN e.operation = 'delete' THEN 'before' ELSE 'after' END
+                     AND (e.operation = 'delete' OR p.row_version = f.row_version)
+               )
+             RETURNING tx.commit_lsn
+         ), progress AS (
+             UPDATE synchro.sync_wal_progress
+             SET materialized_commit_lsn = $4::pg_lsn, materialized_end_lsn = $5::pg_lsn,
+                 processed_end_lsn = $5::pg_lsn, updated_at = now()
+             WHERE singleton AND stream_generation = $2 AND registry_generation = $3
+             RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM updated) AS updated, runtime.cursor_secret
+         FROM progress CROSS JOIN synchro.sync_runtime_state runtime
+         WHERE runtime.singleton AND runtime.stream_generation = $2", None,
+        &[pgrx::JsonB(ledgers.into()).into(), stream.into(), generation.into(),
+          format_lsn(last.commit_lsn).as_str().into(), format_lsn(last.end_lsn).as_str().into(),
+          TRANSACTION_HASH_FORMAT.into()])
+        .map_err(|_| invalid())?;
+    if rows.len() != 1 {
+        return Err(invalid());
+    }
+    let row = rows.first();
+    if row
+        .get_by_name::<i64, _>("updated")
+        .map_err(|_| invalid())?
+        != Some(expected)
+    {
+        return Err(invalid());
+    }
+    let secret = row
+        .get_by_name::<String, _>("cursor_secret")
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    Ok(MaterializedTransaction {
+        end_lsn: last.end_lsn,
+        wakeup_payloads: crate::wakeup::batch_payloads(
+            &secret,
+            &scopes.into_iter().collect::<Vec<_>>(),
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal_decoder::WalLogicalMessage;
+
+    fn source(rows: usize) -> WalTransaction {
+        WalTransaction {
+            xid: 1,
+            final_lsn: 1,
+            commit_lsn: 1,
+            end_lsn: 2,
+            commit_timestamp: 0,
+            events: (0..rows)
+                .map(|index| WalEvent {
+                    operation: ChangeOperation::Insert,
+                    relation: RelationKey::new("public", "items", 1),
+                    event_ordinal: index as u64,
+                    before: None,
+                    after: Some(TupleImage::new()),
+                })
+                .collect(),
+            truncates: Vec::new(),
+            messages: (0..rows)
+                .map(|index| WalLogicalMessage {
+                    prefix: FENCE_PREFIX.into(),
+                    content: Vec::new(),
+                    message_lsn: 1,
+                    event_boundary: index as u64 + 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn windows_stop_at_whole_source_boundaries() {
+        let mut sources = vec![source(1); 129];
+        assert_eq!(window(&sources, &[1; 129]), 128);
+        assert_eq!(window(&sources, &[1, MAX_MATERIALIZE_BYTES - 1, 1]), 2);
+        assert_eq!(window(&sources, &[MAX_MATERIALIZE_BYTES + 1, 1]), 1);
+        sources[2].messages[0].prefix = REGISTRY_PREFIX.into();
+        assert_eq!(window(&sources, &[1; 129]), 2);
+        assert_eq!(window(&[source(499), source(1), source(1)], &[1; 3]), 2);
+        assert_eq!(window(&[source(499), source(2)], &[1; 2]), 1);
+        assert_eq!(window(&[source(501), source(1)], &[1; 2]), 1);
+    }
+}

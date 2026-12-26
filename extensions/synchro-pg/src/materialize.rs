@@ -180,11 +180,18 @@ pub(crate) fn resolve_membership_batch(
     registration: &TableRegistration,
     record_ids: &[String],
 ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    resolve_membership_with_plan(client, registration, record_ids, &mut None)
+}
+
+pub(crate) fn resolve_membership_with_plan<'conn>(
+    client: &SpiClient<'conn>,
+    registration: &TableRegistration,
+    record_ids: &[String],
+    plan: &mut Option<pgrx::spi::PreparedStatement<'conn>>,
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
     crate::bucketing::evaluate_scope(|| {
         let maximum = usize::try_from(registration.max_scope_fanout)
             .unwrap_or_else(|_| pgrx::error!("registered scope fanout limit is invalid"));
-        let query =
-            membership_batch_query(registration).unwrap_or_else(|error| pgrx::error!("{error}"));
         let mut memberships = std::collections::HashMap::with_capacity(record_ids.len());
         let mut seen_records = std::collections::HashSet::with_capacity(record_ids.len());
         for record_id in record_ids {
@@ -204,8 +211,16 @@ pub(crate) fn resolve_membership_batch(
         let rows = crate::bucketing::evaluate_as_function_owner(
             &registration.membership_function,
             || {
+                let statement = match plan {
+                    Some(statement) => statement,
+                    None => {
+                        let query = membership_batch_query(registration)
+                            .unwrap_or_else(|error| pgrx::error!("{error}"));
+                        plan.insert(client.prepare(&query, &[pg_sys::JSONBOID.into()])?)
+                    }
+                };
                 client.select(
-                    &query,
+                    &*statement,
                     None,
                     &[pgrx::JsonB(serde_json::Value::Array(input)).into()],
                 )

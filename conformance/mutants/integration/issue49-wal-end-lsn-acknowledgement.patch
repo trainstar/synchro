@@ -32,8 +32,8 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/bgworker.rs:894
-+-- synchro-pg/src/bgworker.rs:911
+--- synchro-pg/src/bgworker.rs:944
++-- synchro-pg/src/bgworker.rs:961
  -- synchro_pg::bgworker::synchro_retry_wal_poison
  CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
  STRICT

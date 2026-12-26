@@ -441,7 +441,7 @@ help:
 	@echo "  test-integration-mutants-broad - Run every production integration mutant"
 	@echo "  test-integration-mutant - Run one manifest mutant with INTEGRATION_MUTANT_ID"
 	@echo "  test-rust-pg          - Run pgrx integration tests on PG 18"
-	@echo "  test-rust-pg-all      - Run pgrx tests on PG 14 through PG 18"
+	@echo "  test-rust-pg-all      - Run pgrx tests on PG 16 through PG 18"
 	@echo "  test-adapter          - Run Go adapter integration tests (PARTIAL=1 permits GO_TEST_PKGS or GO_TEST_ARGS)"
 	@echo "  benchmark-adapter     - Run Go adapter tests and benchmarks (override GO_TEST_PKGS to focus)"
 	@echo "                         Set ADAPTER_TEST_URL to the one test PostgreSQL database URL"
@@ -2763,11 +2763,14 @@ test-integration-mutant: test-conformance-testresult
 	@test -n "$(INTEGRATION_MUTANT_ID)" || { echo "INTEGRATION_MUTANT_ID is required" >&2; exit 1; }
 	sh conformance/mutants/integration_gate.sh "$(CURDIR)" "$(INTEGRATION_MUTANT_ID)"
 
+# pgrx tests create the same tables, roles and publication in a shared cluster.
+test-rust-pg test-rust-pg-all: export RUST_TEST_THREADS = 1
+
 test-rust-pg:
 	cd conformance && GOFLAGS= GOWORK=off CARGO_TARGET_DIR="$(PGRX_TARGET_DIR)" go run ./cmd/testresult rust -dir ../extensions/synchro-pg -- cargo pgrx test $(PGRX_PG)
 
 test-rust-pg-all:
-	@for v in 14 15 16 17 18; do \
+	@for v in 16 17 18; do \
 		echo "=== PG $$v ==="; \
 		(cd conformance && GOFLAGS= GOWORK=off CARGO_TARGET_DIR="$(PGRX_TARGET_DIR)" go run ./cmd/testresult rust -dir ../extensions/synchro-pg -- cargo pgrx test pg$$v) || exit 1; \
 	done

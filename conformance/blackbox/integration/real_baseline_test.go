@@ -404,6 +404,12 @@ func TestRealWALPipeline(t *testing.T) {
 
 	firstID := "00000000-0000-0000-0000-000000009101"
 	secondID := "00000000-0000-0000-0000-000000009102"
+	// Make both source commits available to a single peek and verify their
+	// effects share a worker transaction while retaining distinct WAL positions.
+	release, err := harness.Operator().HoldWALWorkerGate(ctx)
+	if err != nil {
+		t.Fatalf("hold worker for independent source commits: %v", err)
+	}
 	err = harness.Source().CommitInReverseBeginOrder(
 		ctx,
 		"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, $2, $3)",
@@ -411,6 +417,9 @@ func TestRealWALPipeline(t *testing.T) {
 		"INSERT INTO cf_items (id, owner_id, value) VALUES ($1, $2, $3)",
 		[]any{secondID, "diagnostic-user", "second-begun-first-committed"},
 	)
+	if releaseErr := release(ctx); releaseErr != nil {
+		t.Fatalf("release worker after source commits: %v", releaseErr)
+	}
 	if err != nil {
 		t.Fatalf("commit source transactions: %v", err)
 	}
@@ -429,6 +438,9 @@ func TestRealWALPipeline(t *testing.T) {
 	}
 	if len(observation.Records) != 2 {
 		t.Fatalf("WAL record count = %d, want 2; %s", len(observation.Records), harness.FailureDiagnostics())
+	}
+	if observation.MaterializationTransactions != 1 || observation.Records[0].CommitLSN == observation.Records[1].CommitLSN {
+		t.Fatalf("expected separate source positions in one worker transaction: %#v", observation)
 	}
 	if observation.Records[0].RecordID != secondID || observation.Records[1].RecordID != firstID {
 		t.Fatalf("WAL commit order = [%s, %s], want [%s, %s]", observation.Records[0].RecordID, observation.Records[1].RecordID, secondID, firstID)

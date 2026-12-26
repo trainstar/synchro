@@ -130,6 +130,8 @@ enum SpillRecord {
 struct SpillLog {
     writer: BufWriter<File>,
     record_count: usize,
+    framed_bytes: usize,
+    write_time: std::time::Duration,
 }
 
 impl SpillLog {
@@ -160,6 +162,8 @@ impl SpillLog {
                     return Ok(Self {
                         writer: BufWriter::new(file),
                         record_count: 0,
+                        framed_bytes: 0,
+                        write_time: std::time::Duration::ZERO,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -176,6 +180,7 @@ impl SpillLog {
     }
 
     fn append(&mut self, record: &SpillRecord) -> Result<(), DecodeError> {
+        let started = std::time::Instant::now();
         let payload = serde_json::to_vec(record)
             .map_err(|error| DecodeError::SpillIo(format!("encoding WAL spill record: {error}")))?;
         if payload.len() > MAX_SPILL_FRAME_BYTES {
@@ -189,6 +194,8 @@ impl SpillLog {
             .write_all(&len.to_be_bytes())
             .and_then(|()| self.writer.write_all(&payload))
             .map_err(|error| DecodeError::SpillIo(format!("writing WAL spill file: {error}")))?;
+        self.write_time += started.elapsed();
+        self.framed_bytes += 4 + payload.len();
         self.record_count += 1;
         Ok(())
     }
@@ -212,6 +219,8 @@ impl SpillLog {
             DecodeError::SpillIo(format!("restoring WAL spill position: {error}"))
         })?;
         cloned.record_count = self.record_count;
+        cloned.framed_bytes = self.framed_bytes;
+        cloned.write_time = self.write_time;
         Ok(cloned)
     }
 
@@ -469,6 +478,17 @@ impl WalDecoder {
                     columns,
                 },
             );
+        }
+    }
+
+    pub(crate) fn pending_spill(&self) -> Option<(usize, usize, u128)> {
+        match &self.transaction.as_ref()?.storage {
+            TransactionStorage::Spilled(log) => Some((
+                log.record_count,
+                log.framed_bytes,
+                log.write_time.as_micros(),
+            )),
+            TransactionStorage::InMemory { .. } => None,
         }
     }
 

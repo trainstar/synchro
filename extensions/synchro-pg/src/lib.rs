@@ -2393,6 +2393,9 @@ pub(crate) fn configured_worker_login() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+mod slot;
+mod worker_wake;
+
 /// Extension initialization. Called when the shared library is loaded.
 ///
 /// Registers all GUCs and conditionally starts the WAL background worker.
@@ -2489,6 +2492,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     let in_shared_preload = unsafe { pg_sys::process_shared_preload_libraries_in_progress };
     if AUTO_START_GUC.get() && in_shared_preload {
+        worker_wake::register();
         bgworker::register_bgworker();
     }
 }

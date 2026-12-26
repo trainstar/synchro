@@ -312,14 +312,15 @@ type WALRecordObservation struct {
 
 // WALPipelineObservation is bounded operational evidence for the WAL pipeline.
 type WALPipelineObservation struct {
-	Records                    []WALRecordObservation
-	WorkerRunning              bool
-	BlockingPoison             bool
-	ContiguousAcknowledged     bool
-	AcknowledgedEndLSN         string
-	ProcessedEndLSN            string
-	SlotConfirmedFlushLSN      string
-	SlotMatchesAcknowledgement bool
+	MaterializationTransactions int64
+	Records                     []WALRecordObservation
+	WorkerRunning               bool
+	BlockingPoison              bool
+	ContiguousAcknowledged      bool
+	AcknowledgedEndLSN          string
+	ProcessedEndLSN             string
+	SlotConfirmedFlushLSN       string
+	SlotMatchesAcknowledgement  bool
 }
 
 // WALProgressObservation is bounded durable acknowledgement state.
@@ -5819,14 +5820,16 @@ func (executor *OperatorExecutor) ObserveWALRecords(ctx context.Context, recordI
 	}
 	err = snapshot.QueryRowContext(ctx, `
 		WITH observed AS (
-			SELECT max(transaction.end_lsn) AS maximum_end_lsn
+			SELECT max(transaction.end_lsn) AS maximum_end_lsn,
+			       count(DISTINCT c.xmin::text) AS materialization_transactions
 			FROM synchro.sync_changelog c
 			JOIN synchro.sync_wal_transactions transaction
 			  ON transaction.stream_generation = c.stream_generation
 			 AND transaction.commit_lsn = c.commit_lsn
 			WHERE c.table_name = 'cf_items' AND c.record_id = ANY($1)
 		)
-		SELECT EXISTS (
+		SELECT (SELECT materialization_transactions FROM observed),
+		       EXISTS (
 				SELECT 1 FROM pg_catalog.pg_stat_activity
 				WHERE datname = current_database() AND backend_type = 'synchro WAL consumer'
 			),
@@ -5868,6 +5871,7 @@ func (executor *OperatorExecutor) ObserveWALRecords(ctx context.Context, recordI
 				   AND progress.singleton),
 				false
 		       )`, recordIDs).Scan(
+		&observation.MaterializationTransactions,
 		&observation.WorkerRunning,
 		&observation.BlockingPoison,
 		&observation.ContiguousAcknowledged,
@@ -6049,7 +6053,11 @@ func (executor *OperatorExecutor) ObserveStreamReset(ctx context.Context, resetI
 			         AND slot.slot_type = 'logical'
 			         AND slot.plugin = 'pgoutput'
 			         AND NOT slot.temporary
-			         AND slot.invalidation_reason IS NULL
+			         AND slot.database = current_database()
+			         AND slot.restart_lsn IS NOT NULL
+			         AND slot.confirmed_flush_lsn IS NOT NULL
+			         AND slot.conflicting IS FALSE
+			         AND (to_jsonb(slot)->>'invalidation_reason') IS NULL
 			         AND slot.wal_status IS DISTINCT FROM 'lost'
 		       ),
 		       NOT EXISTS (SELECT 1 FROM synchro.sync_wal_poison WHERE lifecycle = 'active'),

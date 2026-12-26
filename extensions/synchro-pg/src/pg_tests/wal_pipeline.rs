@@ -988,6 +988,130 @@
         }
     }
 
+    fn independent_wal_sources(sizes: &[u32]) -> Vec<WalTransaction> {
+        setup_test_tables();
+        bind_test_wal_progress();
+        let registration = Spi::connect(crate::registry::load_registry_from_client)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.table_name == "test_orders")
+            .unwrap();
+        let mut start = 1;
+        let mut sources = Vec::new();
+        for (index, &size) in (1u32..).zip(sizes) {
+            let mut tx = wal_counting_transaction(
+                &registration, u64::from(index) * 0x100, start, size,
+            );
+            // Give the simulated source commits distinct, matching full fence XIDs.
+            tx.xid += index;
+            tx.commit_timestamp = i64::from(index) * 1000;
+            let first = format!("32000000-0000-4000-8000-{start:012x}");
+            start += size;
+            let end = format!("32000000-0000-4000-8000-{start:012x}");
+            Spi::run_with_args(
+                "UPDATE synchro.sync_write_fences SET transaction_xid = $1::xid8
+                 WHERE fence_id >= $2::uuid AND fence_id < $3::uuid",
+                &[tx.xid.to_string().as_str().into(), first.as_str().into(), end.as_str().into()],
+            ).unwrap();
+            sources.push(tx);
+        }
+        sources
+    }
+
+    #[pg_test]
+    fn wal_batch_preserves_event_and_effect_ordinals_per_source() {
+        let sources = independent_wal_sources(&[2, 1, 3]);
+        crate::bgworker::materialize_batch_for_test(&sources).unwrap();
+        assert_eq!(Spi::get_one::<i64>(
+            "SELECT count(*) FROM (VALUES ('0/100'::pg_lsn, 2), ('0/200', 1), ('0/300', 3))
+                 AS expected(commit_lsn, n)
+             JOIN synchro.sync_wal_transactions tx USING (commit_lsn)
+             CROSS JOIN LATERAL generate_series(0, expected.n - 1) AS ordinal(i)
+             JOIN synchro.sync_changelog effect
+               ON effect.commit_lsn = tx.commit_lsn AND effect.event_ordinal = ordinal.i
+             JOIN synchro.sync_write_fences fence
+               ON fence.commit_lsn = tx.commit_lsn AND fence.event_ordinal = ordinal.i
+             WHERE tx.event_count = expected.n AND tx.effect_count = expected.n
+               AND effect.record_id = fence.new_record_id AND effect.row_version = fence.row_version
+               AND effect.effect_ordinal = 0 AND fence.dml_ordinal = ordinal.i + 1"
+        ).unwrap(), Some(6));
+    }
+
+    #[pg_test]
+    fn wal_batch_rejects_fence_bound_to_another_source_xid() {
+        let mut sources = independent_wal_sources(&[1, 1, 1]);
+        sources[1].xid = sources[0].xid;
+        let (committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert_eq!(committed, [1]);
+        assert_eq!(poison, Some(0x200));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/101' AND acknowledged_end_lsn IS NULL
+                 AND (SELECT count(*) FROM synchro.sync_wal_transactions) = 1
+                 AND (SELECT count(*) FROM synchro.sync_changelog) = 1
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_batch_preserves_source_identities_and_coalesces_scopes() {
+        let sources = independent_wal_sources(&[1; 12]);
+        let (result, queries) = query_counts::measure(0, || {
+            crate::bgworker::materialize_batch_for_test(&sources)
+        });
+        let payloads = result.expect("materialize independent source transactions");
+        assert!(queries > 0 && queries <= 45 + 2 * sources.len(), "batch used {queries} queries");
+        assert_eq!(payloads.len(), 1);
+        let payload: Value = serde_json::from_str(&payloads[0]).unwrap();
+        let secret = Spi::get_one::<String>("SELECT cursor_secret FROM synchro.sync_runtime_state").unwrap().unwrap();
+        assert_eq!(payload, json!({"v":1,"keys":[crate::wakeup::compute_routing_key(&secret, "user:u1")]}));
+        let matched = Spi::get_one::<i64>(
+            "SELECT count(*) FROM synchro.sync_wal_transactions tx
+             JOIN synchro.sync_wal_events event USING (stream_generation, commit_lsn)
+             JOIN synchro.sync_write_fences fence USING (stream_generation, commit_lsn, event_ordinal, fence_id)
+             JOIN synchro.sync_captured_projections history USING (stream_generation, commit_lsn, event_ordinal)
+             JOIN synchro.sync_changelog effect USING (stream_generation, commit_lsn, event_ordinal, record_id)
+             JOIN synchro.sync_captured_rows current_row ON current_row.source_commit_lsn = tx.commit_lsn
+               AND current_row.record_id = history.record_id
+             JOIN synchro.sync_bucket_edges edge ON edge.record_id = history.record_id
+             WHERE tx.event_count = 1 AND tx.effect_count = 1 AND tx.replay_count = 0
+               AND tx.source_xid::text = fence.transaction_xid::text
+               AND tx.end_lsn = tx.commit_lsn + 1 AND fence.coverage = 'materialized'
+               AND fence.new_record_id = history.record_id AND fence.row_version = effect.row_version
+               AND history.checksum = current_row.checksum AND history.checksum = edge.checksum
+               AND event.event_ordinal = 0 AND effect.effect_ordinal = 0 AND effect.bucket_id = 'user:u1'"
+        ).unwrap();
+        assert_eq!(matched, Some(12));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/C01' AND materialized_commit_lsn = '0/C00'
+                AND materialized_end_lsn = '0/C01' AND acknowledged_end_lsn IS NULL
+             FROM synchro.sync_wal_progress").unwrap(), Some(true));
+        assert!(crate::bgworker::materialize_batch_for_test(&sources).is_err());
+        Spi::connect_mut(|client| {
+            for source in &sources {
+                crate::bgworker::materialize_transaction_for_test(client, source).unwrap();
+            }
+        });
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_wal_transactions WHERE replay_count = 1").unwrap(), Some(12));
+    }
+
+    #[pg_test]
+    fn wal_batch_rollback_retries_exact_poison_prefix() {
+        let mut sources = independent_wal_sources(&[1; 5]);
+        // Fail during projection conversion, after ledger, event and fence writes.
+        sources[2].events[0].after.as_mut().unwrap().remove("amount");
+        let (committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert_eq!(committed, [1, 2]);
+        assert_eq!(poison, Some(0x300));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/201' AND acknowledged_end_lsn IS NULL
+                 AND (SELECT count(*) FROM synchro.sync_wal_transactions) = 2
+                 AND (SELECT count(*) FROM synchro.sync_wal_events) = 2
+                 AND (SELECT count(*) FROM synchro.sync_captured_rows) = 2
+                 AND (SELECT count(*) FROM synchro.sync_changelog) = 2
+                 AND (SELECT count(*) FROM synchro.sync_write_fences WHERE coverage = 'materialized') = 2
+             FROM synchro.sync_wal_progress").unwrap(), Some(true));
+    }
+
     #[pg_test]
     fn wal_materialization_query_count_is_bounded() {
         setup_test_tables();

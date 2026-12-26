@@ -1795,7 +1795,8 @@ fn validate_candidate_slot(
     let valid = required_bool(
         &client
             .select(
-                "SELECT EXISTS (
+                concat!(
+                    "SELECT EXISTS (
                      SELECT 1
                      FROM pg_catalog.pg_replication_slots slot
                      JOIN pg_catalog.pg_database database ON database.oid = slot.datoid
@@ -1806,13 +1807,16 @@ fn validate_candidate_slot(
                        AND database.datname::text = $4
                        AND NOT slot.temporary
                        AND NOT slot.active
-                       AND slot.invalidation_reason IS NULL
+                       AND ",
+                    crate::slot::invalidation_reason!("slot"),
+                    " IS NULL
                        AND slot.wal_status IS DISTINCT FROM 'lost'
                        AND slot.restart_lsn IS NOT NULL
                        AND slot.restart_lsn <= $5::pg_lsn
                        AND slot.confirmed_flush_lsn IS NOT NULL
                        AND slot.confirmed_flush_lsn = $5::pg_lsn
-                 ) AS valid",
+                 ) AS valid"
+                ),
                 None,
                 &[
                     reset.candidate_slot_name.as_str().into(),
