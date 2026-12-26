@@ -20,8 +20,9 @@ pub const TRUNCATE_MSG: u8 = b'T';
 
 pub(crate) const MAX_TRANSACTION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSACTION_RECORDS: usize = 10_000;
-const MAX_SPILLED_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;
-const MAX_SPILLED_TRANSACTION_RECORDS: usize = 1_000_000;
+const MAX_SPILLED_TRANSACTION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SPILLED_TRANSACTION_RECORDS: usize = 100_000;
+const MAX_SPILL_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 static SPILL_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -138,15 +139,24 @@ impl SpillLog {
         for _ in 0..32 {
             let seq = SPILL_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!("synchro-wal-spill-{pid}-{seq}.bin"));
-            match OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(&path)
+            let mut options = OpenOptions::new();
+            options.create_new(true).read(true).write(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
                 Ok(file) => {
-                    // Unlink immediately on Unix so OS reclaims storage even on crash.
-                    let _ = std::fs::remove_file(&path);
+                    // Fail closed if immediate unlink fails on Unix so captured data cannot orphan on disk.
+                    #[cfg(unix)]
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(DecodeError::SpillIo(format!(
+                            "unlinking WAL spill file: {error}"
+                        )));
+                    }
                     return Ok(Self {
                         writer: BufWriter::new(file),
                         record_count: 0,
@@ -189,9 +199,11 @@ impl SpillLog {
         })?;
         src.seek(SeekFrom::Start(0))
             .map_err(|error| DecodeError::SpillIo(format!("rewinding WAL spill file: {error}")))?;
-        std::io::copy(src, &mut cloned.writer)
+        let copy_result = std::io::copy(src, &mut cloned.writer);
+        let restore_result = src.seek(SeekFrom::Start(end_pos));
+        copy_result
             .map_err(|error| DecodeError::SpillIo(format!("cloning WAL spill file: {error}")))?;
-        src.seek(SeekFrom::Start(end_pos)).map_err(|error| {
+        restore_result.map_err(|error| {
             DecodeError::SpillIo(format!("restoring WAL spill position: {error}"))
         })?;
         cloned.record_count = self.record_count;
@@ -218,6 +230,11 @@ impl SpillLog {
                 DecodeError::SpillIo(format!("reading WAL spill frame: {error}"))
             })?;
             let len = u32::from_be_bytes(len_buf) as usize;
+            if len > MAX_SPILL_FRAME_BYTES {
+                return Err(DecodeError::SpillIo(
+                    "WAL spill frame exceeds maximum bounded size".to_string(),
+                ));
+            }
             let mut buf = vec![0u8; len];
             reader.read_exact(&mut buf).map_err(|error| {
                 DecodeError::SpillIo(format!("reading WAL spill payload: {error}"))

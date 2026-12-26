@@ -12,6 +12,11 @@ use synchro_core::contract::{
 
 pub(crate) const SQL_CONTRACT_VERSION: i32 = 1;
 pub(crate) const PROTOCOL_VERSION: u32 = 3;
+pub(crate) const CLIENT_GENERATION_CURRENT_SQL: &str = "is_active
+    AND (generation_expires_at IS NULL
+         OR generation_expires_at > pg_catalog.statement_timestamp())
+    AND COALESCE(last_acknowledged_at, generation_created_at)
+        > pg_catalog.statement_timestamp() - interval '30 days'";
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const SERVER_CAPABILITIES: &[&str] = &["atomic_push", "connect_attempt_id", "empty_column_insert"];
 
@@ -92,20 +97,14 @@ pub(crate) fn load_client_connect_state(
         return Err(client_retired_response());
     }
 
+    let query = format!(
+        "SELECT bucket_subs, scope_set_version, client_generation,
+                ({CLIENT_GENERATION_CURRENT_SQL}) AS current
+         FROM sync_clients
+         WHERE user_id = $1 AND client_id = $2"
+    );
     let rows = client
-        .select(
-            "SELECT bucket_subs, scope_set_version, client_generation,
-                    is_active
-                    AND (generation_expires_at IS NULL
-                         OR generation_expires_at > pg_catalog.statement_timestamp())
-                    AND COALESCE(last_acknowledged_at, generation_created_at)
-                        > pg_catalog.statement_timestamp() - interval '30 days'
-                        AS current
-             FROM sync_clients
-             WHERE user_id = $1 AND client_id = $2",
-            None,
-            &[user_id.into(), client_id.into()],
-        )
+        .select(&query, None, &[user_id.into(), client_id.into()])
         .unwrap_or_else(|err| pgrx::error!("loading sync client state: {}", err));
 
     if let Some(row) = rows.into_iter().next() {
@@ -841,22 +840,17 @@ fn load_stored_client_state(
     user_id: &str,
     client_id: &str,
 ) -> Option<StoredClientState> {
+    let query = format!(
+        "SELECT bucket_subs, scope_set_version, client_generation,
+                NOT ({CLIENT_GENERATION_CURRENT_SQL}) AS generation_expired,
+                connect_attempt_id::text AS connect_attempt_id,
+                connect_attempt_fingerprint
+         FROM sync_clients
+         WHERE user_id = $1 AND client_id = $2
+         FOR UPDATE"
+    );
     let rows = client
-        .select(
-            "SELECT bucket_subs, scope_set_version, client_generation,
-                    (generation_expires_at IS NOT NULL
-                     AND generation_expires_at <= pg_catalog.statement_timestamp())
-                    OR NOT is_active
-                    OR COALESCE(last_acknowledged_at, generation_created_at)
-                       <= pg_catalog.statement_timestamp() - interval '30 days' AS generation_expired,
-                    connect_attempt_id::text AS connect_attempt_id,
-                    connect_attempt_fingerprint
-             FROM sync_clients
-             WHERE user_id = $1 AND client_id = $2
-             FOR UPDATE",
-            None,
-            &[user_id.into(), client_id.into()],
-        )
+        .select(&query, None, &[user_id.into(), client_id.into()])
         .unwrap_or_else(|err| pgrx::error!("loading durable sync client: {}", err));
     let row = rows.into_iter().next()?;
     let mut bucket_subs = row
@@ -941,6 +935,68 @@ pub(crate) fn load_authoritative_scopes(client: &SpiClient<'_>, user_id: &str) -
         }
     }
     for scope_id in crate::portable_seed::load_assigned_scopes(client, user_id) {
+        if !scopes.contains(&scope_id) {
+            scopes.push(scope_id);
+        }
+    }
+    sort_scope_ids(&mut scopes);
+    scopes
+}
+
+pub(crate) fn load_authoritative_scopes_snapshot(
+    client: &SpiClient<'_>,
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+    user_id: &str,
+) -> Vec<String> {
+    let rows = snapshot
+        .select("SELECT scope_id FROM sync_shared_scopes", &[])
+        .unwrap_or_else(|err| pgrx::error!("loading authoritative client scopes: {}", err));
+    let identity_scope = format!("user:{user_id}");
+    let identity_revoked = snapshot
+        .select(
+            "SELECT count(*)::bigint AS revoked
+             FROM sync_user_scopes
+             WHERE user_id = $1 AND scope_id = $2 AND NOT assigned",
+            &[user_id.into(), identity_scope.as_str().into()],
+        )
+        .unwrap_or_else(|err| pgrx::error!("loading revoked identity scope: {}", err))
+        .first()
+        .and_then(|row| {
+            row.get_by_name::<i64, &str>("revoked")
+                .unwrap_or_else(|err| pgrx::error!("reading revoked identity scope: {}", err))
+        })
+        .unwrap_or(0)
+        > 0;
+    let mut scopes = if identity_revoked {
+        Vec::new()
+    } else {
+        vec![identity_scope]
+    };
+    for row in &rows {
+        let scope_id = row
+            .get_by_name::<String, &str>("scope_id")
+            .unwrap_or_else(|err| pgrx::error!("reading authoritative client scope: {}", err))
+            .unwrap_or_else(|| pgrx::error!("authoritative client scope is missing"));
+        scopes.push(scope_id);
+    }
+    let granted = snapshot
+        .select(
+            "SELECT scope_id FROM sync_user_scopes
+             WHERE user_id = $1 AND assigned
+             ORDER BY scope_id",
+            &[user_id.into()],
+        )
+        .unwrap_or_else(|err| pgrx::error!("loading granted user scopes: {}", err));
+    for row in &granted {
+        let scope_id = row
+            .get_by_name::<String, &str>("scope_id")
+            .unwrap_or_else(|err| pgrx::error!("reading granted user scope: {}", err))
+            .unwrap_or_else(|| pgrx::error!("granted user scope is missing"));
+        if !scopes.iter().any(|existing| existing == &scope_id) {
+            scopes.push(scope_id);
+        }
+    }
+    for scope_id in crate::portable_seed::load_assigned_scopes_snapshot(client, snapshot, user_id) {
         if !scopes.contains(&scope_id) {
             scopes.push(scope_id);
         }

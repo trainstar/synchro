@@ -203,6 +203,12 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
                 return rebuild_restart_response(&request.scope);
             }
             let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
+            let snapshot_scopes =
+                crate::client::load_authoritative_scopes_snapshot(client, &snapshot, p_user_id);
+            if !snapshot_scopes.contains(&request.scope) {
+                snapshot.release();
+                return rebuild_restart_response(&request.scope);
+            }
             let boundary =
                 match crate::stream_position::load_materialized_boundary_snapshot(&snapshot) {
                     Ok(boundary) => boundary,
@@ -260,6 +266,12 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
             return invalid_request_response();
         }
         let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
+        let snapshot_scopes =
+            crate::client::load_authoritative_scopes_snapshot(client, &snapshot, p_user_id);
+        if !snapshot_scopes.contains(&request.scope) {
+            snapshot.release();
+            return invalid_request_response();
+        }
         if crate::pull::client_has_pending_fence_snapshot(&snapshot, p_user_id, &request.client_id)
         {
             snapshot.release();
@@ -1120,7 +1132,7 @@ fn store_page(
 }
 
 fn snapshot_required_text(
-    row: &crate::read_snapshot::SnapshotRow<'_>,
+    row: &crate::read_snapshot::SnapshotRow<'_, '_>,
     name: &str,
 ) -> Result<String, String> {
     row.get_by_name::<String, &str>(name)
@@ -1130,7 +1142,7 @@ fn snapshot_required_text(
 }
 
 fn snapshot_required_positive_i64(
-    row: &crate::read_snapshot::SnapshotRow<'_>,
+    row: &crate::read_snapshot::SnapshotRow<'_, '_>,
     name: &str,
 ) -> Result<i64, String> {
     row.get_by_name::<i64, &str>(name)

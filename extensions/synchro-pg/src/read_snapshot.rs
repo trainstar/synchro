@@ -2,7 +2,7 @@ use std::ffi::CString;
 use std::marker::PhantomData;
 use std::os::raw::c_char;
 
-use pgrx::datum::{DatumWithOid, FromDatum, IntoDatum};
+use pgrx::datum::{DatumWithOid, FromDatum};
 use pgrx::pg_sys;
 use pgrx::spi::{Spi, SpiError, SpiResult};
 
@@ -10,14 +10,14 @@ use pgrx::spi::{Spi, SpiError, SpiResult};
 /// a READ COMMITTED function, even after row locks or prior writes assigned a
 /// transaction ID. Releasing or dropping the guard always pops and unregisters
 /// the snapshot.
-pub(crate) struct PinnedReadSnapshot<'conn> {
+pub(crate) struct PinnedReadSnapshot<'a> {
     snapshot: pg_sys::Snapshot,
     active: bool,
-    _marker: PhantomData<&'conn ()>,
+    _marker: PhantomData<&'a ()>,
 }
 
-impl<'conn> PinnedReadSnapshot<'conn> {
-    pub(crate) fn capture(_client: &'conn pgrx::spi::SpiClient<'conn>) -> Self {
+impl<'a> PinnedReadSnapshot<'a> {
+    pub(crate) fn capture<'conn>(_client: &'a pgrx::spi::SpiClient<'conn>) -> Self {
         unsafe {
             let snapshot = pg_sys::RegisterSnapshot(pg_sys::GetTransactionSnapshot());
             pg_sys::PushActiveSnapshot(snapshot);
@@ -29,11 +29,14 @@ impl<'conn> PinnedReadSnapshot<'conn> {
         }
     }
 
-    pub(crate) fn select<'mcx>(
-        &self,
+    pub(crate) fn select<'s, 'mcx>(
+        &'s self,
         query: &str,
         args: &[DatumWithOid<'mcx>],
-    ) -> SpiResult<SnapshotTable> {
+    ) -> SpiResult<SnapshotTable<'s>> {
+        if !self.active {
+            return Err(SpiError::InvalidPosition);
+        }
         let cmd = CString::new(query).map_err(|_| SpiError::InvalidPosition)?;
         let mut argtypes = Vec::with_capacity(args.len());
         let mut datums = Vec::with_capacity(args.len());
@@ -62,7 +65,7 @@ impl<'conn> PinnedReadSnapshot<'conn> {
                     args.len() as i32,
                     argtypes.as_mut_ptr(),
                     datums.as_mut_ptr(),
-                    nulls.as_ptr(),
+                    nulls.as_mut_ptr(),
                     true,
                     0,
                 )
@@ -79,7 +82,11 @@ impl<'conn> PinnedReadSnapshot<'conn> {
             };
             (table, count)
         };
-        Ok(SnapshotTable { tuptable, len })
+        Ok(SnapshotTable {
+            tuptable,
+            len,
+            _snapshot: PhantomData,
+        })
     }
 
     pub(crate) fn release(mut self) {
@@ -103,17 +110,70 @@ impl Drop for PinnedReadSnapshot<'_> {
     }
 }
 
-pub(crate) struct SnapshotTable {
-    tuptable: *mut pg_sys::SPITupleTable,
-    len: usize,
+/// Owned Rust types that can be safely decoded from a PostgreSQL SPI datum
+/// after verifying the exact column OID. Borrowed types are excluded by design
+/// so decoded values cannot retain pointers into `SPITupleTable`.
+pub(crate) trait SnapshotOwnedValue: FromDatum + 'static {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool;
 }
 
-impl SnapshotTable {
+impl SnapshotOwnedValue for String {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        matches!(
+            oid,
+            pg_sys::TEXTOID | pg_sys::VARCHAROID | pg_sys::BPCHAROID | pg_sys::NAMEOID
+        )
+    }
+}
+
+impl SnapshotOwnedValue for bool {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        oid == pg_sys::BOOLOID
+    }
+}
+
+impl SnapshotOwnedValue for i16 {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        oid == pg_sys::INT2OID
+    }
+}
+
+impl SnapshotOwnedValue for i32 {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        oid == pg_sys::INT4OID
+    }
+}
+
+impl SnapshotOwnedValue for i64 {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        oid == pg_sys::INT8OID
+    }
+}
+
+impl SnapshotOwnedValue for Vec<u8> {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        oid == pg_sys::BYTEAOID
+    }
+}
+
+impl SnapshotOwnedValue for pgrx::JsonB {
+    fn is_compatible_oid(oid: pg_sys::Oid) -> bool {
+        oid == pg_sys::JSONBOID
+    }
+}
+
+pub(crate) struct SnapshotTable<'s> {
+    tuptable: *mut pg_sys::SPITupleTable,
+    len: usize,
+    _snapshot: PhantomData<&'s ()>,
+}
+
+impl<'s> SnapshotTable<'s> {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn first(&self) -> Option<SnapshotRow<'_>> {
+    pub(crate) fn first(&self) -> Option<SnapshotRow<'_, 's>> {
         if self.len == 0 || self.tuptable.is_null() {
             None
         } else {
@@ -124,7 +184,7 @@ impl SnapshotTable {
         }
     }
 
-    pub(crate) fn iter(&self) -> SnapshotTableIter<'_> {
+    pub(crate) fn iter(&self) -> SnapshotTableIter<'_, 's> {
         SnapshotTableIter {
             table: self,
             index: 0,
@@ -132,7 +192,7 @@ impl SnapshotTable {
     }
 }
 
-impl Drop for SnapshotTable {
+impl Drop for SnapshotTable<'_> {
     fn drop(&mut self) {
         if !self.tuptable.is_null() {
             unsafe {
@@ -143,13 +203,13 @@ impl Drop for SnapshotTable {
     }
 }
 
-pub(crate) struct SnapshotTableIter<'a> {
-    table: &'a SnapshotTable,
+pub(crate) struct SnapshotTableIter<'a, 's> {
+    table: &'a SnapshotTable<'s>,
     index: usize,
 }
 
-impl<'a> Iterator for SnapshotTableIter<'a> {
-    type Item = SnapshotRow<'a>;
+impl<'a, 's> Iterator for SnapshotTableIter<'a, 's> {
+    type Item = SnapshotRow<'a, 's>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.index >= self.table.len || self.table.tuptable.is_null() {
@@ -164,22 +224,22 @@ impl<'a> Iterator for SnapshotTableIter<'a> {
     }
 }
 
-impl<'a> IntoIterator for &'a SnapshotTable {
-    type Item = SnapshotRow<'a>;
-    type IntoIter = SnapshotTableIter<'a>;
+impl<'a, 's> IntoIterator for &'a SnapshotTable<'s> {
+    type Item = SnapshotRow<'a, 's>;
+    type IntoIter = SnapshotTableIter<'a, 's>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-pub(crate) struct SnapshotRow<'a> {
-    table: &'a SnapshotTable,
+pub(crate) struct SnapshotRow<'a, 's> {
+    table: &'a SnapshotTable<'s>,
     index: usize,
 }
 
-impl SnapshotRow<'_> {
-    pub(crate) fn get_by_name<T: IntoDatum + FromDatum, S: AsRef<str>>(
+impl SnapshotRow<'_, '_> {
+    pub(crate) fn get_by_name<T: SnapshotOwnedValue, S: AsRef<str>>(
         &self,
         name: S,
     ) -> SpiResult<Option<T>> {
@@ -194,6 +254,9 @@ impl SnapshotRow<'_> {
                 return Err(SpiError::InvalidPosition);
             }
             let type_oid = pg_sys::SPI_gettypeid(tupdesc, fnumber);
+            if !T::is_compatible_oid(type_oid) {
+                return Err(SpiError::InvalidPosition);
+            }
             let heap_tuple = *(*self.table.tuptable).vals.add(self.index);
             let mut is_null = false;
             let datum = pg_sys::SPI_getbinval(heap_tuple, tupdesc, fnumber, &mut is_null);

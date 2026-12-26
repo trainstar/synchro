@@ -12,12 +12,12 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  CREATE TABLE IF NOT EXISTS sync_runtime_state (
      singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
      stream_generation TEXT NOT NULL,
-@@ -2647,7 +2651,7 @@
+@@ -2652,7 +2656,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2086
-+-- synchro-pg/src/lib.rs:2090
+--- synchro-pg/src/lib.rs:2092
++-- synchro-pg/src/lib.rs:2096
  -- finalize
  
  DO $roles$

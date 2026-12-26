@@ -2763,66 +2763,80 @@ fn validate_relation_privileges(
     Ok(())
 }
 
+/// Shared RLS policy composition predicate evaluated against one relation OID.
+/// Requires row security enabled, table not owned by synchro_owner, exactly one
+/// permissive ALL policy scoped exclusively to synchro_owner with non-null USING
+/// and WITH CHECK, and no other permissive policy applicable to PUBLIC or any
+/// role whose privileges synchro_owner inherits, except explicit shared-read
+/// SELECT policies scoped exclusively to synchro_owner with a non-null USING
+/// expression.
+fn relation_rls_valid_predicate(relation_oid_expr: &str) -> String {
+    format!(
+        "relation_policy.relrowsecurity
+         AND relation_policy.relowner <> owner_role.oid
+         AND (
+             SELECT count(*)
+             FROM pg_catalog.pg_policy policy
+             WHERE policy.polrelid = {relation_oid_expr}
+               AND policy.polpermissive
+               AND policy.polcmd = '*'
+               AND cardinality(policy.polroles) = 1
+               AND policy.polroles[1] = owner_role.oid
+               AND policy.polqual IS NOT NULL
+               AND policy.polwithcheck IS NOT NULL
+         ) = 1
+         AND NOT EXISTS (
+             SELECT 1
+             FROM pg_catalog.pg_policy policy
+             WHERE policy.polrelid = {relation_oid_expr}
+               AND policy.polpermissive
+               AND (
+                   0 = ANY(policy.polroles)
+                   OR EXISTS (
+                       SELECT 1
+                       FROM unnest(policy.polroles) AS pol_role(role_oid)
+                       WHERE pol_role.role_oid = 0
+                          OR pg_catalog.pg_has_role(owner_role.oid, pol_role.role_oid, 'USAGE')
+                   )
+               )
+               AND NOT (
+                   policy.polcmd = '*'
+                   AND cardinality(policy.polroles) = 1
+                   AND policy.polroles[1] = owner_role.oid
+                   AND policy.polqual IS NOT NULL
+                   AND policy.polwithcheck IS NOT NULL
+               )
+               AND NOT (
+                   policy.polcmd = 'r'
+                   AND cardinality(policy.polroles) = 1
+                   AND policy.polroles[1] = owner_role.oid
+                   AND policy.polqual IS NOT NULL
+               )
+         )"
+    )
+}
+
 fn validate_relation_rls(client: &SpiClient<'_>, relation_oid: u32) -> Result<(), spi::Error> {
+    let predicate = relation_rls_valid_predicate("$1::oid");
+    let query = format!(
+        "WITH owner_role AS (
+             SELECT oid
+             FROM pg_catalog.pg_roles
+             WHERE rolname = 'synchro_owner'
+         ), relation_policy AS (
+             SELECT relation.relrowsecurity, relation.relowner
+             FROM pg_catalog.pg_class relation
+             WHERE relation.oid = $1::oid
+         )
+         SELECT EXISTS (
+             SELECT 1
+             FROM relation_policy
+             CROSS JOIN owner_role
+             WHERE {predicate}
+         ) AS valid"
+    );
     let valid: bool = client
-        .select(
-            "WITH owner_role AS (
-                 SELECT oid
-                 FROM pg_catalog.pg_roles
-                 WHERE rolname = 'synchro_owner'
-             ), relation_policy AS (
-                 SELECT relation.relrowsecurity, relation.relowner
-                 FROM pg_catalog.pg_class relation
-                 WHERE relation.oid = $1::oid
-             )
-             SELECT EXISTS (
-                 SELECT 1
-                 FROM relation_policy
-                 CROSS JOIN owner_role
-                 WHERE relation_policy.relrowsecurity
-                   AND relation_policy.relowner <> owner_role.oid
-                   AND (
-                       SELECT count(*)
-                       FROM pg_catalog.pg_policy policy
-                       WHERE policy.polrelid = $1::oid
-                         AND policy.polpermissive
-                         AND policy.polcmd = '*'
-                         AND cardinality(policy.polroles) = 1
-                         AND policy.polroles[1] = owner_role.oid
-                         AND policy.polqual IS NOT NULL
-                         AND policy.polwithcheck IS NOT NULL
-                   ) = 1
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM pg_catalog.pg_policy policy
-                       WHERE policy.polrelid = $1::oid
-                         AND policy.polpermissive
-                         AND 0 = ANY(policy.polroles)
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM pg_catalog.pg_policy policy
-                       WHERE policy.polrelid = $1::oid
-                         AND policy.polpermissive
-                         AND policy.polcmd IN ('*', 'a', 'w', 'd')
-                         AND EXISTS (
-                             SELECT 1
-                             FROM unnest(policy.polroles) AS pol_role(role_oid)
-                             WHERE pol_role.role_oid = 0
-                                OR pg_catalog.pg_has_role(owner_role.oid, pol_role.role_oid, 'MEMBER')
-                         )
-                         AND NOT (
-                             policy.polcmd = '*'
-                             AND cardinality(policy.polroles) = 1
-                             AND policy.polroles[1] = owner_role.oid
-                             AND policy.polqual IS NOT NULL
-                             AND policy.polwithcheck IS NOT NULL
-                         )
-                   )
-             ) AS valid",
-            None,
-            &[i64::from(relation_oid).into()],
-        )?
+        .select(&query, None, &[i64::from(relation_oid).into()])?
         .first()
         .get_by_name("valid")?
         .unwrap_or(false);
@@ -4886,7 +4900,8 @@ fn load_catalog_for_registrations(
         relation_privileges.insert(relation_oid, valid);
     }
 
-    let rls_rows = client.select(
+    let rls_predicate = relation_rls_valid_predicate("relation_policy.physical_relation_oid");
+    let rls_query = format!(
         "WITH owner_role AS (
              SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'synchro_owner'
          ), relation_policy AS (
@@ -4902,48 +4917,12 @@ fn load_catalog_for_registrations(
                 EXISTS (
                     SELECT 1
                     FROM owner_role
-                    WHERE relation_policy.relrowsecurity
-                      AND relation_policy.relowner <> owner_role.oid
-                      AND (
-                          SELECT count(*)
-                          FROM pg_catalog.pg_policy policy
-                          WHERE policy.polrelid = relation_policy.physical_relation_oid
-                            AND policy.polpermissive
-                            AND policy.polcmd = '*'
-                            AND cardinality(policy.polroles) = 1
-                            AND policy.polroles[1] = owner_role.oid
-                            AND policy.polqual IS NOT NULL
-                            AND policy.polwithcheck IS NOT NULL
-                      ) = 1
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM pg_catalog.pg_policy policy
-                          WHERE policy.polrelid = relation_policy.physical_relation_oid
-                            AND policy.polpermissive
-                            AND 0 = ANY(policy.polroles)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM pg_catalog.pg_policy policy
-                          WHERE policy.polrelid = relation_policy.physical_relation_oid
-                            AND policy.polpermissive
-                            AND policy.polcmd IN ('*', 'a', 'w', 'd')
-                            AND EXISTS (
-                                SELECT 1
-                                FROM unnest(policy.polroles) AS pol_role(role_oid)
-                                WHERE pol_role.role_oid = 0
-                                   OR pg_catalog.pg_has_role(owner_role.oid, pol_role.role_oid, 'MEMBER')
-                            )
-                            AND NOT (
-                                policy.polcmd = '*'
-                                AND cardinality(policy.polroles) = 1
-                                AND policy.polroles[1] = owner_role.oid
-                                AND policy.polqual IS NOT NULL
-                                AND policy.polwithcheck IS NOT NULL
-                            )
-                      )
+                    WHERE {rls_predicate}
                 ) AS valid
-         FROM relation_policy",
+         FROM relation_policy"
+    );
+    let rls_rows = client.select(
+        &rls_query,
         None,
         &[generation.into(), relation_oids.clone().into()],
     )?;

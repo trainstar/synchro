@@ -111,6 +111,8 @@ struct ExportScopeState {
     scope: ExportScope,
     cardinality: i64,
     checksum: ChecksumObject,
+    #[serde(default)]
+    indexed_identities: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +478,56 @@ pub(crate) fn load_assigned_scopes(client: &SpiClient<'_>, user_id: &str) -> Vec
     evaluate().unwrap_or_else(|error| pgrx::error!("evaluating assignment function: {}", error))
 }
 
+pub(crate) fn load_assigned_scopes_snapshot(
+    client: &SpiClient<'_>,
+    snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+    user_id: &str,
+) -> Vec<String> {
+    let evaluate = || -> Result<Vec<String>, pgrx::spi::Error> {
+        let Some(registration) = load_assignment_registration(client)? else {
+            return Ok(Vec::new());
+        };
+        if !assignment_definition_is_current(client, &registration)? {
+            pgrx::error!("registered assignment function definition has drifted");
+        }
+        let maximum = registration.max_scopes.map(|bound| {
+            usize::try_from(bound)
+                .unwrap_or_else(|_| pgrx::error!("registered assignment function bound is invalid"))
+        });
+        let query = format!(
+            "SELECT assigned.scope_id::text AS scope_id
+             FROM (
+                 SELECT DISTINCT result.scope_id
+                 FROM {}($1::text) AS result(scope_id)
+             ) AS assigned
+             LIMIT $2",
+            crate::bucketing::qualified_function_name(&registration.function),
+        );
+        let rows = crate::bucketing::evaluate_as_function_owner(&registration.function, || {
+            snapshot.select(
+                &query,
+                &[
+                    user_id.into(),
+                    registration.max_scopes.map(|bound| bound + 1).into(),
+                ],
+            )
+        })?;
+        let mut scopes = Vec::new();
+        for row in &rows {
+            if maximum == Some(scopes.len()) {
+                pgrx::error!("assignment function exceeded its registered scope bound");
+            }
+            let scope_id = row
+                .get_by_name::<String, &str>("scope_id")?
+                .unwrap_or_else(|| pgrx::error!("assignment function returned a null scope"));
+            validate_shared_scope_id(&scope_id);
+            scopes.push(scope_id);
+        }
+        Ok(scopes)
+    };
+    evaluate().unwrap_or_else(|error| pgrx::error!("evaluating assignment function: {}", error))
+}
+
 #[pg_extern]
 fn synchro_unregister_shared_scope(p_scope_id: &str) {
     validate_shared_scope_id(p_scope_id);
@@ -654,7 +706,13 @@ fn synchro_portable_seed_manifest(p_page_limit: default!(i32, "1000")) -> pgrx::
                 continuation: continuation.clone(),
                 page_token: page_token.clone(),
             });
-            state_scopes.push((scope.clone(), rows.len() as i64, *checksum));
+            let indexed_identities = scope_has_indexed_identities(client, &scope.id);
+            state_scopes.push((
+                scope.clone(),
+                rows.len() as i64,
+                *checksum,
+                indexed_identities,
+            ));
         }
 
         let response = PortableSeedManifest {
@@ -821,77 +879,77 @@ fn synchro_portable_seed_scope(
             );
         }
 
-        let (page_rows, has_more, next_ordinal, next_last_identity) =
-            if scope_has_indexed_identities(client, p_scope_id)
-                && (start == 0 || page_payload.last_row_identity.is_some())
-            {
-                let after_identity = match page_payload.last_row_identity.as_deref() {
-                    Some(hex_str) => match decode_lower_hex_bytes(hex_str) {
-                        Ok(bytes) => Some(bytes),
-                        Err(error) => {
-                            return protocol_error_response(
-                                ProtocolErrorCode::InvalidRequest,
-                                error,
-                                false,
-                            )
-                        }
-                    },
-                    None => None,
-                };
-                let mut fetched = load_seed_page_keyset(
-                    client,
-                    &scope_state.scope,
-                    &boundary,
-                    &registry,
-                    &state.schema_hash,
-                    after_identity.as_deref(),
-                    limit + 1,
-                )
-                .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
-                let has_more = fetched.len() > limit as usize;
-                fetched.truncate(limit as usize);
-                let next_ordinal = start
-                    .checked_add(fetched.len() as u64)
-                    .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"));
-                if next_ordinal > expected_cardinality
-                    || (!has_more && next_ordinal != expected_cardinality)
-                {
-                    pgrx::error!("portable seed scope changed inside its export transaction");
-                }
-                let last_identity = fetched
-                    .last()
-                    .map(|row| encode_lower_hex_bytes(row.row_identity.as_bytes()));
-                (fetched, has_more, next_ordinal, last_identity)
-            } else {
-                let rows = load_seed_rows(
-                    client,
-                    &scope_state.scope,
-                    &boundary,
-                    &registry,
-                    &state.schema_hash,
-                )
-                .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
-                let checksum = compute_scope_checksum(&state.schema_hash, p_scope_id, &rows)
-                    .unwrap_or_else(|error| {
-                        pgrx::error!("verifying portable seed page scope: {error}")
-                    });
-                if rows.len() as i64 != scope_state.cardinality
-                    || checksum.digest() != scope_state.checksum.digest()
-                {
-                    pgrx::error!("portable seed scope changed inside its export transaction");
-                }
-                let start_index = start as usize;
-                let end_index = start_index
-                    .checked_add(limit as usize)
-                    .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"))
-                    .min(rows.len());
-                let has_more = end_index < rows.len();
-                let slice = rows[start_index..end_index].to_vec();
-                let last_identity = slice
-                    .last()
-                    .map(|row| encode_lower_hex_bytes(row.row_identity.as_bytes()));
-                (slice, has_more, end_index as u64, last_identity)
+        let (page_rows, has_more, next_ordinal, next_last_identity) = if scope_state
+            .indexed_identities
+            && (start == 0 || page_payload.last_row_identity.is_some())
+        {
+            let after_identity = match page_payload.last_row_identity.as_deref() {
+                Some(hex_str) => match decode_lower_hex_bytes(hex_str) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        return protocol_error_response(
+                            ProtocolErrorCode::InvalidRequest,
+                            error,
+                            false,
+                        )
+                    }
+                },
+                None => None,
             };
+            let mut fetched = load_seed_page_keyset(
+                client,
+                &scope_state.scope,
+                &boundary,
+                &registry,
+                &state.schema_hash,
+                after_identity.as_deref(),
+                limit + 1,
+            )
+            .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
+            let has_more = fetched.len() > limit as usize;
+            fetched.truncate(limit as usize);
+            let next_ordinal = start
+                .checked_add(fetched.len() as u64)
+                .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"));
+            if next_ordinal > expected_cardinality
+                || (!has_more && next_ordinal != expected_cardinality)
+            {
+                pgrx::error!("portable seed scope changed inside its export transaction");
+            }
+            let last_identity = fetched
+                .last()
+                .map(|row| encode_lower_hex_bytes(row.row_identity.as_bytes()));
+            (fetched, has_more, next_ordinal, last_identity)
+        } else {
+            let rows = load_seed_rows(
+                client,
+                &scope_state.scope,
+                &boundary,
+                &registry,
+                &state.schema_hash,
+            )
+            .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
+            let checksum = compute_scope_checksum(&state.schema_hash, p_scope_id, &rows)
+                .unwrap_or_else(|error| {
+                    pgrx::error!("verifying portable seed page scope: {error}")
+                });
+            if rows.len() as i64 != scope_state.cardinality
+                || checksum.digest() != scope_state.checksum.digest()
+            {
+                pgrx::error!("portable seed scope changed inside its export transaction");
+            }
+            let start_index = start as usize;
+            let end_index = start_index
+                .checked_add(limit as usize)
+                .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"))
+                .min(rows.len());
+            let has_more = end_index < rows.len();
+            let slice = rows[start_index..end_index].to_vec();
+            let last_identity = slice
+                .last()
+                .map(|row| encode_lower_hex_bytes(row.row_identity.as_bytes()));
+            (slice, has_more, end_index as u64, last_identity)
+        };
         let records = page_rows.iter().map(seed_record).collect::<Vec<_>>();
         let page_token = if has_more {
             let page_key = load_seed_key(client, "seed_page", None)
@@ -1146,6 +1204,7 @@ fn load_seed_page_keyset(
                     edge.record_id,
                     edge.checksum AS edge_checksum,
                     edge.row_version::text AS edge_row_version,
+                    edge.row_identity AS indexed_row_identity,
                     captured.relation_id::text AS captured_relation_id,
                     captured.row_data,
                     captured.row_version::text AS captured_row_version,
@@ -1165,6 +1224,7 @@ fn load_seed_page_keyset(
              LEFT JOIN sync_stream_resets source_reset
                ON source_reset.reset_id = captured.source_reset_id
              WHERE edge.bucket_id = $1
+               AND edge.row_identity IS NOT NULL
                AND edge.row_identity > $2
              ORDER BY edge.row_identity
              LIMIT $3",
@@ -1181,6 +1241,7 @@ fn load_seed_page_keyset(
                     edge.record_id,
                     edge.checksum AS edge_checksum,
                     edge.row_version::text AS edge_row_version,
+                    edge.row_identity AS indexed_row_identity,
                     captured.relation_id::text AS captured_relation_id,
                     captured.row_data,
                     captured.row_version::text AS captured_row_version,
@@ -1200,6 +1261,7 @@ fn load_seed_page_keyset(
              LEFT JOIN sync_stream_resets source_reset
                ON source_reset.reset_id = captured.source_reset_id
              WHERE edge.bucket_id = $1
+               AND edge.row_identity IS NOT NULL
              ORDER BY edge.row_identity
              LIMIT $2",
             None,
@@ -1207,7 +1269,15 @@ fn load_seed_page_keyset(
         ),
     }
     .map_err(|error| format!("reading portable scope page projections: {error}"))?;
-    decode_seed_rows(rows, scope, boundary, registry, schema_hash, false)
+    decode_seed_rows(
+        rows,
+        scope,
+        boundary,
+        registry,
+        schema_hash,
+        false,
+        Some(after_identity),
+    )
 }
 
 fn load_seed_rows(
@@ -1247,7 +1317,7 @@ fn load_seed_rows(
             &[scope.id.as_str().into()],
         )
         .map_err(|error| format!("reading portable scope projections: {error}"))?;
-    decode_seed_rows(rows, scope, boundary, registry, schema_hash, true)
+    decode_seed_rows(rows, scope, boundary, registry, schema_hash, true, None)
 }
 
 fn decode_seed_rows(
@@ -1257,11 +1327,14 @@ fn decode_seed_rows(
     registry: &[TableRegistration],
     schema_hash: &str,
     sort_by_identity: bool,
+    verify_indexed_order: Option<Option<&[u8]>>,
 ) -> Result<Vec<SeedRow>, String> {
     let expected_schema_hash = SchemaHash::from_lower_hex(schema_hash)
         .map_err(|error| format!("portable seed schema hash is invalid: {error}"))?;
     let mut result = Vec::with_capacity(rows.len());
     let mut identities = HashSet::with_capacity(rows.len());
+    let mut prev_identity: Option<Vec<u8>> =
+        verify_indexed_order.flatten().map(|bytes| bytes.to_vec());
     for row in rows {
         let relation_id = required_text(&row, "edge_relation_id", "")?;
         let captured_relation_id = required_text(&row, "captured_relation_id", "")?;
@@ -1367,6 +1440,15 @@ fn decode_seed_rows(
         if deleted {
             return Err("portable scope edge references a tombstone".to_string());
         }
+        let stored_identity = if verify_indexed_order.is_some() {
+            Some(
+                row.get_by_name::<Vec<u8>, &str>("indexed_row_identity")
+                    .map_err(|error| format!("reading portable indexed row identity: {error}"))?
+                    .ok_or_else(|| "portable indexed row identity is missing".to_string())?,
+            )
+        } else {
+            None
+        };
         let row = row
             .get_by_name::<pgrx::JsonB, &str>("row_data")
             .map_err(|error| format!("reading portable captured row: {error}"))?
@@ -1387,6 +1469,19 @@ fn decode_seed_rows(
                 .map_err(|error| format!("encoding portable primary key: {error}"))?,
         )
         .map_err(|error| format!("computing portable row identity: {error}"))?;
+        if let Some(stored_identity) = stored_identity {
+            if stored_identity.as_slice() != row_identity.as_bytes() {
+                return Err(
+                    "portable stored row identity differs from canonical row identity".to_string(),
+                );
+            }
+            if let Some(prev) = prev_identity.as_deref() {
+                if row_identity.as_bytes() <= prev {
+                    return Err("portable keyset page rows are not strictly ascending".to_string());
+                }
+            }
+            prev_identity = Some(row_identity.as_bytes().to_vec());
+        }
         if !identities.insert(row_identity.clone()) {
             return Err("portable scope contains a duplicate logical row identity".to_string());
         }
@@ -1482,11 +1577,11 @@ fn create_export_state(
     client: &SpiClient<'_>,
     state: &ExportState,
     manifest: &PortableSeedManifest,
-    scopes: &[(ExportScope, i64, ChecksumObject)],
+    scopes: &[(ExportScope, i64, ChecksumObject, bool)],
     key: &SeedKey,
 ) -> Result<(), String> {
     let mut scope_states = BTreeMap::new();
-    for (scope, cardinality, checksum) in scopes {
+    for (scope, cardinality, checksum, indexed_identities) in scopes {
         if scope_states
             .insert(
                 scope.id.clone(),
@@ -1494,6 +1589,7 @@ fn create_export_state(
                     scope: scope.clone(),
                     cardinality: *cardinality,
                     checksum: *checksum,
+                    indexed_identities: *indexed_identities,
                 },
             )
             .is_some()

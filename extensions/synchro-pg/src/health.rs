@@ -582,18 +582,49 @@ SELECT
     NOT EXISTS (
         SELECT 1
         FROM synchro.sync_stream_resets reset
+        CROSS JOIN current_database_state database
         LEFT JOIN pg_catalog.pg_replication_slots candidate_slot
-          ON candidate_slot.slot_name::text = reset.candidate_slot_name::text
-        WHERE reset.lifecycle IN ('preparing', 'baseline_staged', 'catching_up')
+          ON candidate_slot.slot_name = reset.candidate_slot_name
+        WHERE reset.lifecycle IN ('baseline_staged', 'catching_up')
           AND reset.candidate_slot_name IS NOT NULL
           AND (
               candidate_slot.slot_name IS NULL
+              OR candidate_slot.slot_type <> 'logical'
+              OR candidate_slot.plugin <> 'pgoutput'
+              OR candidate_slot.database::text <> database.database_name
+              OR candidate_slot.temporary
               OR candidate_slot.invalidation_reason IS NOT NULL
               OR candidate_slot.wal_status IN ('lost', 'unreserved')
               OR candidate_slot.restart_lsn IS NULL
               OR candidate_slot.confirmed_flush_lsn IS NULL
           )
     ) AS candidate_slot_valid,
+    (
+        SELECT max(
+            least(
+                greatest(
+                    pg_catalog.pg_wal_lsn_diff(
+                        pg_catalog.pg_current_wal_lsn(),
+                        candidate_slot.restart_lsn
+                    ),
+                    0::numeric
+                ),
+                9223372036854775807::numeric
+            )::bigint
+        )
+        FROM synchro.sync_stream_resets reset
+        CROSS JOIN current_database_state database
+        JOIN pg_catalog.pg_replication_slots candidate_slot
+          ON candidate_slot.slot_name = reset.candidate_slot_name
+        WHERE reset.lifecycle IN ('preparing', 'baseline_staged', 'catching_up')
+          AND reset.candidate_slot_name IS NOT NULL
+          AND candidate_slot.slot_type = 'logical'
+          AND candidate_slot.plugin = 'pgoutput'
+          AND candidate_slot.database::text = database.database_name
+          AND NOT candidate_slot.temporary
+          AND candidate_slot.restart_lsn IS NOT NULL
+          AND candidate_slot.restart_lsn <= pg_catalog.pg_current_wal_lsn()
+    ) AS candidate_retained_wal_bytes,
     (
         SELECT CASE
             WHEN worker.oldest_unmaterialized_commit_timestamp IS NOT NULL THEN
@@ -731,6 +762,7 @@ struct HealthObservations {
     wal_lag_bytes: Option<i64>,
     wal_lag_seconds: Option<f64>,
     retained_wal_bytes: Option<i64>,
+    candidate_retained_wal_bytes: Option<i64>,
     wal_status: Option<String>,
     safe_wal_size: Option<i64>,
     invalidation_reason: Option<String>,
@@ -840,6 +872,7 @@ struct RawReadiness {
     wal_lag_bytes: Option<i64>,
     wal_lag_seconds: Option<f64>,
     retained_wal_bytes: Option<i64>,
+    candidate_retained_wal_bytes: Option<i64>,
     wal_status: Option<String>,
     safe_wal_size: Option<i64>,
     invalidation_reason: Option<String>,
@@ -938,6 +971,7 @@ fn load_raw_readiness(
         wal_lag_bytes: optional_value(&row, "wal_lag_bytes")?,
         wal_lag_seconds: optional_value(&row, "wal_lag_seconds")?,
         retained_wal_bytes: optional_value(&row, "retained_wal_bytes")?,
+        candidate_retained_wal_bytes: optional_value(&row, "candidate_retained_wal_bytes")?,
         wal_status: optional_value(&row, "wal_status")?,
         safe_wal_size: optional_value(&row, "safe_wal_size")?,
         invalidation_reason: optional_value(&row, "invalidation_reason")?,
@@ -1221,7 +1255,16 @@ pub(crate) fn load_readiness_status_with_configuration(
         );
     }
 
-    status.observations.retained_wal_bytes = raw.retained_wal_bytes.filter(|value| *value >= 0);
+    let max_observed_retained = match (
+        raw.retained_wal_bytes.filter(|value| *value >= 0),
+        raw.candidate_retained_wal_bytes.filter(|value| *value >= 0),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    status.observations.retained_wal_bytes = max_observed_retained;
     status.observations.wal_status = raw.wal_status.clone();
     status.observations.safe_wal_size = raw.safe_wal_size;
     status.observations.invalidation_reason = raw.invalidation_reason.clone();
@@ -1237,6 +1280,11 @@ pub(crate) fn load_readiness_status_with_configuration(
                 || matches!(raw.wal_status.as_deref(), Some("lost" | "unreserved"))
             {
                 HealthCheck::failed("slot_invalidated")
+            } else if raw
+                .candidate_retained_wal_bytes
+                .is_some_and(|bytes| bytes > max_retained_bytes)
+            {
+                HealthCheck::failed("candidate_wal_retention_exceeded")
             } else if !raw.replication_slot_valid {
                 HealthCheck::unknown("wal_retention_unknown")
             } else {

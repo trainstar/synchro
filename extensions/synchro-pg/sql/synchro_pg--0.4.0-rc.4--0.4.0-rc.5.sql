@@ -27,14 +27,14 @@ UPDATE synchro.sync_bucket_edges AS edge
 SET row_identity =
     pg_catalog.convert_to('synchro:v3:row-identity:v1', 'UTF8')
     || pg_catalog.decode('00', 'hex')
-    || pg_catalog.int8send(pg_catalog.octet_length(reg.table_id::text)::bigint)
+    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.table_id::text, 'UTF8'))::bigint)
     || pg_catalog.convert_to(reg.table_id::text, 'UTF8')
-    || pg_catalog.int8send(pg_catalog.octet_length(reg.primary_key_field_id::text)::bigint)
+    || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8'))::bigint)
     || pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8')
     || CASE pk_field.portable_type
         WHEN 'string' THEN
             pg_catalog.decode('0101', 'hex')
-            || pg_catalog.int8send(pg_catalog.octet_length(edge.record_id)::bigint)
+            || pg_catalog.int8send(pg_catalog.octet_length(pg_catalog.convert_to(edge.record_id, 'UTF8'))::bigint)
             || pg_catalog.convert_to(edge.record_id, 'UTF8')
         WHEN 'int' THEN
             pg_catalog.decode('0201', 'hex')
@@ -59,6 +59,29 @@ WHERE gen.state = 'active'
 CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
     ON synchro.sync_bucket_edges (bucket_id, row_identity)
     WHERE row_identity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_missing_identity
+    ON synchro.sync_bucket_edges (bucket_id)
+    WHERE row_identity IS NULL;
+
+DO $single_scope_check$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_bucket_edges edge
+        JOIN synchro.sync_registry_generations gen
+          ON gen.state = 'active'
+        JOIN synchro.sync_registry reg
+          ON reg.registry_generation = gen.generation
+         AND reg.relation_id = edge.relation_id
+         AND reg.registration_kind = 'synced'
+         AND reg.composition_class = 'single_scope'
+        GROUP BY edge.relation_id, edge.record_id
+        HAVING count(DISTINCT edge.bucket_id) > 1
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: single_scope relation has persisted multi-scope edges';
+    END IF;
+END
+$single_scope_check$;
 
 CREATE INDEX IF NOT EXISTS idx_sync_rebuild_scope_boundary
     ON synchro.sync_rebuild_sessions (scope_id, stream_generation, boundary_commit_lsn, expires_at);
@@ -78,9 +101,12 @@ CREATE TABLE IF NOT EXISTS synchro.sync_slot_operations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
-    ON synchro.sync_slot_operations (slot_name, operation_kind, created_at)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON synchro.sync_slot_operations (slot_name, operation_kind, stream_generation)
     WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_terminal
+    ON synchro.sync_slot_operations (completed_at)
+    WHERE state IN ('completed', 'reconciled', 'failed');
 ALTER TABLE synchro.sync_slot_operations OWNER TO synchro_owner;
 REVOKE ALL ON TABLE synchro.sync_slot_operations FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_slot_operations TO synchro_worker;
@@ -369,6 +395,22 @@ WHERE field.registry_generation = reg.registry_generation
   AND attr.attname = field.physical_column
   AND field.physical_type_oid IS NULL;
 
+DO $physical_type_check$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_registry_fields field
+        JOIN synchro.sync_registry_generations gen
+          ON gen.generation = field.registry_generation
+         AND gen.state IN ('active', 'pending')
+        WHERE field.physical_type_oid IS NULL
+           OR (field.portable_type = 'datetime' AND field.physical_type_oid NOT IN (1114, 1184))
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: active or pending registry field is missing valid physical type metadata';
+    END IF;
+END
+$physical_type_check$;
+
 CREATE TABLE IF NOT EXISTS synchro.sync_integrity_faults (
     fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     fault_class TEXT NOT NULL,
@@ -391,6 +433,53 @@ DECLARE
     prior_path text := pg_catalog.current_setting('search_path');
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, synchro, pg_temp', true);
+
+    -- Verify every registered membership, impact, and assignment function still
+    -- matches its rc.4 definition fingerprint before migrating to the v1
+    -- metadata-inclusive fingerprint so pre-existing drift cannot be silently
+    -- rebaselined by an extension upgrade.
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_registry reg
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = reg.membership_function_oid
+        WHERE reg.membership_function_oid IS NOT NULL
+          AND reg.membership_function_fingerprint IS NOT NULL
+          AND (
+              p.oid IS NULL
+              OR reg.membership_function_fingerprint IS DISTINCT FROM pg_catalog.sha256(
+                  pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+              )
+          )
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: registered membership function has drifted from its rc.4 fingerprint';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_membership_dependencies dep
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = dep.impact_function_oid
+        WHERE p.oid IS NULL
+           OR dep.impact_function_fingerprint IS DISTINCT FROM pg_catalog.sha256(
+               pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+           )
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: registered impact function has drifted from its rc.4 fingerprint';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM synchro.sync_assignment_function assign_fn
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = assign_fn.function_oid
+        WHERE p.oid IS NULL
+           OR assign_fn.definition_sha256 IS DISTINCT FROM pg_catalog.encode(
+               pg_catalog.sha256(
+                   pg_catalog.convert_to(pg_catalog.pg_get_functiondef(p.oid), 'UTF8')
+               ),
+               'hex'
+           )
+    ) THEN
+        RAISE EXCEPTION 'cannot upgrade synchro_pg: registered assignment function has drifted from its rc.4 fingerprint';
+    END IF;
 
     UPDATE synchro.sync_registry reg
     SET membership_function_fingerprint = pg_catalog.sha256(

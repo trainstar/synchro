@@ -779,6 +779,9 @@ CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_bucket ON sync_bucket_edges (bu
 CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
     ON sync_bucket_edges (bucket_id, row_identity)
     WHERE row_identity IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_missing_identity
+    ON sync_bucket_edges (bucket_id)
+    WHERE row_identity IS NULL;
 
 CREATE TABLE IF NOT EXISTS sync_scope_digest_cache (
     scope_id TEXT PRIMARY KEY,
@@ -2046,9 +2049,12 @@ CREATE TABLE IF NOT EXISTS sync_slot_operations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
-    ON sync_slot_operations (slot_name, operation_kind, created_at)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_slot_operations_pending
+    ON sync_slot_operations (slot_name, operation_kind, stream_generation)
     WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_sync_slot_operations_terminal
+    ON sync_slot_operations (completed_at)
+    WHERE state IN ('completed', 'reconciled', 'failed');
 
 CREATE TABLE IF NOT EXISTS sync_integrity_faults (
     fault_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

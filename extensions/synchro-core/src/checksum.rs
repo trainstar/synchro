@@ -2085,8 +2085,99 @@ mod tests {
             .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)
             .is_err());
 
-        // Rejects cardinality mismatch
+        // Rejects cardinality mismatch (underfeed and overfeed)
         let under_writer = ScopeDigestWriter::new(schema_hash, scope_id, 1).unwrap();
         assert!(under_writer.finish().is_err());
+
+        let mut over_writer = ScopeDigestWriter::new(schema_hash, scope_id, 1).unwrap();
+        over_writer
+            .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)
+            .unwrap();
+        assert!(over_writer
+            .push(sorted[1].row_identity.as_bytes(), sorted[1].row_digest)
+            .is_err());
+
+        // Empty scope matches batch scope_digest
+        let empty_batch = scope_digest(schema_hash, "empty:scope", &[]).unwrap();
+        let empty_writer = ScopeDigestWriter::new(schema_hash, "empty:scope", 0).unwrap();
+        assert_eq!(empty_writer.finish().unwrap(), empty_batch);
+
+        // Mixed primary key types (string with non-ASCII + long value, int32 min/max/neg, int64 min/max/neg)
+        let str_table = CanonicalTable::new(
+            "t_str",
+            "id",
+            vec![CanonicalField::new(
+                "id",
+                FieldSpec::new(PortableType::String, false, None, None).unwrap(),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let int_table = CanonicalTable::new(
+            "t_int",
+            "id",
+            vec![CanonicalField::new(
+                "id",
+                FieldSpec::new(PortableType::Int, false, None, None).unwrap(),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let int64_table = CanonicalTable::new(
+            "t_i64",
+            "id",
+            vec![CanonicalField::new(
+                "id",
+                FieldSpec::new(PortableType::Int64, false, None, None).unwrap(),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let long_id = format!("\"{}\"", "x".repeat(512));
+        let mut mixed_entries = vec![
+            ScopeDigestEntry::new(
+                row_identity(&str_table, "\"héllo-世界-🚀\"").unwrap(),
+                Sha256Digest::from_bytes([0x01; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&str_table, &long_id).unwrap(),
+                Sha256Digest::from_bytes([0x02; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int_table, "-2147483648").unwrap(),
+                Sha256Digest::from_bytes([0x03; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int_table, "-1").unwrap(),
+                Sha256Digest::from_bytes([0x04; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int_table, "2147483647").unwrap(),
+                Sha256Digest::from_bytes([0x05; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int64_table, "\"-9223372036854775808\"").unwrap(),
+                Sha256Digest::from_bytes([0x06; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int64_table, "\"-1\"").unwrap(),
+                Sha256Digest::from_bytes([0x07; 32]),
+            ),
+            ScopeDigestEntry::new(
+                row_identity(&int64_table, "\"9223372036854775807\"").unwrap(),
+                Sha256Digest::from_bytes([0x08; 32]),
+            ),
+        ];
+        let mixed_batch = scope_digest(schema_hash, "mixed:boundary", &mixed_entries).unwrap();
+        mixed_entries.sort_by(|a, b| a.row_identity.as_bytes().cmp(b.row_identity.as_bytes()));
+        let mut mixed_writer =
+            ScopeDigestWriter::new(schema_hash, "mixed:boundary", mixed_entries.len() as u64)
+                .unwrap();
+        for entry in &mixed_entries {
+            mixed_writer
+                .push(entry.row_identity.as_bytes(), entry.row_digest)
+                .unwrap();
+        }
+        assert_eq!(mixed_writer.finish().unwrap(), mixed_batch);
     }
 }

@@ -188,6 +188,7 @@ struct PersistedEvents {
 
 struct MaterializedTransaction {
     end_lsn: u64,
+    wakeup_payload: Option<String>,
 }
 
 #[derive(Clone)]
@@ -673,17 +674,26 @@ pub extern "C-unwind" fn synchro_wal_worker_main(_arg: pg_sys::Datum) {
     let mut transient_failure_logged = false;
     let mut poll_gate_failure_logged = false;
     let mut did_work = false;
+    let mut consecutive_immediate_polls: u32 = 0;
+    const MAX_CONSECUTIVE_IMMEDIATE_POLLS: u32 = 32;
 
     loop {
         if let Err(error) = validate_worker_role_authorization(&worker_login, &identity) {
             log!("synchro WAL worker identity changed: {error}");
             pgrx::error!("synchro WAL worker identity changed: {error}");
         }
-        let wait_timeout = if did_work {
-            std::time::Duration::ZERO
-        } else {
-            std::time::Duration::from_millis(IDLE_POLL_MS)
-        };
+        let wait_timeout =
+            if did_work && consecutive_immediate_polls < MAX_CONSECUTIVE_IMMEDIATE_POLLS {
+                consecutive_immediate_polls += 1;
+                std::time::Duration::ZERO
+            } else {
+                consecutive_immediate_polls = 0;
+                if did_work {
+                    std::time::Duration::from_millis(1)
+                } else {
+                    std::time::Duration::from_millis(IDLE_POLL_MS)
+                }
+            };
         if !BackgroundWorker::wait_latch(Some(wait_timeout)) {
             break;
         }
@@ -1049,6 +1059,9 @@ fn prepare_worker(database: &str, worker_login: &str) -> Result<WorkerIdentity, 
             let (_, connected_database) = connected_database(client, database)?;
             let startup = capture_worker_startup_identity(client, &configured_slot)?;
             let slot_exists = worker_slot_exists(client, &startup.runtime.slot_name)?;
+            if slot_binding_decision(&startup, slot_exists) == SlotBindingDecision::Fail {
+                return Err(UNOWNED_SLOT_COLLISION.to_string());
+            }
             let pending_create_intent_id = if startup.active_slot_is_unbound {
                 find_pending_slot_operation(
                     client,
@@ -1059,11 +1072,6 @@ fn prepare_worker(database: &str, worker_login: &str) -> Result<WorkerIdentity, 
             } else {
                 None
             };
-            if slot_binding_decision(&startup, slot_exists) == SlotBindingDecision::Fail
-                && pending_create_intent_id.is_none()
-            {
-                return Err(UNOWNED_SLOT_COLLISION.to_string());
-            }
             Ok(WorkerSlotPreparation {
                 session_login_oid,
                 worker_role_oid,
@@ -1076,26 +1084,7 @@ fn prepare_worker(database: &str, worker_login: &str) -> Result<WorkerIdentity, 
     })?;
     let startup_runtime = match slot_binding_decision(&preparation.startup, preparation.slot_exists)
     {
-        SlotBindingDecision::Fail => {
-            let Some(intent_id) = preparation.pending_create_intent_id.as_deref() else {
-                return Err(UNOWNED_SLOT_COLLISION.to_string());
-            };
-            let boundary = run_replication_transaction(preparation.worker_role_oid, || {
-                Spi::connect_mut(|client| {
-                    confirm_existing_unbound_slot(
-                        client,
-                        &preparation.startup.runtime.slot_name,
-                        &preparation.connected_database,
-                    )
-                })
-            })?;
-            bind_unbound_worker_slot(
-                &preparation,
-                &configured_slot,
-                &boundary,
-                Some((intent_id, "reconciled")),
-            )?
-        }
+        SlotBindingDecision::Fail => return Err(UNOWNED_SLOT_COLLISION.to_string()),
         SlotBindingDecision::Reuse => prepare_bound_worker_slot(&preparation, &configured_slot)?,
         SlotBindingDecision::Create => {
             let intent_id = match preparation.pending_create_intent_id.clone() {
@@ -1530,7 +1519,7 @@ fn find_pending_slot_operation(
         .select(
             "SELECT operation_id::text AS operation_id
              FROM synchro.sync_slot_operations
-             WHERE slot_name::text = $1
+             WHERE slot_name = $1::name
                AND operation_kind = $2
                AND stream_generation = $3
                AND state = 'pending'
@@ -1592,7 +1581,7 @@ fn finish_slot_operation_intent(
     operation_id: &str,
     final_state: &str,
 ) -> Result<(), String> {
-    client
+    let updated = client
         .update(
             "UPDATE synchro.sync_slot_operations
              SET state = $2, completed_at = now()
@@ -1601,27 +1590,83 @@ fn finish_slot_operation_intent(
             None,
             &[operation_id.into(), final_state.into()],
         )
-        .map_err(|_| "completing slot operation intent failed".to_string())?;
+        .map_err(|_| "completing slot operation intent failed".to_string())?
+        .len();
+    if updated != 1 {
+        return Err("slot operation intent state changed before completion".to_string());
+    }
     Ok(())
 }
 
 fn reconcile_pending_advance_intents(
     client: &mut SpiClient<'_>,
     slot_name: &str,
+    operation_kind: &str,
     stream_generation: &str,
+    actual_lsn: u64,
+    acknowledged_lsn: u64,
+    processed_end_lsn: u64,
 ) -> Result<(), String> {
-    client
+    let pending_rows = client
         .update(
-            "UPDATE synchro.sync_slot_operations
-             SET state = 'reconciled', completed_at = now()
-             WHERE slot_name::text = $1
-               AND operation_kind = 'advance_active'
-               AND stream_generation = $2
-               AND state = 'pending'",
+            "SELECT operation_id::text AS operation_id,
+                    expected_previous_lsn::text AS expected_previous_lsn,
+                    target_lsn::text AS target_lsn
+             FROM synchro.sync_slot_operations
+             WHERE slot_name = $1::name
+               AND operation_kind = $2
+               AND stream_generation = $3
+               AND state = 'pending'
+             ORDER BY created_at ASC
+             FOR UPDATE",
             None,
-            &[slot_name.into(), stream_generation.into()],
+            &[
+                slot_name.into(),
+                operation_kind.into(),
+                stream_generation.into(),
+            ],
         )
-        .map_err(|_| "reconciling pending slot advance intents failed".to_string())?;
+        .map_err(|_| "loading pending slot advance intents failed".to_string())?;
+    let mut intents = Vec::with_capacity(pending_rows.len());
+    for row in pending_rows {
+        let operation_id = row
+            .get_by_name::<String, &str>("operation_id")
+            .map_err(|_| "reading pending slot advance intent failed".to_string())?
+            .ok_or_else(|| "pending slot advance intent id is missing".to_string())?;
+        let expected_prev = row
+            .get_by_name::<String, &str>("expected_previous_lsn")
+            .map_err(|_| "reading pending slot advance expected LSN failed".to_string())?
+            .and_then(|value| parse_lsn(&value));
+        let target = row
+            .get_by_name::<String, &str>("target_lsn")
+            .map_err(|_| "reading pending slot advance target LSN failed".to_string())?
+            .and_then(|value| parse_lsn(&value))
+            .ok_or_else(|| "pending slot advance intent has no target LSN".to_string())?;
+        intents.push((operation_id, expected_prev, target));
+    }
+    for (operation_id, expected_prev, target) in intents {
+        if actual_lsn > processed_end_lsn {
+            return Err(
+                "replication slot advanced beyond durable materialization boundary".to_string(),
+            );
+        }
+        let final_state = if actual_lsn == target && target <= processed_end_lsn {
+            "reconciled"
+        } else if expected_prev == Some(actual_lsn) {
+            "failed"
+        } else if acknowledged_lsn >= target
+            && actual_lsn == acknowledged_lsn
+            && actual_lsn <= processed_end_lsn
+        {
+            "reconciled"
+        } else {
+            return Err(
+                "pending slot advance intent does not match observed replication slot boundary"
+                    .to_string(),
+            );
+        };
+        finish_slot_operation_intent(client, &operation_id, final_state)?;
+    }
     Ok(())
 }
 
@@ -1866,51 +1911,63 @@ fn validate_bound_slot(
         .map_err(|_| "active replication processed boundary is invalid".to_string())?
         .and_then(|value| parse_lsn(&value))
         .ok_or_else(|| "active replication processed boundary is invalid".to_string())?;
-    match startup_slot_reconciliation(actual, generation_start, expected, processed_end)? {
-        SlotReconciliation::Current => {}
-        SlotReconciliation::AdoptSlot(reconciled) => {
-            let requested = format_lsn(reconciled);
-            let expected = format_lsn(expected);
-            let updated = client
-                .update(
-                    "UPDATE synchro.sync_wal_progress
-                     SET acknowledged_end_lsn = $1::pg_lsn, updated_at = now()
-                     WHERE singleton
-                       AND stream_generation = $2
-                       AND COALESCE(acknowledged_end_lsn, generation_start_lsn) = $3::pg_lsn
-                       AND processed_end_lsn >= $1::pg_lsn",
-                    None,
-                    &[
-                        requested.as_str().into(),
-                        runtime.stream_generation.as_str().into(),
-                        expected.as_str().into(),
-                    ],
-                )
-                .map_err(|_| "reconciling active replication slot failed".to_string())?
-                .len();
-            if updated != 1 {
-                return Err("active replication slot boundary changed".to_string());
+    let (reconciled_actual, reconciled_acknowledged) =
+        match startup_slot_reconciliation(actual, generation_start, expected, processed_end)? {
+            SlotReconciliation::Current => (actual, expected),
+            SlotReconciliation::AdoptSlot(reconciled) => {
+                let requested = format_lsn(reconciled);
+                let expected_str = format_lsn(expected);
+                let updated = client
+                    .update(
+                        "UPDATE synchro.sync_wal_progress
+                         SET acknowledged_end_lsn = $1::pg_lsn, updated_at = now()
+                         WHERE singleton
+                           AND stream_generation = $2
+                           AND COALESCE(acknowledged_end_lsn, generation_start_lsn) = $3::pg_lsn
+                           AND processed_end_lsn >= $1::pg_lsn",
+                        None,
+                        &[
+                            requested.as_str().into(),
+                            runtime.stream_generation.as_str().into(),
+                            expected_str.as_str().into(),
+                        ],
+                    )
+                    .map_err(|_| "reconciling active replication slot failed".to_string())?
+                    .len();
+                if updated != 1 {
+                    return Err("active replication slot boundary changed".to_string());
+                }
+                (reconciled, reconciled)
             }
-        }
-        SlotReconciliation::RestoreSlot(acknowledged) => {
-            let requested = format_lsn(acknowledged);
-            // The worker group role has NOREPLICATION. The session login can advance the slot.
-            activate_session_login();
-            let restored = client
-                .select(
-                    "SELECT end_lsn::text AS end_lsn
-                     FROM pg_catalog.pg_replication_slot_advance($1, $2::pg_lsn)",
-                    None,
-                    &[runtime.slot_name.as_str().into(), requested.as_str().into()],
-                )
-                .and_then(|rows| rows.first().get_by_name::<String, &str>("end_lsn"));
-            activate_worker_role_in_transaction(client, worker_role_oid)?;
-            if restored.ok().flatten().and_then(|value| parse_lsn(&value)) != Some(acknowledged) {
-                return Err("active replication slot restore failed".to_string());
+            SlotReconciliation::RestoreSlot(acknowledged) => {
+                let requested = format_lsn(acknowledged);
+                // The worker group role has NOREPLICATION. The session login can advance the slot.
+                activate_session_login();
+                let restored = client
+                    .select(
+                        "SELECT end_lsn::text AS end_lsn
+                         FROM pg_catalog.pg_replication_slot_advance($1, $2::pg_lsn)",
+                        None,
+                        &[runtime.slot_name.as_str().into(), requested.as_str().into()],
+                    )
+                    .and_then(|rows| rows.first().get_by_name::<String, &str>("end_lsn"));
+                activate_worker_role_in_transaction(client, worker_role_oid)?;
+                if restored.ok().flatten().and_then(|value| parse_lsn(&value)) != Some(acknowledged)
+                {
+                    return Err("active replication slot restore failed".to_string());
+                }
+                (acknowledged, acknowledged)
             }
-        }
-    }
-    reconcile_pending_advance_intents(client, &runtime.slot_name, &runtime.stream_generation)?;
+        };
+    reconcile_pending_advance_intents(
+        client,
+        &runtime.slot_name,
+        "advance_active",
+        &runtime.stream_generation,
+        reconciled_actual,
+        reconciled_acknowledged,
+        processed_end,
+    )?;
     Ok(())
 }
 
@@ -2009,11 +2066,11 @@ fn poll_candidate_once(
     decoder_state: &mut Option<CandidateDecoderState>,
     worker_role_oid: pg_sys::Oid,
 ) -> Result<bool, String> {
-    let Some(bootstrap) = load_candidate_bootstrap()? else {
+    let Some(mut bootstrap) = load_candidate_bootstrap()? else {
         *decoder_state = None;
         return Ok(false);
     };
-    validate_candidate_slot_boundary(&bootstrap, worker_role_oid)?;
+    bootstrap.acknowledged_end_lsn = validate_candidate_slot_boundary(&bootstrap, worker_role_oid)?;
     if decoder_state
         .as_ref()
         .is_none_or(|state| state.identity != bootstrap.identity)
@@ -2154,43 +2211,123 @@ fn fresh_candidate_decoder(
 fn validate_candidate_slot_boundary(
     bootstrap: &CandidateBootstrap,
     worker_role_oid: pg_sys::Oid,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     run_replication_transaction(worker_role_oid, || {
         Spi::connect_mut(|client| {
-            let valid = client
+            let slot_rows = client
                 .select(
-                    "SELECT EXISTS (
-                         SELECT 1
-                         FROM pg_catalog.pg_replication_slots slot
-                         JOIN pg_catalog.pg_database database ON database.oid = slot.datoid
-                         WHERE slot.slot_name = $1
-                           AND slot.slot_type = 'logical'
-                           AND slot.plugin = 'pgoutput'
-                           AND database.datname = pg_catalog.current_database()
-                           AND NOT slot.temporary
-                           AND slot.invalidation_reason IS NULL
-                           AND slot.wal_status IS DISTINCT FROM 'lost'
-                           AND slot.restart_lsn IS NOT NULL
-                           AND slot.restart_lsn <= $2::pg_lsn
-                           AND slot.confirmed_flush_lsn = $3::pg_lsn
-                     ) AS valid",
+                    "SELECT slot.confirmed_flush_lsn::text AS actual_lsn
+                     FROM pg_catalog.pg_replication_slots slot
+                     JOIN pg_catalog.pg_database database ON database.oid = slot.datoid
+                     WHERE slot.slot_name = $1
+                       AND slot.slot_type = 'logical'
+                       AND slot.plugin = 'pgoutput'
+                       AND database.datname = pg_catalog.current_database()
+                       AND NOT slot.temporary
+                       AND slot.invalidation_reason IS NULL
+                       AND slot.wal_status IS DISTINCT FROM 'lost'
+                       AND slot.restart_lsn IS NOT NULL
+                       AND slot.restart_lsn <= $2::pg_lsn
+                       AND slot.confirmed_flush_lsn IS NOT NULL",
                     None,
                     &[
                         bootstrap.identity.slot_name.as_str().into(),
                         format_lsn(bootstrap.consistent_point).as_str().into(),
-                        format_lsn(bootstrap.acknowledged_end_lsn).as_str().into(),
                     ],
                 )
-                .map_err(|_| "validating candidate slot failed".to_string())?
+                .map_err(|_| "validating candidate slot failed".to_string())?;
+            let actual_lsn = slot_rows
+                .into_iter()
+                .next()
+                .and_then(|row| row.get_by_name::<String, &str>("actual_lsn").ok().flatten())
+                .and_then(|value| parse_lsn(&value))
+                .ok_or_else(|| "candidate slot boundary is invalid".to_string())?;
+            activate_worker_role_in_transaction(client, worker_role_oid)?;
+            validate_candidate_binding(client, bootstrap, true)?;
+            let materialized_end = client
+                .select(
+                    "SELECT COALESCE(candidate_materialized_end_lsn, consistent_point)::text AS end_lsn
+                     FROM synchro.sync_stream_resets
+                     WHERE reset_id = $1::uuid",
+                    None,
+                    &[bootstrap.identity.bootstrap_id.as_str().into()],
+                )
+                .map_err(|_| "reading candidate materialized boundary failed".to_string())?
                 .first()
-                .get_by_name::<bool, &str>("valid")
-                .map_err(|_| "validating candidate slot failed".to_string())?
-                .unwrap_or(false);
-            if !valid {
+                .get_by_name::<String, &str>("end_lsn")
+                .map_err(|_| "reading candidate materialized boundary failed".to_string())?
+                .and_then(|value| parse_lsn(&value))
+                .ok_or_else(|| "candidate materialized boundary is unavailable".to_string())?;
+
+            let mut effective_acknowledged = bootstrap.acknowledged_end_lsn;
+            if actual_lsn > effective_acknowledged
+                && actual_lsn <= materialized_end
+                && actual_lsn <= bootstrap.activation_barrier
+            {
+                let has_matching_intent = client
+                    .select(
+                        "SELECT EXISTS (
+                             SELECT 1
+                             FROM synchro.sync_slot_operations
+                             WHERE slot_name = $1::name
+                               AND operation_kind = 'advance_candidate'
+                               AND stream_generation = $2
+                               AND state = 'pending'
+                               AND target_lsn = $3::pg_lsn
+                         ) AS matched",
+                        None,
+                        &[
+                            bootstrap.identity.slot_name.as_str().into(),
+                            bootstrap.source_stream_generation.as_str().into(),
+                            format_lsn(actual_lsn).as_str().into(),
+                        ],
+                    )
+                    .map_err(|_| "checking candidate advance intent failed".to_string())?
+                    .first()
+                    .get_by_name::<bool, &str>("matched")
+                    .map_err(|_| "reading candidate advance intent failed".to_string())?
+                    .unwrap_or(false);
+                if !has_matching_intent {
+                    return Err("candidate slot boundary is invalid".to_string());
+                }
+                let updated = client
+                    .update(
+                        "UPDATE synchro.sync_stream_resets
+                         SET candidate_acknowledged_end_lsn = $2::pg_lsn,
+                             updated_at = now()
+                         WHERE reset_id = $1::uuid
+                           AND operation_kind = 'projection_bootstrap'
+                           AND lifecycle = 'catching_up'
+                           AND COALESCE(candidate_acknowledged_end_lsn, consistent_point) = $3::pg_lsn",
+                        None,
+                        &[
+                            bootstrap.identity.bootstrap_id.as_str().into(),
+                            format_lsn(actual_lsn).as_str().into(),
+                            format_lsn(effective_acknowledged).as_str().into(),
+                        ],
+                    )
+                    .map_err(|_| "reconciling candidate slot acknowledgement failed".to_string())?
+                    .len();
+                if updated != 1 {
+                    return Err(
+                        "candidate slot acknowledgement changed during reconciliation".to_string(),
+                    );
+                }
+                effective_acknowledged = actual_lsn;
+            } else if actual_lsn != effective_acknowledged {
                 return Err("candidate slot boundary is invalid".to_string());
             }
-            activate_worker_role_in_transaction(client, worker_role_oid)?;
-            validate_candidate_binding(client, bootstrap, false)
+
+            reconcile_pending_advance_intents(
+                client,
+                &bootstrap.identity.slot_name,
+                "advance_candidate",
+                &bootstrap.source_stream_generation,
+                actual_lsn,
+                effective_acknowledged,
+                materialized_end,
+            )?;
+            Ok(effective_acknowledged)
         })
     })
 }
@@ -2300,6 +2437,7 @@ fn poll_candidate_and_process(
     }
     let mut previous = None;
     let mut current = clone_candidate_bootstrap(bootstrap);
+    let mut progressed = false;
     for transaction in batch.transactions {
         if previous.is_some_and(|commit_lsn| commit_lsn >= transaction.commit_lsn) {
             return Err("candidate WAL transaction order is invalid".to_string());
@@ -2311,12 +2449,13 @@ fn poll_candidate_and_process(
         materialize_candidate(&current, &transaction)?;
         advance_candidate_slot(&current, &transaction, worker_role_oid)?;
         current.acknowledged_end_lsn = transaction.end_lsn;
+        progressed = true;
         if transaction.end_lsn == bootstrap.activation_barrier {
             finalize_candidate(&current)?;
             return Ok(true);
         }
     }
-    Ok(true)
+    Ok(progressed)
 }
 
 fn clone_candidate_bootstrap(bootstrap: &CandidateBootstrap) -> CandidateBootstrap {
@@ -3469,6 +3608,11 @@ fn poll_and_process(
                 PollFailure::Poison(failure)
             }
         })?;
+        if let Some(payload) = materialized.wakeup_payload.as_deref() {
+            // Best-effort advisory notification in a separate short transaction
+            // so NOTIFY queue pressure never blocks WAL materialization commit.
+            let _ = emit_wakeup_detached(payload, worker_role_oid);
+        }
         acknowledged_boundary = Some((transaction.commit_lsn, materialized.end_lsn));
         record_oldest_unmaterialized_commit(
             transactions
@@ -3641,39 +3785,64 @@ fn peek_and_decode(
             let mut batch_bytes = 0usize;
 
             loop {
-                let (tuple_table, complete_batch) = {
+                let fetch_result: Result<
+                    (Option<*mut pg_sys::SPITupleTable>, bool),
+                    PeekDecodeError,
+                > = {
                     let rows = cursor
                         .fetch(PEEK_CURSOR_FETCH_SIZE)
                         .map_err(|_| PeekDecodeError::Read)?;
                     if rows.is_empty() {
-                        return Ok((staged_decoder, batch));
-                    }
-                    let tuple_table = unsafe {
-                        // SAFETY: cursor.fetch created the active tuple table. No SPI call occurs
-                        // before this fetch-owned table is released after consuming every row.
-                        pg_sys::SPI_tuptable
-                    };
-                    if tuple_table.is_null() {
-                        return Err(PeekDecodeError::Read);
-                    }
-                    let mut chunk_complete_batch = false;
-                    // Consume EVERY row in the fetched chunk before freeing SPI_tuptable.
-                    for row in rows {
-                        let lsn = row
-                            .get_by_name::<String, &str>("lsn")
-                            .map_err(|_| PeekDecodeError::Read)?
-                            .and_then(|value| parse_lsn(&value))
-                            .ok_or(PeekDecodeError::Read)?;
-                        let sql_xid = row
-                            .get_by_name::<String, &str>("xid")
-                            .map_err(|_| PeekDecodeError::Read)?
-                            .and_then(|value| value.parse::<u32>().ok());
-                        let data = row
-                            .get_by_name::<&[u8], &str>("data")
-                            .map_err(|_| PeekDecodeError::Read)?
-                            .ok_or(PeekDecodeError::Read)?;
-                        let failure_context =
-                            if data.first() == Some(&BEGIN_MSG) && data.len() >= 17 {
+                        Ok((None, false))
+                    } else {
+                        let tuple_table = unsafe {
+                            // SAFETY: cursor.fetch created the active tuple table. No SPI call occurs
+                            // before this fetch-owned table is released after consuming or breaking out of rows.
+                            pg_sys::SPI_tuptable
+                        };
+                        if tuple_table.is_null() {
+                            return Err(PeekDecodeError::Read);
+                        }
+                        let mut chunk_complete_batch = false;
+                        let mut row_error: Option<PeekDecodeError> = None;
+                        for row in rows {
+                            let lsn = match row
+                                .get_by_name::<String, &str>("lsn")
+                                .map_err(|_| PeekDecodeError::Read)
+                                .and_then(|v| {
+                                    v.and_then(|value| parse_lsn(&value))
+                                        .ok_or(PeekDecodeError::Read)
+                                }) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    row_error = Some(e);
+                                    break;
+                                }
+                            };
+                            let sql_xid = match row
+                                .get_by_name::<String, &str>("xid")
+                                .map_err(|_| PeekDecodeError::Read)
+                            {
+                                Ok(v) => v.and_then(|value| value.parse::<u32>().ok()),
+                                Err(e) => {
+                                    row_error = Some(e);
+                                    break;
+                                }
+                            };
+                            let data = match row
+                                .get_by_name::<&[u8], &str>("data")
+                                .map_err(|_| PeekDecodeError::Read)
+                                .and_then(|v| v.ok_or(PeekDecodeError::Read))
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    row_error = Some(e);
+                                    break;
+                                }
+                            };
+                            let failure_context = if data.first() == Some(&BEGIN_MSG)
+                                && data.len() >= 17
+                            {
                                 Some((
                                     u64::from_be_bytes(data[1..9].try_into().unwrap_or([0; 8])),
                                     i64::from_be_bytes(data[9..17].try_into().unwrap_or([0; 8])),
@@ -3681,42 +3850,74 @@ fn peek_and_decode(
                             } else {
                                 staged_decoder.pending_failure_context()
                             };
-                        let data_len = data.len();
-                        let completed =
-                            staged_decoder
-                                .feed(data)
-                                .map_err(|error| PeekDecodeError::Decode {
-                                    lsn,
-                                    pending_final_lsn: failure_context.map(|context| context.0),
-                                    pending_commit_timestamp: failure_context
-                                        .map(|context| context.1),
-                                    error,
-                                })?;
-                        batch.message_count += 1;
-                        batch.last_row_lsn = Some(lsn);
-                        batch_bytes = batch_bytes.saturating_add(data_len);
-                        if !completed.is_empty() && batch_bytes >= MAX_PEEK_BATCH_BYTES {
-                            chunk_complete_batch = true;
-                        }
-                        for transaction in completed {
-                            if sql_xid.is_some_and(|xid| xid != transaction.xid) {
-                                return Err(PeekDecodeError::Identity {
-                                    transaction: Box::new(transaction),
-                                });
+                            let data_len = data.len();
+                            let completed = match staged_decoder.feed(data) {
+                                Ok(v) => v,
+                                Err(error) => {
+                                    row_error = Some(PeekDecodeError::Decode {
+                                        lsn,
+                                        pending_final_lsn: failure_context.map(|context| context.0),
+                                        pending_commit_timestamp: failure_context
+                                            .map(|context| context.1),
+                                        error,
+                                    });
+                                    break;
+                                }
+                            };
+                            batch.message_count += 1;
+                            batch.last_row_lsn = Some(lsn);
+                            batch_bytes = batch_bytes.saturating_add(data_len);
+                            let transaction_completed = !completed.is_empty();
+                            for transaction in completed {
+                                if sql_xid.is_some_and(|xid| xid != transaction.xid) {
+                                    row_error = Some(PeekDecodeError::Identity {
+                                        transaction: Box::new(transaction),
+                                    });
+                                    break;
+                                }
+                                batch.transactions.push(transaction);
                             }
-                            batch.transactions.push(transaction);
+                            if row_error.is_some() {
+                                break;
+                            }
+                            // Stop decoding immediately on the first transaction boundary that
+                            // satisfies the byte budget so subsequent fetched rows (belonging to
+                            // the next unacknowledged transaction) are never fed into staged_decoder.
+                            if transaction_completed && batch_bytes >= MAX_PEEK_BATCH_BYTES {
+                                chunk_complete_batch = true;
+                                break;
+                            }
+                        }
+                        match row_error {
+                            Some(err) => Err(err),
+                            None => Ok((Some(tuple_table), chunk_complete_batch)),
                         }
                     }
-                    (tuple_table, chunk_complete_batch)
                 };
-                unsafe {
-                    // SAFETY: The lexical scope dropped the fetch-owned SpiTupleTable and all
-                    // views into its bytea. No SPI call changed this table pointer. PostgreSQL
-                    // SPI_freetuptable releases only this fetch table before the next fetch.
-                    pg_sys::SPI_freetuptable(tuple_table);
-                }
-                if complete_batch {
-                    return Ok((staged_decoder, batch));
+                match fetch_result {
+                    Ok((None, _)) => return Ok((staged_decoder, batch)),
+                    Ok((Some(tuple_table), complete_batch)) => {
+                        unsafe {
+                            // SAFETY: The lexical scope dropped the fetch-owned SpiTupleTable and all
+                            // views into its bytea. No SPI call changed this table pointer. PostgreSQL
+                            // SPI_freetuptable releases only this fetch table before the next fetch.
+                            pg_sys::SPI_freetuptable(tuple_table);
+                        }
+                        if complete_batch {
+                            if staged_decoder.pending_failure_context().is_some() {
+                                return Err(PeekDecodeError::Read);
+                            }
+                            return Ok((staged_decoder, batch));
+                        }
+                    }
+                    Err(err) => {
+                        unsafe {
+                            if !pg_sys::SPI_tuptable.is_null() {
+                                pg_sys::SPI_freetuptable(pg_sys::SPI_tuptable);
+                            }
+                        }
+                        return Err(err);
+                    }
                 }
             }
         })
@@ -3756,6 +3957,7 @@ fn materialize_transaction(
         repair_same_position_poison(client, &stream_generation, transaction.commit_lsn)?;
         return Ok(MaterializedTransaction {
             end_lsn: transaction.end_lsn,
+            wakeup_payload: None,
         });
     }
 
@@ -4061,30 +4263,38 @@ fn materialize_transaction(
             ],
         )
         .map_err(|_| failure("transaction_commit_failed", transaction.commit_lsn))?;
-    if effect_count > 0 {
-        if let Some(row) = wakeup_row.into_iter().next() {
+    let wakeup_payload = if effect_count > 0 {
+        wakeup_row.into_iter().next().and_then(|row| {
             let cursor_secret = row
                 .get_by_name::<String, &str>("cursor_secret")
                 .ok()
-                .flatten();
+                .flatten()
+                .filter(|s| !s.is_empty())?;
             let affected_scopes = row
                 .get_by_name::<Vec<String>, &str>("affected_scopes")
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            if let Some(secret) = cursor_secret {
-                let _ = crate::wakeup::emit_wakeup_notify_with_secret(
-                    client,
-                    &secret,
-                    &affected_scopes,
-                );
-            }
-        }
-    }
+            crate::wakeup::build_wakeup_payload(&cursor_secret, &affected_scopes)
+        })
+    } else {
+        None
+    };
     repair_same_position_poison(client, &stream_generation, transaction.commit_lsn)?;
 
     Ok(MaterializedTransaction {
         end_lsn: transaction.end_lsn,
+        wakeup_payload,
+    })
+}
+
+fn emit_wakeup_detached(payload: &str, worker_role_oid: pg_sys::Oid) -> Result<(), String> {
+    run_worker_transaction(|| {
+        Spi::connect_mut(|client| {
+            activate_worker_role_in_transaction(client, worker_role_oid)?;
+            crate::wakeup::emit_wakeup_payload(client, payload)
+                .map_err(|_| "emitting wakeup notify failed".to_string())
+        })
     })
 }
 
@@ -7905,7 +8115,7 @@ fn acknowledge_slot(slot: &str, target: u64, worker_role_oid: pg_sys::Oid) -> Re
             if updated != 1 {
                 return Err(());
             }
-            let _ = finish_slot_operation_intent(client, &intent_id, "completed");
+            finish_slot_operation_intent(client, &intent_id, "completed").map_err(|_| ())?;
             Ok(())
         })
     })

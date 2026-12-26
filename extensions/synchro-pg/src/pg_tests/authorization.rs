@@ -728,32 +728,133 @@ fn fixed_group_roles_have_only_negative_role_attributes() {
 }
 
 #[pg_test]
-fn rls_rejects_extra_write_policy_allows_shared_select() {
+fn rls_rejects_extra_owner_select_and_write_policies() {
     setup_test_tables();
 
-    // A second permissive SELECT policy for synchro_owner is allowed (shared read).
+    // An explicit shared-read SELECT policy scoped strictly to synchro_owner
+    // with a non-null USING predicate remains allowed (used for shared-read,
+    // owner-write tables).
     Spi::run(
-        "CREATE POLICY extra_shared_select ON public.test_orders
-         AS PERMISSIVE FOR SELECT TO synchro_owner USING (true)",
+        "CREATE POLICY extra_owner_shared_select ON public.test_orders
+         AS PERMISSIVE FOR SELECT TO synchro_owner USING (user_id = 'shared')",
     )
-    .expect("create shared select policy");
-    let ok_with_select = Spi::connect(|client| {
+    .expect("create explicit shared select policy");
+    let ok_with_explicit_select = Spi::connect(|client| {
         crate::registry::load_registry_from_client(client).map(|_| ())
     })
     .is_ok();
-    assert!(ok_with_select, "shared SELECT policy must remain allowed");
+    assert!(
+        ok_with_explicit_select,
+        "explicit shared SELECT policy scoped strictly to synchro_owner must remain allowed"
+    );
 
-    // Adding an extra permissive UPDATE policy for synchro_owner must fail validation.
+    // An inherited group-role permissive SELECT policy applicable to synchro_owner
+    // broadens reads outside the registered owner contract and must be rejected.
     Spi::run(
-        "CREATE POLICY extra_write_bypass ON public.test_orders
-         AS PERMISSIVE FOR UPDATE TO synchro_owner USING (true) WITH CHECK (true)",
+        "DO $$ BEGIN
+             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'synchro_test_rls_group') THEN
+                 CREATE ROLE synchro_test_rls_group NOLOGIN;
+             END IF;
+             GRANT synchro_test_rls_group TO synchro_owner;
+         END $$;
+         CREATE POLICY extra_group_select ON public.test_orders
+         AS PERMISSIVE FOR SELECT TO synchro_test_rls_group USING (true)",
     )
-    .expect("create extra write policy");
-    let rejected = PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+    .expect("create inherited group select policy");
+    let rejected_group_select = PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
         Spi::connect(|client| crate::registry::load_registry_from_client(client).map(|_| ()))
             .is_ok()
     }))
     .catch_others(|_| false)
     .execute();
-    assert!(!rejected, "extra permissive write policy must be rejected");
+    assert!(
+        !rejected_group_select,
+        "inherited group-role permissive SELECT policy for synchro_owner must be rejected"
+    );
+
+    Spi::run("DROP POLICY extra_group_select ON public.test_orders")
+        .expect("drop inherited group select policy");
+
+    // Adding an extra permissive UPDATE policy for synchro_owner must also fail validation.
+    Spi::run(
+        "CREATE POLICY extra_write_bypass ON public.test_orders
+         AS PERMISSIVE FOR UPDATE TO synchro_owner USING (true) WITH CHECK (true)",
+    )
+    .expect("create extra write policy");
+    let rejected_write = PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        Spi::connect(|client| crate::registry::load_registry_from_client(client).map(|_| ()))
+            .is_ok()
+    }))
+    .catch_others(|_| false)
+    .execute();
+    assert!(
+        !rejected_write,
+        "extra permissive write policy for synchro_owner must be rejected"
+    );
+}
+
+#[pg_test]
+fn wakeup_routing_keys_enforces_expiry_and_authoritative_scopes() {
+    setup_test_tables();
+    let user_id = "wakeup-user";
+    let client_id = "wakeup-client";
+    register_client(user_id, client_id);
+
+    // Active client gets routing key for its authorized scope.
+    let active_resp = Spi::get_one_with_args::<pgrx::JsonB>(
+        "SELECT synchro.synchro_wakeup_routing_keys($1, $2)",
+        &[user_id.into(), client_id.into()],
+    )
+    .expect("query wakeup keys")
+    .expect("wakeup keys json")
+    .0;
+    assert!(active_resp.get("error").is_none());
+    assert_eq!(active_resp["client_generation"], json!(1));
+    assert_eq!(
+        active_resp["routing_keys"].as_array().map(|a| a.len()),
+        Some(1)
+    );
+
+    // Revoking the user's identity scope removes it from routing keys even
+    // before the client pulls again (stale bucket_subs intersection).
+    Spi::run_with_args(
+        "INSERT INTO synchro.sync_user_scopes (user_id, scope_id, assigned)
+         VALUES ($1, $2, false)
+         ON CONFLICT (user_id, scope_id) DO UPDATE SET assigned = false",
+        &[user_id.into(), format!("user:{user_id}").into()],
+    )
+    .expect("revoke user identity scope");
+    let revoked_resp = Spi::get_one_with_args::<pgrx::JsonB>(
+        "SELECT synchro.synchro_wakeup_routing_keys($1, $2)",
+        &[user_id.into(), client_id.into()],
+    )
+    .expect("query wakeup keys after revoke")
+    .expect("wakeup keys json")
+    .0;
+    assert!(revoked_resp.get("error").is_none());
+    assert_eq!(
+        revoked_resp["routing_keys"].as_array().map(|a| a.len()),
+        Some(0)
+    );
+
+    // Expiring client generation via generation_expires_at rejects wakeup routing.
+    Spi::run_with_args(
+        "UPDATE synchro.sync_clients
+         SET generation_created_at = now() - interval '2 minutes',
+             generation_expires_at = now() - interval '1 minute'
+         WHERE user_id = $1 AND client_id = $2",
+        &[user_id.into(), client_id.into()],
+    )
+    .expect("expire client generation");
+    let expired_resp = Spi::get_one_with_args::<pgrx::JsonB>(
+        "SELECT synchro.synchro_wakeup_routing_keys($1, $2)",
+        &[user_id.into(), client_id.into()],
+    )
+    .expect("query wakeup keys after expiry")
+    .expect("wakeup keys json")
+    .0;
+    assert_eq!(
+        expired_resp["error"]["code"],
+        json!("client_generation_expired")
+    );
 }

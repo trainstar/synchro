@@ -1,7 +1,7 @@
 diff --git a/extensions/synchro-pg/src/pull.rs b/extensions/synchro-pg/src/pull.rs
 --- a/extensions/synchro-pg/src/pull.rs
 +++ b/extensions/synchro-pg/src/pull.rs
-@@ -137,13 +137,5 @@
+@@ -199,13 +199,5 @@
                  );
              }
          };
@@ -18,7 +18,7 @@ diff --git a/extensions/synchro-pg/src/pull.rs b/extensions/synchro-pg/src/pull.
 diff --git a/extensions/synchro-pg/src/rebuild.rs b/extensions/synchro-pg/src/rebuild.rs
 --- a/extensions/synchro-pg/src/rebuild.rs
 +++ b/extensions/synchro-pg/src/rebuild.rs
-@@ -225,18 +225,6 @@
+@@ -232,18 +232,6 @@
                  snapshot.release();
                  return rebuild_restart_response(&request.scope);
              }
@@ -37,10 +37,10 @@ diff --git a/extensions/synchro-pg/src/rebuild.rs b/extensions/synchro-pg/src/re
              snapshot.release();
              let row_ordinal = continuation
                  .as_ref()
-@@ -257,15 +245,6 @@
+@@ -272,15 +260,6 @@
+             snapshot.release();
              return invalid_request_response();
          }
-         let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
 -        if crate::pull::client_has_pending_fence_snapshot(&snapshot, p_user_id, &request.client_id)
 -        {
 -            snapshot.release();

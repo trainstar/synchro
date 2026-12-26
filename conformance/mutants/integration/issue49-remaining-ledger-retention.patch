@@ -27,31 +27,32 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
          RETURN OLD;
      END IF;
      IF TG_OP = 'DELETE'
-@@ -2212,7 +2204,7 @@
+@@ -2218,7 +2210,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/compaction.rs:83
-+-- synchro-pg/src/compaction.rs:93
+--- synchro-pg/src/compaction.rs:84
++-- synchro-pg/src/compaction.rs:94
  -- synchro_pg::compaction::synchro_inject_client_retention_expiry
  CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
  	"p_user_id" TEXT, /* core::option::Option<&str> */
-@@ -2647,7 +2639,7 @@
+@@ -2652,7 +2644,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2086
-+-- synchro-pg/src/lib.rs:2078
+--- synchro-pg/src/lib.rs:2092
++-- synchro-pg/src/lib.rs:2084
  -- finalize
  
  DO $roles$
 diff --git a/extensions/synchro-pg/src/compaction.rs b/extensions/synchro-pg/src/compaction.rs
 --- a/extensions/synchro-pg/src/compaction.rs
 +++ b/extensions/synchro-pg/src/compaction.rs
-@@ -68,6 +68,16 @@
+@@ -68,7 +68,17 @@
          validate_stale_inputs(client, p_stale_threshold);
          let deactivated = deactivate_stale_clients(client, p_stale_threshold, p_batch_size);
          let deleted_expired_rebuilds = collect_expired_rebuilds(client, p_batch_size);
+         let _ = collect_terminal_slot_operations(client, p_batch_size);
          let (deleted_entries, last_deleted_seq) = delete_acknowledged_effects(client, p_batch_size);
 +        let _ = client
 +            .update("DELETE FROM sync_push_mutations", None, &[])
