@@ -129,9 +129,16 @@ func (a *AdmissionController) Acquire(
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	nonRebuildLimit := a.cfg.MaxActiveSync
+	if a.cfg.MaxActiveSync > a.cfg.MaxActiveRebuilds {
+		nonRebuildLimit = a.cfg.MaxActiveSync - a.cfg.MaxActiveRebuilds
+	}
+	nonRebuildActive := a.active - a.activeRebuilds
+
 	if a.closed || (ctx != nil && ctx.Err() != nil) ||
 		a.active >= a.cfg.MaxActiveSync ||
-		(isRebuild && a.activeRebuilds >= a.cfg.MaxActiveRebuilds) {
+		(isRebuild && a.activeRebuilds >= a.cfg.MaxActiveRebuilds) ||
+		(!isRebuild && nonRebuildActive >= nonRebuildLimit) {
 		return nil, 2, http.StatusServiceUnavailable, "temporary_unavailable", false
 	}
 

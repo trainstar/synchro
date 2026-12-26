@@ -31,4 +31,18 @@ describe('Expo config plugin (app.plugin.js)', () => {
     expect(local.match(/pod 'Synchro'/g)?.length).toBe(1);
     expect(local.match(/pod 'GRDB\.swift'/g)?.length).toBe(1);
   });
+
+  it('preserves parameterized Ruby native-module invocations without splitting syntax', () => {
+    const parameterizedPodfile = [
+      "platform :ios, '17.0'",
+      "target 'DemoApp' do",
+      '  config = use_native_modules!(config_command)',
+      'end',
+      '',
+    ].join('\n');
+    const updated = withSynchro.updatePodfileContents(parameterizedPodfile, {
+      synchroVersion: '0.4.0-rc.5',
+    });
+    expect(updated).toContain('  config = use_native_modules!(config_command)\n\n# @trainstar/synchro-react-native start');
+  });
 });

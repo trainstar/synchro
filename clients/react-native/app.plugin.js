@@ -28,7 +28,7 @@ function updatePodfileContents(contents, options = {}) {
   if (blockPattern.test(contents)) {
     return contents.replace(blockPattern, block);
   }
-  const anchor = /use_expo_modules!|use_native_modules!/;
+  const anchor = /^[ \t]*.*(?:use_expo_modules!|use_native_modules!).*$/m;
   if (anchor.test(contents)) {
     return contents.replace(anchor, (match) => `${match}\n\n${block}`);
   }

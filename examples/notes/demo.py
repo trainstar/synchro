@@ -322,6 +322,11 @@ def start_sse_listener(client: LocalNotesClient, ready_evt: threading.Event, inv
     return thread
 
 
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
 def main() -> int:
     token = mint_dev_jwt(USER_ID, JWT_SECRET)
     with tempfile.TemporaryDirectory(prefix="synchro-notes-demo-") as tmp:
@@ -344,7 +349,7 @@ def main() -> int:
         note_id = str(uuid.uuid4())
         client_a.write_local_note(note_id, "Launch Checklist", "Ship Synchro quickstart", op="insert")
         res = client_a.push_pending()
-        assert res and res[0]["status"] == "applied", f"unexpected push result: {res}"
+        require(bool(res) and res[0]["status"] == "applied", f"unexpected push result: {res}")
         print(f"OK Client A created note {note_id} locally and pushed")
 
         if not sse_invalidate.wait(timeout=10):
@@ -352,7 +357,7 @@ def main() -> int:
         print("OK Client B received live SSE invalidate wakeup")
 
         client_b.pull()
-        assert client_b.dump_notes() == client_a.dump_notes(), "Client B did not converge after pull"
+        require(client_b.dump_notes() == client_a.dump_notes(), "Client B did not converge after pull")
         print("OK Client B pulled note and local SQLite databases match")
 
         # Simulate offline edit on Client A while Client B edits online and pushes.
@@ -361,20 +366,27 @@ def main() -> int:
 
         client_b.write_local_note(note_id, "Launch Checklist (Online B)", "Edited online by B", op="update")
         res_b = client_b.push_pending()
-        assert res_b and res_b[0]["status"] == "applied", f"unexpected B push result: {res_b}"
+        require(bool(res_b) and res_b[0]["status"] == "applied", f"unexpected B push result: {res_b}")
         print("OK Client B pushed concurrent online edit")
 
         # Client A comes back online and pushes its stale base_version -> conflict resolved authoritatively.
         res_a = client_a.push_pending()
-        assert res_a and res_a[0]["status"] == "conflict", f"expected conflict, got {res_a}"
+        require(bool(res_a) and res_a[0]["status"] == "conflict", f"expected conflict, got {res_a}")
         # Client B pulls first (its push capture fence guarantees WAL materialization of B's update),
         # then Client A pulls the materialized state so both SQLite databases converge.
         client_b.pull()
         client_a.pull()
-        assert client_a.dump_notes() == client_b.dump_notes(), (
-            f"Clients did not converge: A={client_a.dump_notes()} B={client_b.dump_notes()}"
+        notes_a = client_a.dump_notes()
+        notes_b = client_b.dump_notes()
+        require(notes_a == notes_b, f"Clients did not converge: A={notes_a} B={notes_b}")
+        matching = [row for row in notes_a if row[0] == note_id]
+        require(
+            len(matching) == 1
+            and matching[0][1] == "Launch Checklist (Online B)"
+            and matching[0][2] == "Edited online by B",
+            f"Expected winning authoritative note for {note_id}, got {matching}",
         )
-        print("OK Concurrent edit resolved via server conflict; both SQLite databases converged")
+        print("OK Concurrent edit resolved via server conflict; both SQLite databases converged to winning online edit")
         sse_stop.set()
     return 0
 

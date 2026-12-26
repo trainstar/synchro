@@ -161,18 +161,22 @@ func openNotesClient(
 
 ### Swift AsyncSequence observation
 
-Use `watchStream` and `statusStream` to consume reactive query snapshots and sync status updates with Swift structured concurrency (`.bufferingNewest(1)`):
+Use `watchStream` and `statusStream` to consume reactive query snapshots and sync status updates concurrently with Swift structured concurrency (`.bufferingNewest(1)`):
 
 ```swift
-for await rows in client.watchStream(
-    "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
-    tables: ["notes"]
-) {
-    // Render updated note rows.
+let notesTask = Task {
+    for await rows in client.watchStream(
+        "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
+        tables: ["notes"]
+    ) {
+        // Render updated note rows.
+    }
 }
 
-for await status in client.statusStream() {
-    // React to sync status transitions.
+let statusTask = Task {
+    for await status in client.statusStream() {
+        // React to sync status transitions.
+    }
 }
 ```
 
@@ -333,18 +337,22 @@ the callback return.
 
 ### Kotlin Flow observation
 
-`kotlinx-coroutines-core` is exposed as an `api` dependency of `fit.trainstar:synchro`. Use `watchFlow` and `statusFlow` to observe local SQLite queries and sync status as cold, conflated Kotlin `Flow`s:
+`kotlinx-coroutines-core` is exposed as an `api` dependency of `fit.trainstar:synchro`. Launch independent collectors for `watchFlow` and `statusFlow` to observe local SQLite queries and sync status concurrently as cold, conflated Kotlin `Flow`s:
 
 ```kotlin
-client.watchFlow(
-    sql = "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
-    tables = listOf("notes"),
-).collect { rows ->
-    // Render updated note rows.
+scope.launch {
+    client.watchFlow(
+        sql = "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
+        tables = listOf("notes"),
+    ).collect { rows ->
+        // Render updated note rows.
+    }
 }
 
-client.statusFlow().collect { status ->
-    // React to sync status transitions.
+scope.launch {
+    client.statusFlow().collect { status ->
+        // React to sync status transitions.
+    }
 }
 ```
 

@@ -361,10 +361,17 @@ final class LiveEventsClient: @unchecked Sendable {
               let errorObj = object["error"] as? [String: Any],
               let code = errorObj["code"] as? String,
               code == "client_generation_expired",
-              let gen = errorObj["current_client_generation"] as? NSNumber else {
+              let raw = errorObj["current_client_generation"] as? NSNumber else {
             return nil
         }
-        return gen.int64Value
+        if CFGetTypeID(raw) == CFBooleanGetTypeID() || CFNumberIsFloatType(raw) {
+            return nil
+        }
+        let gen = raw.int64Value
+        guard gen > 0, NSNumber(value: gen) == raw else {
+            return nil
+        }
+        return gen
     }
 
     private func parseRetryAfterSeconds(_ header: String?) -> TimeInterval {
