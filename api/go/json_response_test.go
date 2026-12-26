@@ -176,3 +176,17 @@ func TestPushResponseKeepsStoredTextBytes(t *testing.T) {
 		t.Fatalf("push queries = %d %q, want one canonical push call", state.queries, state.query)
 	}
 }
+
+func TestJSONBErrorProbePreservesClassification(t *testing.T) {
+	for _, key := range []string{`"error"`, `"ERROR"`, `"\u0065rror"`} {
+		raw := `{"nested":[{"error":null}],"count":1.0,` + key + ` : {"code":"capture_pending","retryable":true}}`
+		for _, route := range []string{"connect", "pull", "rebuild"} {
+			response, _ := serveJSONRoute(t, route, []byte(raw))
+			if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "5" || response.Body.String() != raw {
+				t.Fatalf("%s returned %d %s for %s", route, response.Code, response.Body.String(), key)
+			}
+		}
+	}
+	response, _ := serveJSONRoute(t, "rebuild", []byte(`{"records":[{"error":true}],"count":1.0}`))
+	requireJSONBody(t, response, `{"records":[{"error":true}],"count":1}`)
+}

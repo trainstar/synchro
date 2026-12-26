@@ -2,8 +2,8 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use synchro_core::change::ChangeOperation;
 use synchro_core::checksum::{
-    row_digest, row_identity, CanonicalField, CanonicalRow, CanonicalTable, ChecksumObject,
-    FieldSpec, PortableType, SchemaHash, ScopeDigestEntry, Sha256Digest,
+    row_digest_from_value, row_identity, row_identity_from_value, CanonicalField, CanonicalTable,
+    ChecksumObject, FieldSpec, PortableType, SchemaHash, ScopeDigestEntry, Sha256Digest,
 };
 use synchro_core::contract::{
     ChangeRecord, Operation, ProtocolErrorCode, PullRequest, PullResponse,
@@ -812,13 +812,9 @@ pub(crate) fn typed_primary_key_bytes(
     record_id: &str,
 ) -> Result<Vec<u8>, String> {
     let primary_key_json = row_primary_key_json(table_reg, record_id)?;
-    row_identity(
-        &canonical_table(table_reg)?,
-        &serde_json::to_string(&primary_key_json)
-            .map_err(|error| format!("encoding primary key: {error}"))?,
-    )
-    .map(|identity| identity.into_bytes())
-    .map_err(|error| format!("encoding row identity: {error}"))
+    row_identity_from_value(&canonical_table(table_reg)?, &primary_key_json)
+        .map(|identity| identity.into_bytes())
+        .map_err(|error| format!("encoding row identity: {error}"))
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -840,19 +836,62 @@ pub(crate) fn synced_row_digest_with_schema_hash(
     server_version: &str,
     schema_hash: SchemaHash,
 ) -> Result<Sha256Digest, String> {
-    let mut canonical = data.clone();
-    canonicalize_synced_row_data(table_reg, &mut canonical)?;
-    let table = canonical_table(table_reg)?;
-    let primary_key_json = row_primary_key_json(table_reg, record_id)?;
-    let row = CanonicalRow::from_json(
-        serde_json::to_string(&primary_key_json)
-            .map_err(|error| format!("encoding primary key: {error}"))?,
-        &serde_json_canonicalizer::to_string(&canonical)
-            .map_err(|error| format!("encoding wire row: {error}"))?,
-    )
-    .map_err(|error| format!("canonical row is invalid: {error}"))?;
-    row_digest(schema_hash, &table, &row, server_version)
-        .map_err(|error| format!("computing row digest: {error}"))
+    Ok(PreparedTable::new(table_reg, schema_hash)?
+        .canonicalize(data.clone(), record_id, server_version)?
+        .digest)
+}
+
+/// The registration owns the validated physical to logical field mapping.
+pub(crate) struct PreparedTable<'a> {
+    pub(crate) registration: &'a TableRegistration,
+    table: CanonicalTable,
+    schema_hash: SchemaHash,
+}
+
+pub(crate) struct CanonicalizedRow {
+    pub data: serde_json::Value,
+    pub primary_key: serde_json::Value,
+    pub identity: Vec<u8>,
+    pub digest: Sha256Digest,
+}
+
+impl<'a> PreparedTable<'a> {
+    pub(crate) fn new(
+        registration: &'a TableRegistration,
+        schema_hash: SchemaHash,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            registration,
+            table: canonical_table(registration)?,
+            schema_hash,
+        })
+    }
+
+    pub(crate) fn identity(&self, record_id: &str) -> Result<Vec<u8>, String> {
+        let key = row_primary_key_json(self.registration, record_id)?;
+        row_identity_from_value(&self.table, &key)
+            .map(|identity| identity.into_bytes())
+            .map_err(|error| format!("encoding row identity: {error}"))
+    }
+
+    pub(crate) fn canonicalize(
+        &self,
+        mut data: serde_json::Value,
+        record_id: &str,
+        version: &str,
+    ) -> Result<CanonicalizedRow, String> {
+        canonicalize_synced_row_data(self.registration, &mut data)?;
+        let primary_key = row_primary_key_json(self.registration, record_id)?;
+        let (identity, digest) =
+            row_digest_from_value(self.schema_hash, &self.table, &primary_key, &data, version)
+                .map_err(|error| format!("computing row digest: {error}"))?;
+        Ok(CanonicalizedRow {
+            data,
+            primary_key,
+            identity: identity.into_bytes(),
+            digest,
+        })
+    }
 }
 
 /// Load registry within an existing SPI context.

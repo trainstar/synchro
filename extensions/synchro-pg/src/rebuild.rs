@@ -1,26 +1,28 @@
+use pgrx::callconv::{BoxRet, FcInfo};
+use pgrx::datum::{Datum, DatumWithOid};
+use pgrx::pgrx_sql_entity_graph::metadata::{
+    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+};
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
-use synchro_core::checksum::{row_identity, ChecksumObject, SchemaHash, Sha256Digest};
+use std::collections::HashMap;
+use synchro_core::checksum::{ChecksumObject, SchemaHash, Sha256Digest};
 use synchro_core::contract::{
     ErrorBody, ErrorResponse, ProtocolErrorCode, RebuildRecord, RebuildRequest, RebuildResponse,
 };
 use synchro_core::limits::MAX_REBUILD_LIMIT;
 
-use crate::client::{
-    acquire_client_identity_lock, load_client_connect_state, protocol_error_response,
-    validate_schema_ref,
-};
+use crate::client::{acquire_client_identity_lock, load_client_connect_state, validate_schema_ref};
 use crate::cursor_token::{issue_scope_cursor, ScopeCursorContext};
-use crate::pull::{
-    canonical_table, contract_pk_value, row_primary_key_json, schema_hash_for_generation,
-    synced_row_digest_with_schema_hash,
-};
+use crate::pull::{schema_hash_for_generation, PreparedTable};
 use crate::rebuild_token::{
     issue_rebuild_continuation, parse_rebuild_continuation, RebuildContinuation,
     RebuildContinuationInput,
 };
 use crate::registry::{load_registry_from_client, TableRegistration};
-use crate::spi_helpers::{current_utc_timestamp, decode_digest, required_text};
+use crate::spi_helpers::{
+    column_arrays, current_utc_timestamp, decode_digest, encoded_batches, required_text,
+};
 use crate::stream_position::{StreamBoundary, StreamPosition};
 
 const SESSION_COLUMNS: &str = "
@@ -92,9 +94,66 @@ struct StagedRecord {
     server_version: String,
 }
 
+enum RebuildOutput {
+    Immediate(pgrx::JsonB),
+    NewPage {
+        session_id: String,
+        ordinal: i64,
+        response: pgrx::JsonB,
+    },
+}
+
+// SAFETY: Both variants return a non-null jsonb produced by pgrx.
+unsafe impl SqlTranslatable for RebuildOutput {
+    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
+        pgrx::JsonB::argument_sql()
+    }
+
+    fn return_sql() -> Result<Returns, ReturnsError> {
+        pgrx::JsonB::return_sql()
+    }
+}
+
+// SAFETY: Allocate the result in the function's memory context after the
+// snapshot SPI connection closes. The replay insert borrows this same jsonb
+// in a shorter-lived SPI context, within the same transaction and locks.
+unsafe impl BoxRet for RebuildOutput {
+    unsafe fn box_into<'fcx>(self, fcinfo: &mut FcInfo<'fcx>) -> Datum<'fcx> {
+        match self {
+            Self::Immediate(response) => unsafe { response.box_into(fcinfo) },
+            Self::NewPage {
+                session_id,
+                ordinal,
+                response,
+            } => {
+                let parameter = DatumWithOid::from(response);
+                let result = parameter.datum().expect("jsonb is non-null");
+                store_page(&session_id, ordinal, parameter);
+                result
+            }
+        }
+    }
+}
+
+fn store_page(session_id: &str, ordinal: i64, response: DatumWithOid<'_>) {
+    Spi::connect_mut(|client| {
+        let inserted = client
+            .update(
+                "INSERT INTO synchro.sync_rebuild_pages (session_id, next_row_ordinal, response)
+                 VALUES ($1::uuid, $2, $3) RETURNING next_row_ordinal",
+                None,
+                &[session_id.into(), ordinal.into(), response],
+            )
+            .unwrap_or_else(|_| pgrx::error!("storing rebuild page replay failed"));
+        if inserted.len() != 1 {
+            pgrx::error!("rebuild replay insert count differs");
+        }
+    });
+}
+
 /// Rebuild one assigned scope from an immutable, durable projection snapshot.
 #[pg_extern(name = "synchro_rebuild")]
-fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB {
+fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildOutput {
     if p_user_id.is_empty() {
         return protocol_error_response(
             ProtocolErrorCode::AuthRequired,
@@ -124,13 +183,15 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
 
         let connected = match load_client_connect_state(client, p_user_id, &request.client_id) {
             Ok(state) => state,
-            Err(error) => return error,
+            Err(error) => return RebuildOutput::Immediate(error),
         };
         if request.client_generation != connected.client_generation {
-            return crate::client::client_generation_expired_response(connected.client_generation);
+            return RebuildOutput::Immediate(crate::client::client_generation_expired_response(
+                connected.client_generation,
+            ));
         }
         if let Err(error) = validate_schema_ref(client, &request.schema) {
-            return error;
+            return RebuildOutput::Immediate(error);
         }
         let client_state = match load_rebuild_client_state(client, p_user_id, &request.client_id) {
             Ok(Some(state)) => state,
@@ -138,9 +199,9 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
             Err(_) => return integrity_failure_with_log("loading client state"),
         };
         if request.client_generation != client_state.client_generation {
-            return crate::client::client_generation_expired_response(
+            return RebuildOutput::Immediate(crate::client::client_generation_expired_response(
                 client_state.client_generation,
-            );
+            ));
         }
         let authoritative_scopes = crate::client::load_authoritative_scopes(client, p_user_id);
         let scope_authorized = client_state.bucket_subs.contains(&request.scope)
@@ -253,7 +314,7 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
                 Ok(Some(response)) => response_json(response),
                 Ok(None) if continuation.is_some() => {
                     match create_page(client, p_user_id, &session, row_ordinal) {
-                        Ok(response) => response_json(response),
+                        Ok(response) => response,
                         Err(_) => integrity_failure_response(),
                     }
                 }
@@ -341,9 +402,21 @@ fn synchro_rebuild_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::Js
         };
         insert_staged_records(client, &session, &staged_records)
             .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
-        let response = create_page(client, p_user_id, &session, 0)
-            .unwrap_or_else(|error| pgrx::error!("creating first rebuild page: {error}"));
-        response_json(response)
+        let count = page_count(&session, 0)
+            .unwrap_or_else(|error| pgrx::error!("invalid rebuild count: {error}"));
+        let records = staged_records
+            .into_iter()
+            .take(count)
+            .map(|record| RebuildRecord {
+                table: record.table,
+                pk: record.pk,
+                row: record.row,
+                row_checksum: ChecksumObject::new(record.row_checksum),
+                server_version: record.server_version,
+            })
+            .collect();
+        build_page(client, p_user_id, &session, 0, records)
+            .unwrap_or_else(|error| pgrx::error!("creating first rebuild page: {error}"))
     })
 }
 
@@ -602,6 +675,122 @@ fn session_is_current(
         && session.retention_generation == scope.retention_generation
 }
 
+fn verify_staged_record(
+    row: crate::read_snapshot::SnapshotRow<'_, '_>,
+    prepared_table: &PreparedTable<'_>,
+    boundary: &StreamBoundary,
+) -> Result<StagedRecord, String> {
+    let table = prepared_table.registration;
+    let table_name = row
+        .get_by_name::<String, &str>("table_name")
+        .map_err(|error| format!("reading rebuild table_name: {error}"))?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "rebuild table_name is missing".to_string())?;
+    let record_id = row
+        .get_by_name::<String, &str>("record_id")
+        .map_err(|error| format!("reading rebuild record_id: {error}"))?
+        .ok_or_else(|| "rebuild record_id is missing".to_string())?;
+    if table.table_name != table_name {
+        return Err("rebuild edge table identity is invalid".to_string());
+    }
+    let edge_checksum = row
+        .get_by_name::<Vec<u8>, &str>("edge_checksum")
+        .map_err(|error| format!("reading rebuild edge checksum: {error}"))?
+        .ok_or_else(|| "rebuild edge checksum is missing".to_string())?;
+    let captured_checksum = row
+        .get_by_name::<Vec<u8>, &str>("captured_checksum")
+        .map_err(|error| format!("reading rebuild captured checksum: {error}"))?
+        .ok_or_else(|| "rebuild captured row is missing".to_string())?;
+    let row_checksum = decode_digest(
+        captured_checksum,
+        "rebuild captured checksum must contain exactly 32 octets",
+    )?;
+    if edge_checksum.as_slice() != row_checksum.as_bytes() {
+        return Err("rebuild edge checksum differs from captured row".to_string());
+    }
+    let edge_version = row
+        .get_by_name::<String, &str>("edge_row_version")
+        .map_err(|error| format!("reading rebuild edge version: {error}"))?
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| "rebuild edge version is missing".to_string())?;
+    let server_version = row
+        .get_by_name::<String, &str>("captured_row_version")
+        .map_err(|error| format!("reading rebuild captured version: {error}"))?
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| "rebuild captured version is missing".to_string())?;
+    if edge_version != server_version {
+        return Err("rebuild edge version differs from captured row".to_string());
+    }
+    let deleted = row
+        .get_by_name::<bool, &str>("captured_deleted")
+        .map_err(|error| format!("reading rebuild captured deletion state: {error}"))?
+        .ok_or_else(|| "rebuild captured deletion state is missing".to_string())?;
+    if deleted {
+        return Err("rebuild edge references a captured tombstone".to_string());
+    }
+    let source_stream_generation = snapshot_required_text(&row, "source_stream_generation")?;
+    let captured_generation = snapshot_required_positive_i64(&row, "registry_generation")?;
+    if source_stream_generation != boundary.stream_generation
+        || captured_generation != table.registry_generation
+    {
+        return Err("rebuild captured row binding is invalid".to_string());
+    }
+    let source_reset_id = row
+        .get_by_name::<String, &str>("source_reset_id")
+        .map_err(|error| format!("reading rebuild reset provenance: {error}"))?;
+    if source_reset_id.is_some() {
+        let reset_stream_generation = snapshot_required_text(&row, "reset_stream_generation")?;
+        let reset_lifecycle = snapshot_required_text(&row, "reset_lifecycle")?;
+        let source_commit_lsn = row
+            .get_by_name::<String, &str>("source_commit_lsn")
+            .map_err(|error| format!("reading rebuild source LSN: {error}"))?;
+        let source_event_ordinal = row
+            .get_by_name::<i64, &str>("source_event_ordinal")
+            .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?;
+        if reset_stream_generation != boundary.stream_generation
+            || !matches!(reset_lifecycle.as_str(), "activated" | "cleanup_complete")
+            || source_commit_lsn.is_some()
+            || source_event_ordinal.is_some()
+        {
+            return Err("rebuild reset baseline binding is invalid".to_string());
+        }
+    } else {
+        let source_commit_lsn = snapshot_required_text(&row, "source_commit_lsn")?;
+        row.get_by_name::<i64, &str>("source_event_ordinal")
+            .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?
+            .filter(|ordinal| *ordinal >= 0)
+            .ok_or_else(|| "rebuild source event ordinal is invalid".to_string())?;
+        let source_position = StreamPosition::transaction_end(&source_commit_lsn)?;
+        if !matches!(&boundary.position, StreamPosition::TransactionEnd { .. })
+            || source_position > boundary.position
+        {
+            return Err("rebuild captured row is outside the snapshot boundary".to_string());
+        }
+    }
+    let row = row
+        .get_by_name::<pgrx::JsonB, &str>("row_data")
+        .map_err(|error| format!("reading rebuild captured row: {error}"))?
+        .map(|value| value.0)
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| "rebuild captured row is missing".to_string())?;
+    let canonical = prepared_table.canonicalize(row, &record_id, &server_version)?;
+    if canonical.digest != row_checksum {
+        return Err("rebuild captured row checksum does not match".to_string());
+    }
+    let pk = serde_json::Value::Object(serde_json::Map::from_iter([(
+        table.primary_key_field_id.clone(),
+        canonical.primary_key,
+    )]));
+    Ok(StagedRecord {
+        table: table.table_id.clone(),
+        row_identity: canonical.identity,
+        pk,
+        row: canonical.data,
+        row_checksum,
+        server_version,
+    })
+}
+
 fn stage_records(
     client: &SpiClient<'_>,
     snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
@@ -610,8 +799,20 @@ fn stage_records(
     schema_hash: &str,
     boundary: &StreamBoundary,
 ) -> Result<(Vec<StagedRecord>, ChecksumObject), String> {
-    let rows = snapshot
-        .select(
+    let mut registrations = HashMap::with_capacity(registry.len());
+    for table in registry {
+        if registrations
+            .insert(table.relation_id.as_str(), table)
+            .is_some()
+        {
+            return Err("duplicate rebuild relation".to_string());
+        }
+    }
+    let mut staged = Vec::new();
+    let mut hashes = HashMap::new();
+    let mut prepared = HashMap::new();
+    snapshot
+        .for_each_chunk(
             "SELECT edge.relation_id::text AS relation_id,
                     edge.table_name,
                     edge.record_id,
@@ -634,151 +835,38 @@ fn stage_records(
                AND captured.record_id = edge.record_id
               LEFT JOIN sync_stream_resets source_reset
                 ON source_reset.reset_id = captured.source_reset_id
-             WHERE edge.bucket_id = $1
-             ORDER BY edge.relation_id, edge.record_id",
+             WHERE edge.bucket_id = $1",
             &[scope_id.into()],
+            1000,
+            |rows| -> Result<(), String> {
+                for row in rows {
+                    let relation_id = row
+                        .get_by_name::<String, &str>("relation_id")
+                        .map_err(|error| format!("reading rebuild relation_id: {error}"))?
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "rebuild relation_id is missing".to_string())?;
+                    let table = *registrations
+                        .get(relation_id.as_str())
+                        .ok_or_else(|| "rebuild edge relation is not registered".to_string())?;
+                    let prepared_table = match prepared.entry(table.relation_id.as_str()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let generation = table.registry_generation;
+                            let hash = match hashes.entry(generation) {
+                                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    *entry.insert(schema_hash_for_generation(client, generation)?)
+                                }
+                            };
+                            entry.insert(PreparedTable::new(table, hash)?)
+                        }
+                    };
+                    staged.push(verify_staged_record(row, prepared_table, boundary)?);
+                }
+                Ok(())
+            },
         )
-        .map_err(|error| format!("loading rebuild source projections: {error}"))?;
-
-    let mut staged = Vec::with_capacity(rows.len());
-    let mut schema_hashes_by_generation = std::collections::HashMap::<i64, SchemaHash>::new();
-    for row in &rows {
-        let relation_id = row
-            .get_by_name::<String, &str>("relation_id")
-            .map_err(|error| format!("reading rebuild relation_id: {error}"))?
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "rebuild relation_id is missing".to_string())?;
-        let table_name = row
-            .get_by_name::<String, &str>("table_name")
-            .map_err(|error| format!("reading rebuild table_name: {error}"))?
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "rebuild table_name is missing".to_string())?;
-        let record_id = row
-            .get_by_name::<String, &str>("record_id")
-            .map_err(|error| format!("reading rebuild record_id: {error}"))?
-            .ok_or_else(|| "rebuild record_id is missing".to_string())?;
-        let table = registry
-            .iter()
-            .find(|table| table.relation_id == relation_id)
-            .ok_or_else(|| "rebuild edge relation is not registered".to_string())?;
-        if table.table_name != table_name {
-            return Err("rebuild edge table identity is invalid".to_string());
-        }
-        let edge_checksum = row
-            .get_by_name::<Vec<u8>, &str>("edge_checksum")
-            .map_err(|error| format!("reading rebuild edge checksum: {error}"))?
-            .ok_or_else(|| "rebuild edge checksum is missing".to_string())?;
-        let captured_checksum = row
-            .get_by_name::<Vec<u8>, &str>("captured_checksum")
-            .map_err(|error| format!("reading rebuild captured checksum: {error}"))?
-            .ok_or_else(|| "rebuild captured row is missing".to_string())?;
-        let row_checksum = decode_digest(
-            captured_checksum,
-            "rebuild captured checksum must contain exactly 32 octets",
-        )?;
-        if edge_checksum.as_slice() != row_checksum.as_bytes() {
-            return Err("rebuild edge checksum differs from captured row".to_string());
-        }
-        let edge_version = row
-            .get_by_name::<String, &str>("edge_row_version")
-            .map_err(|error| format!("reading rebuild edge version: {error}"))?
-            .filter(|version| !version.is_empty())
-            .ok_or_else(|| "rebuild edge version is missing".to_string())?;
-        let server_version = row
-            .get_by_name::<String, &str>("captured_row_version")
-            .map_err(|error| format!("reading rebuild captured version: {error}"))?
-            .filter(|version| !version.is_empty())
-            .ok_or_else(|| "rebuild captured version is missing".to_string())?;
-        if edge_version != server_version {
-            return Err("rebuild edge version differs from captured row".to_string());
-        }
-        let deleted = row
-            .get_by_name::<bool, &str>("captured_deleted")
-            .map_err(|error| format!("reading rebuild captured deletion state: {error}"))?
-            .ok_or_else(|| "rebuild captured deletion state is missing".to_string())?;
-        if deleted {
-            return Err("rebuild edge references a captured tombstone".to_string());
-        }
-        let source_stream_generation = snapshot_required_text(&row, "source_stream_generation")?;
-        let captured_generation = snapshot_required_positive_i64(&row, "registry_generation")?;
-        if source_stream_generation != boundary.stream_generation
-            || captured_generation != table.registry_generation
-        {
-            return Err("rebuild captured row binding is invalid".to_string());
-        }
-        let source_reset_id = row
-            .get_by_name::<String, &str>("source_reset_id")
-            .map_err(|error| format!("reading rebuild reset provenance: {error}"))?;
-        if source_reset_id.is_some() {
-            let reset_stream_generation = snapshot_required_text(&row, "reset_stream_generation")?;
-            let reset_lifecycle = snapshot_required_text(&row, "reset_lifecycle")?;
-            let source_commit_lsn = row
-                .get_by_name::<String, &str>("source_commit_lsn")
-                .map_err(|error| format!("reading rebuild source LSN: {error}"))?;
-            let source_event_ordinal = row
-                .get_by_name::<i64, &str>("source_event_ordinal")
-                .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?;
-            if reset_stream_generation != boundary.stream_generation
-                || !matches!(reset_lifecycle.as_str(), "activated" | "cleanup_complete")
-                || source_commit_lsn.is_some()
-                || source_event_ordinal.is_some()
-            {
-                return Err("rebuild reset baseline binding is invalid".to_string());
-            }
-        } else {
-            let source_commit_lsn = snapshot_required_text(&row, "source_commit_lsn")?;
-            row.get_by_name::<i64, &str>("source_event_ordinal")
-                .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?
-                .filter(|ordinal| *ordinal >= 0)
-                .ok_or_else(|| "rebuild source event ordinal is invalid".to_string())?;
-            let source_position = StreamPosition::transaction_end(&source_commit_lsn)?;
-            if !matches!(&boundary.position, StreamPosition::TransactionEnd { .. })
-                || source_position > boundary.position
-            {
-                return Err("rebuild captured row is outside the snapshot boundary".to_string());
-            }
-        }
-        let row = row
-            .get_by_name::<pgrx::JsonB, &str>("row_data")
-            .map_err(|error| format!("reading rebuild captured row: {error}"))?
-            .map(|value| value.0)
-            .filter(serde_json::Value::is_object)
-            .ok_or_else(|| "rebuild captured row is missing".to_string())?;
-        let source_schema_hash = match schema_hashes_by_generation.get(&table.registry_generation) {
-            Some(schema_hash) => *schema_hash,
-            None => {
-                let schema_hash = schema_hash_for_generation(client, table.registry_generation)?;
-                schema_hashes_by_generation.insert(table.registry_generation, schema_hash);
-                schema_hash
-            }
-        };
-        let computed = synced_row_digest_with_schema_hash(
-            table,
-            &row,
-            &record_id,
-            &server_version,
-            source_schema_hash,
-        )?;
-        if computed != row_checksum {
-            return Err("rebuild captured row checksum does not match".to_string());
-        }
-        let primary_key = row_primary_key_json(table, &record_id)?;
-        let canonical_table = canonical_table(table)?;
-        let row_identity = row_identity(
-            &canonical_table,
-            &serde_json::to_string(&primary_key)
-                .map_err(|error| format!("encoding rebuild primary key: {error}"))?,
-        )
-        .map_err(|error| format!("encoding rebuild row identity: {error}"))?;
-        staged.push(StagedRecord {
-            table: table.table_id.clone(),
-            row_identity: row_identity.into_bytes(),
-            pk: contract_pk_value(registry, &table.table_name, &record_id),
-            row,
-            row_checksum,
-            server_version,
-        });
-    }
+        .map_err(|error| format!("loading rebuild source projections: {error}"))??;
     staged.sort_by(|left, right| {
         left.table
             .as_bytes()
@@ -890,64 +978,60 @@ fn create_session(
         .and_then(parse_session)
 }
 
-const REBUILD_STAGE_INSERT_CHUNK_SIZE: usize = 256;
+const REBUILD_STAGE_INSERT_CHUNK_SIZE: usize = 1000;
 
 fn insert_staged_records(
     client: &mut SpiClient<'_>,
     session: &RebuildSession,
     records: &[StagedRecord],
 ) -> Result<(), String> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    for (chunk_index, chunk) in records.chunks(REBUILD_STAGE_INSERT_CHUNK_SIZE).enumerate() {
-        let base_ordinal = chunk_index * REBUILD_STAGE_INSERT_CHUNK_SIZE;
-        let staged = chunk
-            .iter()
-            .enumerate()
-            .map(|(offset, record)| {
-                Ok(serde_json::json!({
-                    "row_ordinal": i64::try_from(base_ordinal + offset)
-                        .map_err(|_| "rebuild row ordinal exceeds int64")?,
-                    "table_id": record.table,
-                    "row_identity_hex": encode_hex(&record.row_identity),
-                    "primary_key": record.pk,
-                    "row_data": record.row,
-                    "row_checksum_hex": record.row_checksum.to_lower_hex(),
-                    "server_version": record.server_version,
-                }))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        client
+    let mut base = 0i64;
+    for chunk in encoded_batches(records, REBUILD_STAGE_INSERT_CHUNK_SIZE, |record| {
+        // Include both JSON datums, binary identity, text fields and space
+        // for the digest and array element headers.
+        (
+            (&record.row, &record.pk),
+            record.table.len() + record.row_identity.len() + record.server_version.len() + 128,
+        )
+    })? {
+        let arrays = column_arrays!(
+            chunk,
+            |record| tables = record.table.as_str(),
+            identities = record.row_identity.as_slice(),
+            keys = pgrx::JsonB(record.pk.clone()),
+            rows = pgrx::JsonB(record.row.clone()),
+            checksums = record.row_checksum.as_bytes().as_slice(),
+            versions = record.server_version.as_str(),
+        )?;
+        let mut params = vec![session.session_id.as_str().into(), base.into()];
+        params.extend(arrays);
+        let inserted = client
             .update(
                 "INSERT INTO sync_rebuild_staged_rows (
                      session_id, row_ordinal, table_id, row_identity,
                      primary_key, row_data, row_checksum, server_version
                  )
-                 SELECT $1::uuid,
-                        stage.row_ordinal,
-                        stage.table_id,
-                        decode(stage.row_identity_hex, 'hex'),
-                        stage.primary_key,
-                        stage.row_data,
-                        decode(stage.row_checksum_hex, 'hex'),
-                        stage.server_version
-                 FROM jsonb_to_recordset($2::jsonb) AS stage(
-                     row_ordinal bigint,
-                     table_id text,
-                     row_identity_hex text,
-                     primary_key jsonb,
-                     row_data jsonb,
-                     row_checksum_hex text,
-                     server_version text
-                 )",
+                 SELECT $1::uuid, $2 + (stage.ordinality - 1),
+                        stage.table_id, stage.row_identity, stage.primary_key,
+                        stage.row_data, stage.row_checksum, stage.server_version
+                 FROM unnest($3::text[], $4::bytea[], $5::jsonb[],
+                             $6::jsonb[], $7::bytea[], $8::text[])
+                 WITH ORDINALITY AS stage(table_id, row_identity, primary_key,
+                                          row_data, row_checksum, server_version, ordinality)
+                 RETURNING row_ordinal",
                 None,
-                &[
-                    session.session_id.as_str().into(),
-                    pgrx::JsonB(serde_json::Value::Array(staged)).into(),
-                ],
+                &params,
             )
             .map_err(|error| format!("staging rebuild rows: {error}"))?;
+        if inserted.len() != chunk.len() {
+            return Err("rebuild staging count differs".to_string());
+        }
+        base = base
+            .checked_add(i64::try_from(chunk.len()).map_err(|_| "invalid chunk length")?)
+            .ok_or("rebuild row ordinal exceeds int64")?;
+    }
+    if base != session.staged_row_count {
+        return Err("rebuild staged snapshot is incomplete".to_string());
     }
     Ok(())
 }
@@ -984,17 +1068,21 @@ fn load_stored_page(
     Ok(Some(response))
 }
 
+fn page_count(session: &RebuildSession, row_ordinal: i64) -> Result<usize, String> {
+    if row_ordinal < 0 || row_ordinal > session.staged_row_count {
+        return Err("rebuild page ordinal is outside the staged snapshot".to_string());
+    }
+    usize::try_from((session.staged_row_count - row_ordinal).min(session.page_limit))
+        .map_err(|_| "rebuild page count is invalid".to_string())
+}
+
 fn create_page(
     client: &mut SpiClient<'_>,
     user_id: &str,
     session: &RebuildSession,
     row_ordinal: i64,
-) -> Result<RebuildResponse, String> {
-    if row_ordinal < 0 || row_ordinal > session.staged_row_count {
-        return Err("rebuild page ordinal is outside the staged snapshot".to_string());
-    }
-    let remaining = session.staged_row_count - row_ordinal;
-    let count = remaining.min(session.page_limit);
+) -> Result<RebuildOutput, String> {
+    let count = page_count(session, row_ordinal)?;
     let rows = client
         .select(
             "SELECT row_ordinal, table_id, primary_key, row_data, row_checksum, server_version
@@ -1006,11 +1094,13 @@ fn create_page(
             &[
                 session.session_id.as_str().into(),
                 row_ordinal.into(),
-                count.into(),
+                i64::try_from(count)
+                    .map_err(|_| "invalid page count")?
+                    .into(),
             ],
         )
         .map_err(|error| format!("reading staged rebuild page: {error}"))?;
-    if rows.len() != usize::try_from(count).map_err(|_| "rebuild page count is invalid")? {
+    if rows.len() != count {
         return Err("staged rebuild rows are incomplete".to_string());
     }
     let mut records = Vec::with_capacity(rows.len());
@@ -1047,6 +1137,20 @@ fn create_page(
             server_version: required_text(&row, "server_version", "rebuild ")?,
         });
     }
+    build_page(client, user_id, session, row_ordinal, records)
+}
+
+fn build_page(
+    client: &mut SpiClient<'_>,
+    user_id: &str,
+    session: &RebuildSession,
+    row_ordinal: i64,
+    records: Vec<RebuildRecord>,
+) -> Result<RebuildOutput, String> {
+    if records.len() != page_count(session, row_ordinal)? {
+        return Err("staged rebuild rows are incomplete".to_string());
+    }
+    let count = i64::try_from(records.len()).map_err(|_| "invalid rebuild page size")?;
     let next_row_ordinal = row_ordinal
         .checked_add(count)
         .ok_or_else(|| "rebuild page ordinal overflow".to_string())?;
@@ -1104,31 +1208,14 @@ fn create_page(
     response
         .validate()
         .map_err(|error| format!("rebuild page violates the contract: {error}"))?;
-    store_page(client, session, row_ordinal, &response)?;
-    Ok(response)
-}
-
-fn store_page(
-    client: &mut SpiClient<'_>,
-    session: &RebuildSession,
-    row_ordinal: i64,
-    response: &RebuildResponse,
-) -> Result<(), String> {
-    let response = serde_json::to_value(response)
-        .map_err(|error| format!("encoding rebuild page for replay: {error}"))?;
-    client
-        .update(
-            "INSERT INTO sync_rebuild_pages (session_id, next_row_ordinal, response)
-             VALUES ($1::uuid, $2, $3)",
-            None,
-            &[
-                session.session_id.as_str().into(),
-                row_ordinal.into(),
-                pgrx::JsonB(response).into(),
-            ],
-        )
-        .map_err(|error| format!("storing rebuild page replay: {error}"))?;
-    Ok(())
+    Ok(RebuildOutput::NewPage {
+        session_id: session.session_id.clone(),
+        ordinal: row_ordinal,
+        response: pgrx::JsonB(
+            serde_json::to_value(response)
+                .map_err(|error| format!("encoding rebuild page for replay: {error}"))?,
+        ),
+    })
 }
 
 fn snapshot_required_text(
@@ -1158,24 +1245,24 @@ fn required_positive_i64(row: &SpiHeapTupleData<'_>, name: &str) -> Result<i64, 
         .ok_or_else(|| format!("rebuild {name} is invalid"))
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        value.push(HEX[usize::from(byte >> 4)] as char);
-        value.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    value
-}
-
-fn response_json(response: RebuildResponse) -> pgrx::JsonB {
-    pgrx::JsonB(
+fn response_json(response: RebuildResponse) -> RebuildOutput {
+    RebuildOutput::Immediate(pgrx::JsonB(
         serde_json::to_value(response)
             .unwrap_or_else(|error| pgrx::error!("encoding rebuild response: {error}")),
-    )
+    ))
 }
 
-fn invalid_request_response() -> pgrx::JsonB {
+fn protocol_error_response(
+    code: ProtocolErrorCode,
+    message: &str,
+    retryable: bool,
+) -> RebuildOutput {
+    RebuildOutput::Immediate(crate::client::protocol_error_response(
+        code, message, retryable,
+    ))
+}
+
+fn invalid_request_response() -> RebuildOutput {
     protocol_error_response(
         ProtocolErrorCode::InvalidRequest,
         "invalid rebuild request",
@@ -1183,7 +1270,7 @@ fn invalid_request_response() -> pgrx::JsonB {
     )
 }
 
-fn integrity_failure_response() -> pgrx::JsonB {
+fn integrity_failure_response() -> RebuildOutput {
     protocol_error_response(
         ProtocolErrorCode::SyncIntegrityFailure,
         "rebuild state is inconsistent",
@@ -1193,12 +1280,12 @@ fn integrity_failure_response() -> pgrx::JsonB {
 
 // Rebuild failure details can contain record identity, row values, or SQL text.
 // The log names only the fixed rebuild operation.
-fn integrity_failure_with_log(operation: &str) -> pgrx::JsonB {
+fn integrity_failure_with_log(operation: &str) -> RebuildOutput {
     pgrx::warning!("rebuild {} failed", operation);
     integrity_failure_response()
 }
 
-fn rebuild_restart_response(scope_id: &str) -> pgrx::JsonB {
+fn rebuild_restart_response(scope_id: &str) -> RebuildOutput {
     let response = ErrorResponse {
         error: ErrorBody {
             code: ProtocolErrorCode::RebuildRestartRequired,
@@ -1221,8 +1308,7 @@ fn rebuild_restart_response(scope_id: &str) -> pgrx::JsonB {
     response
         .validate()
         .unwrap_or_else(|error| pgrx::error!("encoding rebuild restart response: {error}"));
-    pgrx::JsonB(
-        serde_json::to_value(response)
-            .unwrap_or_else(|error| pgrx::error!("encoding rebuild restart response: {error}")),
-    )
+    RebuildOutput::Immediate(pgrx::JsonB(serde_json::to_value(response).unwrap_or_else(
+        |error| pgrx::error!("encoding rebuild restart response: {error}"),
+    )))
 }

@@ -117,14 +117,7 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
-	if mapPGError(w, resp) {
-		return
-	}
-
-	if h.capabilitiesHeader != "" {
-		w.Header().Set("X-Synchro-Capabilities", h.capabilitiesHeader)
-	}
-	if ok, compressed := writeJSONBResponse(w, r, resp); ok && h.observer != nil {
+	if ok, compressed := writeSyncResponse(w, r, resp, h.capabilitiesHeader); ok && h.observer != nil {
 		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/connect", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
 	}
 }
@@ -173,11 +166,7 @@ func (h *Handler) servePull(w http.ResponseWriter, r *http.Request) {
 		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
-	if mapPGError(w, resp) {
-		return
-	}
-
-	if ok, compressed := writeJSONBResponse(w, r, resp); ok && h.observer != nil {
+	if ok, compressed := writeSyncResponse(w, r, resp, ""); ok && h.observer != nil {
 		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/pull", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
 	}
 }
@@ -318,11 +307,7 @@ func (h *Handler) serveRebuild(w http.ResponseWriter, r *http.Request) {
 		mapSQLErrorWithContext(r.Context(), w, err)
 		return
 	}
-	if mapPGError(w, resp) {
-		return
-	}
-
-	if ok, compressed := writeJSONBResponse(w, r, resp); ok && h.observer != nil {
+	if ok, compressed := writeSyncResponse(w, r, resp, ""); ok && h.observer != nil {
 		h.observer.ObserveRequest(RequestMetrics{Route: "/sync/rebuild", Status: http.StatusOK, Duration: time.Since(started), Compressed: compressed})
 	}
 }
@@ -378,12 +363,29 @@ func (h *Handler) queryJSONB(ctx context.Context, query string, args ...any) ([]
 	return raw, nil
 }
 
+// writeSyncResponse keeps the error envelope and retry headers intact. Most
+// responses need only the validated token scan, even if rows contain "error".
+func writeSyncResponse(w http.ResponseWriter, r *http.Request, raw []byte, capabilities string) (bool, bool) {
+	body, possibleError, err := jsonnumber.CanonicalizeTokensAndCheckMember(raw, "error")
+	if possibleError && mapPGError(w, raw) {
+		return false, false
+	}
+	if capabilities != "" && err == nil {
+		w.Header().Set("X-Synchro-Capabilities", capabilities)
+	}
+	return writeCanonicalResponse(w, r, body, err)
+}
+
 // writeJSONBResponse writes a successful JSONB function result.
 // PostgreSQL prints JSONB numbers as numeric text, for example 1e-7 as 0.0000001.
 // Native clients accept only RFC 8785 number text, so the writer replaces each
 // number token that differs and keeps every other byte.
 func writeJSONBResponse(w http.ResponseWriter, r *http.Request, raw []byte) (bool, bool) {
 	body, err := jsonnumber.CanonicalizeTokens(raw)
+	return writeCanonicalResponse(w, r, body, err)
+}
+
+func writeCanonicalResponse(w http.ResponseWriter, r *http.Request, body []byte, err error) (bool, bool) {
 	if err != nil {
 		log.Printf("[synchro] JSONB response rejected: %v", err)
 		writeProtocolError(w, http.StatusInternalServerError, "sync_integrity_failure", "sync operation failed", false)

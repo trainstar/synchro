@@ -779,9 +779,26 @@ SECURITY DEFINER
 SET search_path = pg_catalog, synchro, pg_temp
 AS $$
 BEGIN
-    IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    IF TG_OP = 'UPDATE' THEN
         INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
-        VALUES (OLD.bucket_id, pg_current_xact_id())
+        SELECT bucket_id, pg_current_xact_id()
+        FROM (
+            SELECT bucket_id FROM old_edges
+            UNION
+            SELECT bucket_id FROM new_edges
+        ) AS affected
+        ORDER BY bucket_id
+        ON CONFLICT (scope_id) DO UPDATE
+        SET edge_change_xid = EXCLUDED.edge_change_xid,
+            schema_hash = NULL,
+            digest = NULL
+        WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
+           OR cache.digest IS NOT NULL;
+    ELSE
+        INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
+        SELECT bucket_id, pg_current_xact_id()
+        FROM (SELECT DISTINCT bucket_id FROM changed_edges) AS affected
+        ORDER BY bucket_id
         ON CONFLICT (scope_id) DO UPDATE
         SET edge_change_xid = EXCLUDED.edge_change_xid,
             schema_hash = NULL,
@@ -789,18 +806,6 @@ BEGIN
         WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
            OR cache.digest IS NOT NULL;
     END IF;
-
-    IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND NEW.bucket_id IS DISTINCT FROM OLD.bucket_id) THEN
-        INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
-        VALUES (NEW.bucket_id, pg_current_xact_id())
-        ON CONFLICT (scope_id) DO UPDATE
-        SET edge_change_xid = EXCLUDED.edge_change_xid,
-            schema_hash = NULL,
-            digest = NULL
-        WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
-           OR cache.digest IS NOT NULL;
-    END IF;
-
     RETURN NULL;
 END;
 $$;
@@ -811,9 +816,20 @@ BEFORE INSERT OR UPDATE OR DELETE ON sync_bucket_edges
 FOR EACH STATEMENT EXECUTE FUNCTION sync_lock_scope_digest_boundary();
 
 DROP TRIGGER IF EXISTS sync_invalidate_scope_digest ON sync_bucket_edges;
-CREATE TRIGGER sync_invalidate_scope_digest
-AFTER INSERT OR UPDATE OR DELETE ON sync_bucket_edges
-FOR EACH ROW EXECUTE FUNCTION sync_invalidate_scope_digest();
+CREATE TRIGGER sync_invalidate_scope_digest_insert
+AFTER INSERT ON sync_bucket_edges
+REFERENCING NEW TABLE AS changed_edges
+FOR EACH STATEMENT EXECUTE FUNCTION sync_invalidate_scope_digest();
+
+CREATE TRIGGER sync_invalidate_scope_digest_update
+AFTER UPDATE ON sync_bucket_edges
+REFERENCING OLD TABLE AS old_edges NEW TABLE AS new_edges
+FOR EACH STATEMENT EXECUTE FUNCTION sync_invalidate_scope_digest();
+
+CREATE TRIGGER sync_invalidate_scope_digest_delete
+AFTER DELETE ON sync_bucket_edges
+REFERENCING OLD TABLE AS changed_edges
+FOR EACH STATEMENT EXECUTE FUNCTION sync_invalidate_scope_digest();
 
 CREATE TABLE IF NOT EXISTS sync_rule_failures (
     id BIGSERIAL PRIMARY KEY,
@@ -1804,7 +1820,10 @@ DECLARE
     v_ordinal BIGINT;
     v_registration_kind TEXT;
     v_table_id UUID;
-    v_key_columns TEXT[];
+    v_key_columns JSONB;
+    v_key_column TEXT;
+    v_old_row JSONB;
+    v_new_row JSONB;
     v_old_record_id TEXT;
     v_new_record_id TEXT;
     v_old_capture_key JSONB;
@@ -1826,13 +1845,12 @@ BEGIN
         RAISE EXCEPTION 'capture fence registration kind is invalid'
             USING ERRCODE = '22023';
     END IF;
-    SELECT array_agg(key_column ORDER BY ordinal)
-      INTO v_key_columns
-      FROM jsonb_array_elements_text(TG_ARGV[3]::jsonb)
-           WITH ORDINALITY AS key_columns(key_column, ordinal);
-    IF v_key_columns IS NULL
-       OR cardinality(v_key_columns) <> 1
-       OR v_key_columns[1] = '' THEN
+    v_key_columns := TG_ARGV[3]::jsonb;
+    v_key_column := v_key_columns ->> 0;
+    IF jsonb_typeof(v_key_columns) IS DISTINCT FROM 'array'
+       OR jsonb_array_length(v_key_columns) <> 1
+       OR jsonb_typeof(v_key_columns -> 0) IS DISTINCT FROM 'string'
+       OR v_key_column = '' THEN
         RAISE EXCEPTION 'capture fence key metadata is invalid'
             USING ERRCODE = '22023';
     END IF;
@@ -1851,26 +1869,20 @@ BEGIN
         pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
     );
     IF TG_OP <> 'INSERT' THEN
-        SELECT jsonb_object_agg(key_column, row_data -> key_column)
-          INTO v_old_capture_key
-          FROM unnest(v_key_columns) AS key_columns(key_column)
-          CROSS JOIN LATERAL (SELECT to_jsonb(OLD) AS row_data) AS old_row;
+        v_old_row := to_jsonb(OLD);
+        IF v_registration_kind = 'synced' THEN
+            v_old_record_id := v_old_row ->> v_key_column;
+        ELSE
+            v_old_capture_key := jsonb_build_object(v_key_column, v_old_row -> v_key_column);
+        END IF;
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        SELECT jsonb_object_agg(key_column, row_data -> key_column)
-          INTO v_new_capture_key
-          FROM unnest(v_key_columns) AS key_columns(key_column)
-          CROSS JOIN LATERAL (SELECT to_jsonb(NEW) AS row_data) AS new_row;
-    END IF;
-    IF v_registration_kind = 'synced' THEN
-        IF v_old_capture_key IS NOT NULL THEN
-            v_old_record_id := v_old_capture_key ->> v_key_columns[1];
+        v_new_row := to_jsonb(NEW);
+        IF v_registration_kind = 'synced' THEN
+            v_new_record_id := v_new_row ->> v_key_column;
+        ELSE
+            v_new_capture_key := jsonb_build_object(v_key_column, v_new_row -> v_key_column);
         END IF;
-        IF v_new_capture_key IS NOT NULL THEN
-            v_new_record_id := v_new_capture_key ->> v_key_columns[1];
-        END IF;
-        v_old_capture_key := NULL;
-        v_new_capture_key := NULL;
     END IF;
 
     v_ordinal := COALESCE(
@@ -1887,7 +1899,7 @@ BEGIN
     v_deleted := TG_OP = 'DELETE';
     IF v_registration_kind = 'synced' AND TG_OP <> 'DELETE' AND TG_ARGV[4] <> '' THEN
         v_deleted := COALESCE(
-            (to_jsonb(NEW) -> TG_ARGV[4]) <> 'null'::jsonb,
+            (v_new_row -> TG_ARGV[4]) <> 'null'::jsonb,
             false
         );
     END IF;
@@ -2430,12 +2442,12 @@ AS 'MODULE_PATHNAME', 'synchro_readiness_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:96
+-- synchro-pg/src/rebuild.rs:155
 -- synchro_pg::rebuild::synchro_rebuild
 CREATE  FUNCTION "synchro_rebuild"(
 	"p_user_id" TEXT, /* &str */
 	"p_request" jsonb /* pgrx::datum::json::JsonB */
-) RETURNS jsonb /* pgrx::datum::json::JsonB */
+) RETURNS jsonb /* synchro_pg::rebuild::RebuildOutput */
 STRICT
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'synchro_rebuild_contract_wrapper';
@@ -2525,7 +2537,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:944
+-- synchro-pg/src/bgworker.rs:956
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2652,7 +2664,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2097
+-- synchro-pg/src/lib.rs:2109
 -- finalize
 
 DO $roles$

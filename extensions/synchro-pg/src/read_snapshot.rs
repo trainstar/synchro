@@ -1,3 +1,6 @@
+use std::any::TypeId;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::os::raw::c_char;
@@ -85,6 +88,7 @@ impl<'a> PinnedReadSnapshot<'a> {
         Ok(SnapshotTable {
             tuptable,
             len,
+            columns: RefCell::default(),
             _snapshot: PhantomData,
         })
     }
@@ -162,6 +166,7 @@ impl<'a> PinnedReadSnapshot<'a> {
                 SnapshotTable {
                     tuptable,
                     len: count,
+                    columns: RefCell::default(),
                     _snapshot: PhantomData,
                 }
             };
@@ -252,6 +257,9 @@ impl SnapshotOwnedValue for pgrx::JsonB {
 pub(crate) struct SnapshotTable<'s> {
     tuptable: *mut pg_sys::SPITupleTable,
     len: usize,
+    // Column metadata is valid only for this tuple descriptor. Include the
+    // Rust type so a second reader cannot bypass the compatible OID check.
+    columns: RefCell<HashMap<String, (TypeId, i32, pg_sys::Oid)>>,
     _snapshot: PhantomData<&'s ()>,
 }
 
@@ -333,17 +341,29 @@ impl SnapshotRow<'_, '_> {
         if self.table.tuptable.is_null() || self.index >= self.table.len {
             return Err(SpiError::InvalidPosition);
         }
-        let col_name = CString::new(name.as_ref()).map_err(|_| SpiError::InvalidPosition)?;
+        let name = name.as_ref();
+        let tupdesc = unsafe { (*self.table.tuptable).tupdesc };
+        let cached = self.table.columns.borrow().get(name).copied();
+        let (fnumber, type_oid) = match cached {
+            Some((ty, index, oid)) if ty == TypeId::of::<T>() => (index, oid),
+            _ => {
+                let col_name = CString::new(name).map_err(|_| SpiError::InvalidPosition)?;
+                let index = unsafe { pg_sys::SPI_fnumber(tupdesc, col_name.as_ptr()) };
+                if index <= 0 {
+                    return Err(SpiError::InvalidPosition);
+                }
+                let oid = unsafe { pg_sys::SPI_gettypeid(tupdesc, index) };
+                if !T::is_compatible_oid(oid) {
+                    return Err(SpiError::InvalidPosition);
+                }
+                self.table
+                    .columns
+                    .borrow_mut()
+                    .insert(name.to_owned(), (TypeId::of::<T>(), index, oid));
+                (index, oid)
+            }
+        };
         unsafe {
-            let tupdesc = (*self.table.tuptable).tupdesc;
-            let fnumber = pg_sys::SPI_fnumber(tupdesc, col_name.as_ptr());
-            if fnumber <= 0 {
-                return Err(SpiError::InvalidPosition);
-            }
-            let type_oid = pg_sys::SPI_gettypeid(tupdesc, fnumber);
-            if !T::is_compatible_oid(type_oid) {
-                return Err(SpiError::InvalidPosition);
-            }
             let heap_tuple = *(*self.table.tuptable).vals.add(self.index);
             let mut is_null = false;
             let datum = pg_sys::SPI_getbinval(heap_tuple, tupdesc, fnumber, &mut is_null);

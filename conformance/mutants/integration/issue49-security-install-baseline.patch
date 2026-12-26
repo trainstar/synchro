@@ -16,8 +16,8 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2097
-+-- synchro-pg/src/lib.rs:2101
+--- synchro-pg/src/lib.rs:2109
++-- synchro-pg/src/lib.rs:2113
  -- finalize
  
  DO $roles$

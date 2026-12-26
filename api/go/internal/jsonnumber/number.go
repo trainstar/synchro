@@ -3,6 +3,7 @@
 package jsonnumber
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,19 +37,46 @@ func Canonical(text string) (float64, string, error) {
 // when no token changes. The input must be exactly one complete UTF-8 JSON
 // value. Error text never contains document content.
 func CanonicalizeTokens(document []byte) ([]byte, error) {
+	return canonicalizeTokens(document, nil, nil)
+}
+
+// CanonicalizeTokensAndCheckMember also flags possible top-level object members
+// during the number scan. The caller resolves escaped keys and duplicate names
+// with encoding/json only when the flag is set.
+func CanonicalizeTokensAndCheckMember(document []byte, name string) ([]byte, bool, error) {
+	var possible bool
+	result, err := canonicalizeTokens(document, []byte(name), &possible)
+	return result, possible, err
+}
+
+func canonicalizeTokens(document, name []byte, possible *bool) ([]byte, error) {
 	// json.Valid owns the grammar and rejects trailing input. In valid JSON,
 	// only a number starts with '-' or a digit outside a string.
 	if !utf8.Valid(document) || !json.Valid(document) {
 		return nil, errMalformedDocument
 	}
 	var output []byte
-	copied := 0
+	copied, depth := 0, 0
 	for index := 0; index < len(document); {
 		switch character := document[index]; {
+		case character == '{' || character == '[':
+			depth++
+			index++
+		case character == '}' || character == ']':
+			depth--
+			index++
 		case character == '"':
+			start := index + 1
 			for index++; document[index] != '"'; index++ {
 				if document[index] == '\\' {
 					index++
+				}
+			}
+			if possible != nil && depth == 1 && !*possible {
+				token := document[start:index]
+				if bytes.EqualFold(token, name) || bytes.IndexByte(token, '\\') >= 0 {
+					rest := bytes.TrimLeft(document[index+1:], " \r\n\t")
+					*possible = len(rest) > 0 && rest[0] == ':'
 				}
 			}
 			index++
@@ -60,6 +88,10 @@ func CanonicalizeTokens(document []byte) ([]byte, error) {
 			token := string(document[start:index])
 			_, canonical, err := Canonical(token)
 			if err != nil {
+				// An out-of-range number can precede a protocol error member.
+				if possible != nil {
+					*possible = true
+				}
 				return nil, err
 			}
 			if canonical == token {

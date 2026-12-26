@@ -685,3 +685,55 @@
         );
         assert!(retry_page0.0.get("records").is_none());
     }
+
+    #[pg_test]
+    fn test_rebuild_across_staging_chunks_and_page_replay() {
+        setup_test_tables();
+        bind_test_wal_progress();
+        register_client("u1", "c1");
+        Spi::run("SELECT tests.materialize_test_orders_inserts(1, 1001, 256)").unwrap();
+        let first = rebuild_client("u1", "c1", "user:u1", None, 1000);
+        assert!(first["error"].is_null(), "{}", first["error"]);
+        assert_eq!(first["records"].as_array().unwrap().len(), 1000);
+        assert!(first["checksum"].is_null());
+        assert_eq!(Spi::get_one::<i64>(
+            "SELECT count(*) FROM sync_rebuild_staged_rows"
+        ).unwrap(), Some(1001));
+        assert_eq!(Spi::get_one::<i64>(
+            "SELECT count(*) FROM sync_rebuild_pages"
+        ).unwrap(), Some(1));
+        assert_eq!(first, rebuild_client("u1", "c1", "user:u1", None, 1000));
+        let last = rebuild_client("u1", "c1", "user:u1", first["cursor"].as_str(), 1000);
+        assert_eq!(last["records"].as_array().unwrap().len(), 1);
+        assert!(last["checksum"].is_object());
+        assert_eq!(last["has_more"], false);
+        let id = field_id("test_orders", "id");
+        for (offset, record) in first["records"].as_array().unwrap().iter()
+            .chain(last["records"].as_array().unwrap()).enumerate() {
+            assert_eq!(record["pk"][&id], format!("31000000-0000-4000-8000-{:012x}", offset+1));
+        }
+    }
+
+    #[pg_test]
+    fn unnest_rejects_unequal_column_lengths_before_binding() {
+        let values = vec![1_i64, 2];
+        let short = vec![true];
+        assert!(crate::spi_helpers::checked_arrays!(2, values, short).is_err());
+    }
+
+    #[pg_test]
+    fn test_snapshot_column_cache_checks_type_and_descriptor() {
+        Spi::connect(|client| {
+            let snapshot = crate::read_snapshot::PinnedReadSnapshot::capture(client);
+            let rows = snapshot.select("SELECT 7::bigint AS value UNION ALL SELECT NULL", &[]).unwrap();
+            let mut iter = rows.iter();
+            let row = iter.next().unwrap();
+            assert_eq!(row.get_by_name::<i64, _>("value").unwrap(), Some(7));
+            assert!(row.get_by_name::<String, _>("value").is_err());
+            assert_eq!(iter.next().unwrap().get_by_name::<i64, _>("value").unwrap(), None);
+            let other = snapshot.select("SELECT 9::bigint AS other, 'abc'::text AS value", &[]).unwrap();
+            let row = other.first().unwrap();
+            assert_eq!(row.get_by_name::<String, _>("value").unwrap().as_deref(), Some("abc"));
+            assert!(row.get_by_name::<i64, _>("value").is_err());
+        });
+    }

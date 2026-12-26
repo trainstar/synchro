@@ -74,7 +74,7 @@ BEGIN
           ON reg.registry_generation = gen.generation
          AND reg.relation_id = edge.relation_id
          AND reg.registration_kind = 'synced'
-         AND reg.composition_class = 'single_scope'
+         AND reg.composition = 'single_scope'
         GROUP BY edge.relation_id, edge.record_id
         HAVING count(DISTINCT edge.bucket_id) > 1
     ) THEN
@@ -158,6 +158,60 @@ END;
 $$;
 ALTER FUNCTION synchro.synchro_replay_registry_activation_requests() OWNER TO synchro_owner;
 
+CREATE OR REPLACE FUNCTION synchro.sync_invalidate_scope_digest()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
+        SELECT bucket_id, pg_current_xact_id()
+        FROM (
+            SELECT bucket_id FROM old_edges
+            UNION
+            SELECT bucket_id FROM new_edges
+        ) AS affected
+        ORDER BY bucket_id
+        ON CONFLICT (scope_id) DO UPDATE
+        SET edge_change_xid = EXCLUDED.edge_change_xid,
+            schema_hash = NULL,
+            digest = NULL
+        WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
+           OR cache.digest IS NOT NULL;
+    ELSE
+        INSERT INTO synchro.sync_scope_digest_cache AS cache (scope_id, edge_change_xid)
+        SELECT bucket_id, pg_current_xact_id()
+        FROM (SELECT DISTINCT bucket_id FROM changed_edges) AS affected
+        ORDER BY bucket_id
+        ON CONFLICT (scope_id) DO UPDATE
+        SET edge_change_xid = EXCLUDED.edge_change_xid,
+            schema_hash = NULL,
+            digest = NULL
+        WHERE cache.edge_change_xid <> EXCLUDED.edge_change_xid
+           OR cache.digest IS NOT NULL;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS sync_invalidate_scope_digest ON synchro.sync_bucket_edges;
+CREATE TRIGGER sync_invalidate_scope_digest_insert
+AFTER INSERT ON synchro.sync_bucket_edges
+REFERENCING NEW TABLE AS changed_edges
+FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
+
+CREATE TRIGGER sync_invalidate_scope_digest_update
+AFTER UPDATE ON synchro.sync_bucket_edges
+REFERENCING OLD TABLE AS old_edges NEW TABLE AS new_edges
+FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
+
+CREATE TRIGGER sync_invalidate_scope_digest_delete
+AFTER DELETE ON synchro.sync_bucket_edges
+REFERENCING OLD TABLE AS changed_edges
+FOR EACH STATEMENT EXECUTE FUNCTION synchro.sync_invalidate_scope_digest();
+
 CREATE OR REPLACE FUNCTION synchro.synchro_capture_fence_record()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -171,7 +225,10 @@ DECLARE
     v_ordinal BIGINT;
     v_registration_kind TEXT;
     v_table_id UUID;
-    v_key_columns TEXT[];
+    v_key_columns JSONB;
+    v_key_column TEXT;
+    v_old_row JSONB;
+    v_new_row JSONB;
     v_old_record_id TEXT;
     v_new_record_id TEXT;
     v_old_capture_key JSONB;
@@ -193,13 +250,12 @@ BEGIN
         RAISE EXCEPTION 'capture fence registration kind is invalid'
             USING ERRCODE = '22023';
     END IF;
-    SELECT array_agg(key_column ORDER BY ordinal)
-      INTO v_key_columns
-      FROM jsonb_array_elements_text(TG_ARGV[3]::jsonb)
-           WITH ORDINALITY AS key_columns(key_column, ordinal);
-    IF v_key_columns IS NULL
-       OR cardinality(v_key_columns) <> 1
-       OR v_key_columns[1] = '' THEN
+    v_key_columns := TG_ARGV[3]::jsonb;
+    v_key_column := v_key_columns ->> 0;
+    IF jsonb_typeof(v_key_columns) IS DISTINCT FROM 'array'
+       OR jsonb_array_length(v_key_columns) <> 1
+       OR jsonb_typeof(v_key_columns -> 0) IS DISTINCT FROM 'string'
+       OR v_key_column = '' THEN
         RAISE EXCEPTION 'capture fence key metadata is invalid'
             USING ERRCODE = '22023';
     END IF;
@@ -218,26 +274,20 @@ BEGIN
         pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
     );
     IF TG_OP <> 'INSERT' THEN
-        SELECT jsonb_object_agg(key_column, row_data -> key_column)
-          INTO v_old_capture_key
-          FROM unnest(v_key_columns) AS key_columns(key_column)
-          CROSS JOIN LATERAL (SELECT to_jsonb(OLD) AS row_data) AS old_row;
+        v_old_row := to_jsonb(OLD);
+        IF v_registration_kind = 'synced' THEN
+            v_old_record_id := v_old_row ->> v_key_column;
+        ELSE
+            v_old_capture_key := jsonb_build_object(v_key_column, v_old_row -> v_key_column);
+        END IF;
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        SELECT jsonb_object_agg(key_column, row_data -> key_column)
-          INTO v_new_capture_key
-          FROM unnest(v_key_columns) AS key_columns(key_column)
-          CROSS JOIN LATERAL (SELECT to_jsonb(NEW) AS row_data) AS new_row;
-    END IF;
-    IF v_registration_kind = 'synced' THEN
-        IF v_old_capture_key IS NOT NULL THEN
-            v_old_record_id := v_old_capture_key ->> v_key_columns[1];
+        v_new_row := to_jsonb(NEW);
+        IF v_registration_kind = 'synced' THEN
+            v_new_record_id := v_new_row ->> v_key_column;
+        ELSE
+            v_new_capture_key := jsonb_build_object(v_key_column, v_new_row -> v_key_column);
         END IF;
-        IF v_new_capture_key IS NOT NULL THEN
-            v_new_record_id := v_new_capture_key ->> v_key_columns[1];
-        END IF;
-        v_old_capture_key := NULL;
-        v_new_capture_key := NULL;
     END IF;
 
     v_ordinal := COALESCE(
@@ -254,7 +304,7 @@ BEGIN
     v_deleted := TG_OP = 'DELETE';
     IF v_registration_kind = 'synced' AND TG_OP <> 'DELETE' AND TG_ARGV[4] <> '' THEN
         v_deleted := COALESCE(
-            (to_jsonb(NEW) -> TG_ARGV[4]) <> 'null'::jsonb,
+            (v_new_row -> TG_ARGV[4]) <> 'null'::jsonb,
             false
         );
     END IF;
@@ -264,29 +314,39 @@ BEGIN
         transaction_xid,
         dml_ordinal,
         relation_id,
-        record_id,
+        registration_kind,
+        table_id,
+        physical_schema,
+        physical_relation,
+        physical_relation_oid,
+        operation,
+        old_record_id,
+        new_record_id,
         old_capture_key,
         new_capture_key,
-        operation,
         row_version,
         mutation_id,
         user_id,
-        client_id,
-        created_at
+        client_id
     ) VALUES (
         v_fence_id,
         v_xid,
         v_ordinal,
         TG_ARGV[0]::uuid,
-        COALESCE(v_new_record_id, v_old_record_id),
+        v_registration_kind,
+        v_table_id,
+        TG_TABLE_SCHEMA,
+        TG_TABLE_NAME,
+        TG_RELID,
+        lower(TG_OP),
+        v_old_record_id,
+        v_new_record_id,
         v_old_capture_key,
         v_new_capture_key,
-        lower(TG_OP),
         v_row_version,
         v_mutation_id,
         v_user_id,
-        v_client_id,
-        now()
+        v_client_id
     );
 
     IF v_registration_kind = 'synced' THEN

@@ -192,11 +192,17 @@
         )
         .unwrap()
         .expect("reevaluation projection batch inputs");
-        let mut projections = projections
-            .0
-            .as_array()
-            .expect("projection input array")
-            .clone();
+        let mut projections = projections.0.as_array().unwrap().iter().map(|p| {
+            crate::bgworker::ReevaluationProjection {
+                event_ordinal: p["event_ordinal"].as_i64().unwrap(),
+                relation_id: p["relation_id"].as_str().unwrap().to_owned(),
+                registry_generation: p["registry_generation"].as_i64().unwrap(),
+                record_id: p["record_id"].as_str().unwrap().to_owned(),
+                row_version: p["row_version"].as_str().unwrap().to_owned(),
+                checksum: synchro_core::checksum::Sha256Digest::from_lower_hex(p["checksum_hex"].as_str().unwrap()).unwrap(),
+                deleted: p["deleted"].as_bool().unwrap(),
+            }
+        }).collect::<Vec<_>>();
         let stream_generation: String = Spi::get_one(
             "SELECT stream_generation FROM sync_runtime_state WHERE singleton",
         )
@@ -204,17 +210,15 @@
         .expect("stream generation");
 
         Spi::connect_mut(|client| {
-            for (field, value) in [
-                ("registry_generation", json!(-1)),
-                (
-                    "row_version",
-                    json!("ffffffff-ffff-4fff-8fff-ffffffffffff"),
-                ),
-                ("checksum_hex", json!("f".repeat(64))),
-                ("deleted", json!(true)),
-            ] {
+            let corruptions: [fn(&mut crate::bgworker::ReevaluationProjection); 4] = [
+                |p| p.registry_generation = -1,
+                |p| p.row_version = "ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+                |p| p.checksum = synchro_core::checksum::Sha256Digest::from_bytes([255; 32]),
+                |p| p.deleted = true,
+            ];
+            for corrupt in corruptions {
                 let mut invalid = projections[..2].to_vec();
-                invalid[1][field] = value;
+                corrupt(&mut invalid[1]);
                 assert!(crate::bgworker::persist_reevaluation_projection_batch(
                     client,
                     &stream_generation,

@@ -234,7 +234,6 @@ pub(super) fn materialize(
     };
     let mut events = Vec::new();
     let mut validation = Vec::new();
-    let mut ledgers = Vec::with_capacity(sources.len());
     let mut owners = HashMap::new();
     let mut fence_ids = HashSet::new();
     let registry_us = started.elapsed().as_micros();
@@ -267,44 +266,49 @@ pub(super) fn materialize(
                 return Err(invalid());
             }
         }
-        ledgers.push(serde_json::json!({
-            "commit_lsn": format_lsn(tx.commit_lsn),
-            "end_lsn": format_lsn(tx.end_lsn),
-            "source_xid": tx.xid,
-            "events": correlated.len(),
-            "hash": lower_hex(&transaction_content_hash(tx, TRANSACTION_HASH_FORMAT)),
-            "ts": tx.commit_timestamp,
-        }));
         events.extend(correlated);
     }
     validate_fence_rows(client, first, FenceTarget::Active, &validation)
         .map_err(|_| failure("fence_correlation_failed", first.commit_lsn))?;
     let fence_us = started.elapsed().as_micros() - registry_us;
+    // Keep the same typed ledger datums until finalization. The last
+    // statement verifies the exact fields that were inserted here.
+    let ledger_columns = column_arrays!(
+        sources,
+        |tx| commits = format_lsn(tx.commit_lsn),
+        ends = format_lsn(tx.end_lsn),
+        xids = tx.xid.to_string(),
+        event_counts = i64::try_from(tx.events.len()).map_err(|_| invalid())?,
+        hashes = transaction_content_hash(tx, TRANSACTION_HASH_FORMAT).to_vec(),
+        timestamps = tx.commit_timestamp,
+    )
+    .map_err(|_| invalid())?;
+    let mut ledger_params = Vec::from(ledger_columns);
+    ledger_params.extend([
+        stream.as_str().into(),
+        generation.into(),
+        TRANSACTION_HASH_FORMAT.into(),
+    ]);
     let inserted = client
         .update(
             "INSERT INTO synchro.sync_wal_transactions (
              stream_generation, commit_lsn, end_lsn, source_xid, registry_generation,
              event_count, effect_count, content_hash, content_hash_format, commit_timestamp)
-         SELECT $2, commit_lsn, end_lsn, source_xid::xid, $3, events, 0, decode(hash, 'hex'), $4,
+         SELECT $7, commit_lsn, end_lsn, source_xid::xid, $8, events, 0, hash, $9,
                 '2000-01-01 00:00:00+00'::timestamptz + (ts * interval '1 microsecond')
-         FROM jsonb_to_recordset($1) AS input(commit_lsn pg_lsn, end_lsn pg_lsn,
-              source_xid text, events bigint, hash text, ts bigint)
+         FROM unnest($1::pg_lsn[], $2::pg_lsn[], $3::text[], $4::bigint[], $5::bytea[],
+                     $6::bigint[]) AS input(commit_lsn, end_lsn, source_xid, events, hash, ts)
          ORDER BY commit_lsn RETURNING commit_lsn",
             None,
-            &[
-                pgrx::JsonB(ledgers.clone().into()).into(),
-                stream.as_str().into(),
-                generation.into(),
-                TRANSACTION_HASH_FORMAT.into(),
-            ],
+            &ledger_params,
         )
         .map_err(|_| invalid())?;
     if inserted.len() != sources.len() {
         return Err(invalid());
     }
     persist_event_rows(client, target, first, &events)?;
-    let hashes = load_schema_hashes(client, &events).map_err(|_| invalid())?;
-    let mut page = fold_projection_page(client, target, first, registry, &events, &hashes)?;
+    let tables = prepare_synced_tables(client, &events).map_err(|_| invalid())?;
+    let mut page = fold_projection_page(client, target, first, registry, &events, &tables)?;
     let projection_us = started.elapsed().as_micros() - registry_us - fence_us;
     let mut impacts = Vec::new();
     let mut memberships = Memberships::new();
@@ -353,17 +357,18 @@ pub(super) fn materialize(
         &mut HashMap::new(),
         Some(memberships),
     )?;
-    for (ledger, tx) in ledgers.iter_mut().zip(sources) {
-        ledger["effects"] = counts
-            .by_source
-            .remove(&tx.commit_lsn)
-            .ok_or_else(invalid)?
-            .into();
-    }
+    let effects = sources
+        .iter()
+        .map(|tx| counts.by_source.remove(&tx.commit_lsn).ok_or_else(invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    let [effects] = checked_arrays!(sources.len(), effects).map_err(|_| invalid())?;
+    ledger_params.push(effects);
+    ledger_params.push(format_lsn(last.commit_lsn).into());
+    ledger_params.push(format_lsn(last.end_lsn).into());
     if !counts.by_source.is_empty() {
         return Err(invalid());
     }
-    let result = finalize(client, &stream, generation, last, ledgers, counts.scopes)?;
+    let result = finalize(client, last, &ledger_params, sources.len(), counts.scopes)?;
     check_catalog(last.commit_lsn)?;
     wal_debug!("synchro WAL batch registry_us={registry_us} fences_us={fence_us} projections_us={projection_us} membership_us={membership_us} effects_us={}", started.elapsed().as_micros()-registry_us-fence_us-projection_us-membership_us);
     Ok(result)
@@ -371,25 +376,25 @@ pub(super) fn materialize(
 
 fn finalize(
     client: &mut SpiClient<'_>,
-    stream: &str,
-    generation: i64,
     last: &WalTransaction,
-    ledgers: Vec<serde_json::Value>,
+    params: &[pgrx::datum::DatumWithOid<'_>],
+    source_count: usize,
     scopes: HashSet<String>,
 ) -> Result<MaterializedTransaction, PoisonFailure> {
     let invalid = || failure("transaction_commit_failed", last.commit_lsn);
-    let expected = ledgers.len() as i64;
+    let expected = i64::try_from(source_count).map_err(|_| invalid())?;
     let rows = client.update(
         "WITH input AS (
-             SELECT * FROM jsonb_to_recordset($1) AS i(commit_lsn pg_lsn, end_lsn pg_lsn,
-                 source_xid text, events bigint, effects bigint, hash text, ts bigint)
+             SELECT * FROM unnest($1::pg_lsn[], $2::pg_lsn[], $3::text[], $4::bigint[],
+                                  $5::bytea[], $6::bigint[], $10::bigint[])
+                 AS i(commit_lsn, end_lsn, source_xid, events, hash, ts, effects)
          ), updated AS (
              UPDATE synchro.sync_wal_transactions tx SET effect_count = i.effects
              FROM input i
-             WHERE tx.stream_generation = $2 AND tx.commit_lsn = i.commit_lsn
+             WHERE tx.stream_generation = $7 AND tx.commit_lsn = i.commit_lsn
                AND tx.end_lsn = i.end_lsn AND tx.source_xid = i.source_xid::xid
-               AND tx.registry_generation = $3 AND tx.event_count = i.events
-               AND tx.content_hash = decode(i.hash, 'hex') AND tx.content_hash_format = $6
+               AND tx.registry_generation = $8 AND tx.event_count = i.events
+               AND tx.content_hash = i.hash AND tx.content_hash_format = $9
                AND tx.commit_timestamp = '2000-01-01 00:00:00+00'::timestamptz + (i.ts * interval '1 microsecond')
                AND i.events = (
                    SELECT count(*) FROM synchro.sync_wal_events e
@@ -397,9 +402,9 @@ fn finalize(
                      USING (stream_generation, commit_lsn, event_ordinal, relation_id, fence_id)
                    JOIN synchro.sync_captured_projections p
                      USING (stream_generation, commit_lsn, event_ordinal, relation_id)
-                   WHERE e.stream_generation = $2 AND e.commit_lsn = i.commit_lsn
+                   WHERE e.stream_generation = $7 AND e.commit_lsn = i.commit_lsn
                      AND f.coverage = 'materialized'
-                     AND p.registry_generation = $3
+                     AND p.registry_generation = $8
                      AND p.record_id = COALESCE(f.new_record_id, f.old_record_id)
                      AND p.image_kind = CASE WHEN e.operation = 'delete' THEN 'before' ELSE 'after' END
                      AND (e.operation = 'delete' OR p.row_version = f.row_version)
@@ -407,17 +412,15 @@ fn finalize(
              RETURNING tx.commit_lsn
          ), progress AS (
              UPDATE synchro.sync_wal_progress
-             SET materialized_commit_lsn = $4::pg_lsn, materialized_end_lsn = $5::pg_lsn,
-                 processed_end_lsn = $5::pg_lsn, updated_at = now()
-             WHERE singleton AND stream_generation = $2 AND registry_generation = $3
+             SET materialized_commit_lsn = $11::pg_lsn, materialized_end_lsn = $12::pg_lsn,
+                 processed_end_lsn = $12::pg_lsn, updated_at = now()
+             WHERE singleton AND stream_generation = $7 AND registry_generation = $8
              RETURNING 1
          )
          SELECT (SELECT count(*) FROM updated) AS updated, runtime.cursor_secret
          FROM progress CROSS JOIN synchro.sync_runtime_state runtime
-         WHERE runtime.singleton AND runtime.stream_generation = $2", None,
-        &[pgrx::JsonB(ledgers.into()).into(), stream.into(), generation.into(),
-          format_lsn(last.commit_lsn).as_str().into(), format_lsn(last.end_lsn).as_str().into(),
-          TRANSACTION_HASH_FORMAT.into()])
+         WHERE runtime.singleton AND runtime.stream_generation = $7", None,
+        params)
         .map_err(|_| invalid())?;
     if rows.len() != 1 {
         return Err(invalid());
