@@ -1,5 +1,8 @@
 .PHONY: \
 	help \
+	quickstart \
+	quickstart-demo \
+	test-pg-compat \
 	version-print \
 	version-check \
 	test-version-contract \
@@ -370,6 +373,9 @@ TEST_ENV = \
 
 help:
 	@echo "Available targets:"
+	@echo "  quickstart            - Build and start local PostgreSQL 18 + synchrod-pg via Docker Compose"
+	@echo "  quickstart-demo       - Run the 2-client offline-first Notes sync demo against Docker Compose"
+	@echo "  test-pg-compat        - Verify synchro_pg compiles cleanly for PostgreSQL 16, 17, and 18"
 	@echo "  version-print         - Print the canonical repo version from VERSION"
 	@echo "  version-check         - Verify every public release surface matches VERSION"
 	@echo "  test-version-contract - Validate next-release metadata with docs dependencies"
@@ -511,6 +517,17 @@ help:
 	@echo "  check-pg-sql          - Verify tracked SQL matches pgrx generation"
 	@echo "  check-released-update-scripts - Verify released update scripts match their release tags"
 	@echo "  clean                 - Remove local build and server artifacts"
+
+quickstart:
+	docker compose up -d --build
+
+quickstart-demo:
+	docker compose --profile demo run --rm demo
+
+test-pg-compat:
+	cd extensions/synchro-pg && cargo check --no-default-features --features pg16
+	cd extensions/synchro-pg && cargo check --no-default-features --features pg17
+	cd extensions/synchro-pg && cargo check --no-default-features --features pg18
 
 version-print:
 	@cd api/go && GOWORK=off go run ./cmd/synchro-version print
