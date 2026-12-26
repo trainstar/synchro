@@ -720,7 +720,6 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
         createCaptureContextTables(db)
         val pendingExists = hasTable(db, "_synchro_pending_changes")
         if (pendingExists && !hasColumn(db, "_synchro_pending_changes", "mutation_id")) {
-            dropCaptureTriggers(db)
             db.execSQL("ALTER TABLE _synchro_pending_changes RENAME TO _synchro_pending_changes_v6")
             createMutationLedgerTables(db)
             db.execSQL(
@@ -740,7 +739,7 @@ internal class SynchroDatabase private constructor(context: Context, dbPath: Str
                 """.trimIndent()
             )
             db.execSQL("DROP TABLE _synchro_pending_changes_v6")
-            restoreCaptureTriggers(db)
+            migrateCaptureTriggers(db)
         } else {
             createMutationLedgerTables(db)
         }

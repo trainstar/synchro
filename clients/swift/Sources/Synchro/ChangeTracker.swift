@@ -952,7 +952,9 @@ final class ChangeTracker: @unchecked Sendable {
                 guard storedTablesByID.updateValue(table, forKey: key) == nil else {
                     throw SynchroError.invalidResponse(message: "installed schema contains duplicate logical table ID \(table.tableID)")
                 }
-                installedPhysicalTables.insert(table.tableName.lowercased())
+                guard installedPhysicalTables.insert(table.tableName.lowercased()).inserted else {
+                    throw SynchroError.invalidResponse(message: "installed schema contains duplicate physical table name \(table.tableName)")
+                }
             }
 
             struct AffectedRowInfo {
@@ -1081,36 +1083,34 @@ final class ChangeTracker: @unchecked Sendable {
                 )
             }
 
-            func hasLaterAuthoritativeOutcome(tableName: String, recordID: String, afterOrder: Int64) throws -> Bool {
+            func hasLaterAuthoritativeOutcome(_ info: AffectedRowInfo) throws -> Bool {
                 try Row.fetchOne(
                     db,
                     sql: """
                         SELECT 1
                         FROM _synchro_pending_changes AS replacement
                         LEFT JOIN _synchro_rejected_mutations AS outcome ON outcome.mutation_id = replacement.mutation_id
-                        WHERE replacement.table_name = ?
+                        WHERE replacement.table_id = ?
+                          AND replacement.pk_field_id = ?
+                          AND replacement.pk_logical_type = ?
                           AND replacement.record_id = ?
                           AND replacement.local_order > ?
                           AND (replacement.lifecycle_state = 'accepted'
                                OR (replacement.lifecycle_state = 'rejected' AND outcome.status = 'conflict'))
                         LIMIT 1
                         """,
-                    arguments: [tableName, recordID, afterOrder]
+                    arguments: [info.tableID, info.pkFieldID, info.pkLogicalType, info.recordID, info.maxOrder]
                 ) != nil
             }
 
             var invalidatedScopes = Set<String>()
             for (identity, info) in affectedRows {
+                if try hasLaterAuthoritativeOutcome(info) {
+                    continue
+                }
                 let installedTable = resolvedTables[identity] ?? nil
                 if let installedTable {
                     let physicalTable = installedTable.tableName
-                    if try hasLaterAuthoritativeOutcome(
-                        tableName: physicalTable,
-                        recordID: info.recordID,
-                        afterOrder: info.maxOrder
-                    ) {
-                        continue
-                    }
                     let scopes = try String.fetchAll(
                         db,
                         sql: "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
@@ -1134,13 +1134,6 @@ final class ChangeTracker: @unchecked Sendable {
                     }
                 } else {
                     for tableName in safeTableNamesFor(info, installedTable: nil) {
-                        if try hasLaterAuthoritativeOutcome(
-                            tableName: tableName,
-                            recordID: info.recordID,
-                            afterOrder: info.maxOrder
-                        ) {
-                            continue
-                        }
                         let scopes = try String.fetchAll(
                             db,
                             sql: "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",

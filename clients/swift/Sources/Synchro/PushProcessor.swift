@@ -1372,7 +1372,7 @@ final class PushProcessor: @unchecked Sendable {
         later: [PendingChange]
     ) throws -> [LocalPatch]? {
         guard let source else { return later.isEmpty ? [] : nil }
-        let columnsByID = Dictionary(uniqueKeysWithValues: current.columns.map { ($0.fieldID, $0) })
+        let columnsByID = Dictionary(uniqueKeysWithValues: current.columns.map { (ByteExactStringKey($0.fieldID), $0) })
         var patches: [LocalPatch] = []
         for intent in later {
             guard utf8BytesEqual(intent.tableID, source.tableID),
@@ -1385,9 +1385,11 @@ final class PushProcessor: @unchecked Sendable {
             case "insert", "update":
                 guard intent.operation == "insert" || !intent.fieldValuesByID.isEmpty else { return nil }
                 var values: [(column: LocalSchemaColumn, value: AnyCodable)] = []
-                for stored in intent.fieldValuesByID.values.sorted(by: { $0.fieldID < $1.fieldID }) {
-                    guard let column = columnsByID[stored.fieldID],
-                          column.logicalType == stored.logicalType else {
+                for stored in intent.fieldValuesByID.values.sorted(by: {
+                    Array($0.fieldID.utf8).lexicographicallyPrecedes(Array($1.fieldID.utf8))
+                }) {
+                    guard let column = columnsByID[ByteExactStringKey(stored.fieldID)],
+                          utf8BytesEqual(column.logicalType, stored.logicalType) else {
                         return nil
                     }
                     do {
@@ -1400,7 +1402,7 @@ final class PushProcessor: @unchecked Sendable {
                 patches.append(LocalPatch(operation: intent.operation, values: values, deletedAtValue: nil))
             case "delete":
                 guard let deletedAtFieldID = current.deletedAtFieldID,
-                      let deletedAtColumn = columnsByID[deletedAtFieldID] else {
+                      let deletedAtColumn = columnsByID[ByteExactStringKey(deletedAtFieldID)] else {
                     return nil
                 }
                 let deletedAtValue: DatabaseValue

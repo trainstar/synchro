@@ -479,7 +479,10 @@ final class SyncEngine: @unchecked Sendable {
                             resuming: backoff,
                             lifecycleGeneration: generation
                         )
-                    } else {
+                    } else if currentBackoff == nil {
+                        if getSyncStatus() == .backoff {
+                            try transition(to: .pushing, lifecycleGeneration: generation)
+                        }
                         try await runSerializedSyncCyclePersistingBackoff(lifecycleGeneration: generation)
                     }
                     continue

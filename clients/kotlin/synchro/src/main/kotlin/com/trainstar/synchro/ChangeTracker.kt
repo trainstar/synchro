@@ -359,12 +359,12 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
             arrayOf(version.toString(), hash),
         ).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
-        } ?: return
+        } ?: throw SynchroError.InvalidResponse("archived schema manifest is missing for mutation $mutationID")
         val tables = try {
             kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
                 .decodeFromString<List<LocalSchemaTable>>(manifestJSON)
         } catch (_: Exception) {
-            return
+            throw SynchroError.InvalidResponse("archived schema manifest is invalid for mutation $mutationID")
         }
         val table = tables.firstOrNull { it.tableID == tableID } ?: return
         val column = table.columns.firstOrNull { it.fieldID == fieldID } ?: return
@@ -511,7 +511,9 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 if (storedTablesByID.put(table.tableID, table) != null) {
                     throw SynchroError.InvalidResponse("installed schema contains duplicate logical table ID ${table.tableID}")
                 }
-                installedPhysicalTables += SQLiteHelpers.canonicalIdentifier(table.tableName)
+                if (!installedPhysicalTables.add(SQLiteHelpers.canonicalIdentifier(table.tableName))) {
+                    throw SynchroError.InvalidResponse("installed schema contains duplicate physical table name ${table.tableName}")
+                }
             }
 
             data class AffectedRowInfo(
@@ -637,29 +639,31 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                 )
             }
 
-            fun hasLaterAuthoritativeOutcome(tableName: String, recordID: String, afterOrder: Long): Boolean =
+            fun hasLaterAuthoritativeOutcome(info: AffectedRowInfo): Boolean =
                 db.rawQuery(
                     """
                     SELECT 1
                     FROM _synchro_pending_changes
-                    WHERE table_name = ?
+                    WHERE table_id = ?
+                      AND pk_field_id = ?
+                      AND pk_logical_type = ?
                       AND record_id = ?
                       AND local_order > ?
                       AND lifecycle_state IN ('accepted', 'conflict')
                     LIMIT 1
                     """.trimIndent(),
-                    arrayOf(tableName, recordID, afterOrder.toString()),
+                    arrayOf(info.tableID, info.pkFieldID, info.pkLogicalType, info.recordID, info.maxOrder.toString()),
                 ).use { it.moveToFirst() }
 
             val invalidatedScopes = linkedSetOf<String>()
             for ((key, info) in affectedRows) {
+                if (hasLaterAuthoritativeOutcome(info)) {
+                    continue
+                }
                 val installedTable = resolvedTables[key]
                 val safeTables = safeTableNamesFor(info, installedTable)
                 if (installedTable != null) {
                     val physicalTable = installedTable.tableName
-                    if (hasLaterAuthoritativeOutcome(physicalTable, info.recordID, info.maxOrder)) {
-                        continue
-                    }
                     db.rawQuery(
                         "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
                         arrayOf(physicalTable, info.recordID),
@@ -692,9 +696,6 @@ internal class ChangeTracker(private val database: SynchroDatabase) {
                     }
                 } else {
                     for (tableName in safeTables) {
-                        if (hasLaterAuthoritativeOutcome(tableName, info.recordID, info.maxOrder)) {
-                            continue
-                        }
                         db.rawQuery(
                             "SELECT DISTINCT scope_id FROM _synchro_scope_rows WHERE table_name = ? AND record_id = ?",
                             arrayOf(tableName, info.recordID),
