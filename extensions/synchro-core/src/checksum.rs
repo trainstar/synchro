@@ -513,21 +513,12 @@ pub fn encode_typed_value(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, D
     }
 
     let value = parse_json_value(raw_json, false)?;
-    // Only the serialized API has lexical number spellings to validate.
-    if !value.is_null() {
-        match spec.portable_type {
-            PortableType::Int if !is_canonical_integer(raw_json) => {
-                return Err(DigestError::new("int wire value is not canonical"))
-            }
-            PortableType::Float => {
-                let canonical = serde_json_canonicalizer::to_vec(&value).map_err(|error| {
-                    DigestError::new(format!("canonicalize float wire value: {error}"))
-                })?;
-                if canonical != raw_json.as_bytes() {
-                    return Err(DigestError::new("float wire value is not canonical"));
-                }
-            }
-            _ => {}
+    // Only the serialized API can check the original float spelling.
+    if spec.portable_type == PortableType::Float {
+        let canonical = serde_json_canonicalizer::to_vec(&value)
+            .map_err(|error| DigestError::new(format!("canonicalize float wire value: {error}")))?;
+        if canonical != raw_json.as_bytes() {
+            return Err(DigestError::new("float wire value is not canonical"));
         }
     }
     encode_typed_value_ref(spec, &value)
@@ -1550,6 +1541,29 @@ mod tests {
             .as_str()
             .expect("valid vector requires canonical byte digest");
         assert_eq!(sha256_digest(bytes).to_lower_hex(), expected_hash);
+    }
+
+    #[test]
+    fn int_wire_values_require_canonical_int32_numbers() {
+        let spec = FieldSpec::new(PortableType::Int, false, None, None).unwrap();
+        for raw in [
+            "-0",
+            "1.0",
+            "1e0",
+            "1e2",
+            "01",
+            "+1",
+            r#""1""#,
+            "2147483648",
+            "-2147483649",
+            "9223372036854775808",
+        ] {
+            assert!(encode_typed_value(&spec, raw).is_err(), "accepted {raw}");
+        }
+        for value in [i32::MIN, -1, 0, 1, i32::MAX] {
+            let encoded = encode_typed_value(&spec, &value.to_string()).unwrap();
+            assert_eq!(&encoded[2..], &value.to_be_bytes());
+        }
     }
 
     #[test]

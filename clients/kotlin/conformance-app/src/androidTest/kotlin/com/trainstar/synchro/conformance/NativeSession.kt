@@ -286,7 +286,8 @@ private class ClientSession(private val context: Context) : Closeable {
                     clientID = clientID,
                     platform = platform,
                     appVersion = appVersion,
-                    syncInterval = 3_600.0,
+                    // Scenarios own the pull sequence. A positive interval also enables live wakeups.
+                    syncInterval = 0.0,
                     pushDebounce = 3_600.0,
                     pullPageSize = pullPageSize,
                     pushBatchSize = pushBatchSize,
@@ -428,7 +429,7 @@ private class ClientSession(private val context: Context) : Closeable {
         when (command.requiredString("lifecycle_operation")) {
             "stop" -> runBlocking { client.stop() }
             "enter-background" -> client.onApplicationBackground()
-            "enter-foreground" -> client.onApplicationForeground()
+            "enter-foreground" -> runBlocking { client.enterForeground() }
             else -> throw IllegalArgumentException("lifecycle operation is invalid")
         }
         return stateResult()

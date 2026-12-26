@@ -30,7 +30,8 @@ const SYNCHRO_TEST_URL =
 const USER1_JWT =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJleHAiOjQxMDI0NDQ4MDB9.ZPjufmc-mgkQC6rc6GVNzH9V3jhqQZMl2AuF0Cleuz8';
 const USER1_ID = 'a1111111-1111-1111-1111-111111111111';
-const TEST_SYNC_INTERVAL_SECONDS = 300;
+// These scenarios drive sync explicitly and inspect the state after each awaited call.
+const TEST_SYNC_INTERVAL_SECONDS = 0;
 const TEST_PUSH_DEBOUNCE_SECONDS = 60;
 interface AppProps {
   conformanceDetox?: boolean;
@@ -1152,7 +1153,6 @@ function StandardApp() {
       markStep('lifecycle:background');
       await client.enterForeground();
       markStep('lifecycle:foreground');
-      await syncAndWaitForScheduledPullRetry(client);
       const resumedStatus = await client.getSyncStatus();
       if (resumedStatus.status !== 'ready') {
         throw new Error(`foreground did not resume ready state: ${resumedStatus.status}`);

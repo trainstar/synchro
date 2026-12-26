@@ -4429,6 +4429,42 @@ class SyncEngineTests {
     }
 
     @Test
+    fun enterForegroundWaitsForTheResumedPullToCommit() = runBlocking {
+        val pulling = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pulls = AtomicInteger()
+        val (engine, db) = makeIntegrationEnv(syncInterval = 0.0) { request ->
+            when (request.path) {
+                "/sync/connect" -> mockResponse(connectJSON)
+                "/sync/rebuild" -> mockResponse(rebuildJSON(finalCursor = "initial"))
+                "/sync/pull" -> if (pulls.incrementAndGet() == 1) {
+                    mockResponse(scopePullJSON(cursor = "bootstrap"))
+                } else {
+                    pulling.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    mockResponse(scopePullJSON(cursor = "resumed"))
+                }
+                else -> mockResponse("{}", 500)
+            }
+        }
+        try {
+            engine.start()
+            engine.onApplicationBackground()
+            val foreground = async(start = CoroutineStart.UNDISPATCHED) { engine.enterForeground() }
+            assertTrue(pulling.await(5, TimeUnit.SECONDS))
+            assertFalse(foreground.isCompleted)
+            release.countDown()
+            foreground.await()
+            assertEquals(SyncStatus.Ready, engine.getSyncStatus())
+            assertEquals("resumed", db.readTransaction { SynchroMeta.getScope(it, scopeID)?.cursor })
+            assertEquals(2, pulls.get())
+        } finally {
+            release.countDown()
+            engine.stop()
+        }
+    }
+
+    @Test
     fun backgroundDefersAutomaticPushForegroundResumesAndStopRemainsStopped() = runTest {
         val pushObserved = CountDownLatch(1)
         val pushCount = AtomicInteger()

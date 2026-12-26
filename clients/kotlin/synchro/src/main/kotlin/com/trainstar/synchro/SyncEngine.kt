@@ -385,7 +385,10 @@ internal class SyncEngine(
     suspend fun syncNow() {
         requireOutsideCallback("syncNow")
         database.requireOutsideApplicationTransaction("syncNow")
-        val job = scheduleEngineOwnedCycle()
+        awaitCycle(scheduleEngineOwnedCycle())
+    }
+
+    private suspend fun awaitCycle(job: Deferred<Unit>) {
         try {
             job.await()
         } catch (error: Exception) {
@@ -444,6 +447,16 @@ internal class SyncEngine(
 
     /** Native activity state controls automatic work without a bridge callback. */
     fun onApplicationForeground() {
+        resumeForeground()
+    }
+
+    suspend fun enterForeground() {
+        requireOutsideCallback("enterForeground")
+        val cycle = resumeForeground() ?: return
+        awaitCycle(cycle)
+    }
+
+    private fun resumeForeground(): Deferred<Unit>? {
         database.requireOutsideApplicationTransaction("onApplicationForeground")
         val immediateCycle: Deferred<Unit>? = synchronized(lifecycleLock) {
             appInForeground = true
@@ -452,11 +465,11 @@ internal class SyncEngine(
             ) {
                 null
             } else {
-                runCatching { scheduleEngineOwnedCycle() }.getOrNull()
+                scheduleEngineOwnedCycle()
             }
         }
-        immediateCycle?.invokeOnCompletion { /* Engine-owned work retains all failure handling. */ }
         maybeStartLiveEvents()
+        return immediateCycle
     }
 
     /** Backgrounding prevents new automatic cycles. Durable work remains intact. */

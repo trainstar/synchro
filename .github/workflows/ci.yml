@@ -233,6 +233,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: xcode-27
     env:
+      RUST_TOOLCHAIN: '1.99.0'
       ANDROID_HOME: /Users/runner/Library/Android/sdk
       ANDROID_SDK_ROOT: /Users/runner/Library/Android/sdk
     steps:
@@ -245,7 +246,7 @@ jobs:
           go-version-file: api/go/go.mod
           cache-dependency-path: api/go/go.sum
 
-      - uses: dtolnay/rust-toolchain@ffaa7fb73f2b6e3c49bc425913220fa3d71c3ee5 # 1.92.0
+      - uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
 
       - uses: ./.github/actions/setup-pgrx-pg18
         with:
@@ -366,8 +367,12 @@ jobs:
     name: candidate React Native iOS
     if: github.event_name == 'push'
     runs-on: xcode-27
+    env:
+      RUST_TOOLCHAIN: '1.99.0'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - uses: ./.github/actions/setup-current-xcode
 
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
@@ -378,7 +383,7 @@ jobs:
         with:
           node-version: '22'
 
-      - uses: dtolnay/rust-toolchain@ffaa7fb73f2b6e3c49bc425913220fa3d71c3ee5 # 1.92.0
+      - uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
 
       - uses: ./.github/actions/setup-pgrx-pg18
         with:
@@ -392,8 +397,6 @@ jobs:
           if ! command -v applesimutils >/dev/null 2>&1; then
             brew install wix/brew/applesimutils
           fi
-
-      - uses: ./.github/actions/setup-current-xcode
 
       - name: Select current iOS simulator
         run: |

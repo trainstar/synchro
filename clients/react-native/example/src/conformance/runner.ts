@@ -742,7 +742,8 @@ export class PublicConformanceRunner {
       authProvider: async () => session.runtime.auth_token ?? this.options.authToken,
       clientID: session.runtime.client_id,
       appVersion: this.options.appVersion,
-      syncInterval: 3600,
+      // Scenarios own the pull sequence. A positive interval also enables live wakeups.
+      syncInterval: 0,
       pushDebounce: 3600,
       seedDatabasePath: session.runtime.seed_database_path,
       // The coordinator sends the authored pull page size when a scenario
