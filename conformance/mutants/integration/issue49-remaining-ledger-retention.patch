@@ -1,6 +1,6 @@
-diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4.sql
---- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4.sql
-+++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4.sql
+diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
+--- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
++++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 @@ -553,11 +553,7 @@
         AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at THEN
          RETURN NEW;
@@ -36,12 +36,12 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4.sql b/extensions/s
  -- synchro_pg::compaction::synchro_inject_client_retention_expiry
  CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
  	"p_user_id" TEXT, /* core::option::Option<&str> */
-@@ -2567,7 +2559,7 @@
+@@ -2580,7 +2572,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2016
-+-- synchro-pg/src/lib.rs:2008
+--- synchro-pg/src/lib.rs:2029
++-- synchro-pg/src/lib.rs:2021
  -- finalize
  
  DO $roles$

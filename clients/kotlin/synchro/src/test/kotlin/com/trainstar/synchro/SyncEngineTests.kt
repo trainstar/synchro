@@ -85,6 +85,135 @@ class SyncEngineTests {
     // MARK: - Unit Tests
 
     @Test
+    fun connectPersistsAndReplaysAttemptIdAcrossRestartAfterNetworkLoss() = runBlocking {
+        val dbName = "synchro_attempt_${UUID.randomUUID()}.sqlite"
+        val connectBodies = CopyOnWriteArrayList<String>()
+        val failFirstConnect = AtomicBoolean(true)
+
+        val (firstEngine, firstDB) = makeIntegrationEnv(
+            dbName = dbName,
+            retryTiming = BlockingRetryTiming(1_000L),
+        ) { request ->
+            if (request.path.orEmpty().endsWith("/sync/connect")) {
+                connectBodies += request.body.readUtf8()
+                if (failFirstConnect.compareAndSet(true, false)) {
+                    MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                } else {
+                    mockResponse(connectJSON).addHeader(
+                        "X-Synchro-Capabilities",
+                        "atomic_push,connect_attempt_id,empty_column_insert",
+                    )
+                }
+            } else {
+                readyServerResponse(request)
+            }
+        }
+        try {
+            withTimeout(5_000) { firstEngine.start() }
+            val savedBeforeRestart = firstDB.readTransaction { SynchroMeta.getOutstandingConnectAttempt(it) }
+            assertNotNull(savedBeforeRestart)
+            assertEquals(1, connectBodies.size)
+            assertEquals(connectBodies[0], savedBeforeRestart)
+            val firstAttemptID = Json.parseToJsonElement(connectBodies[0]).jsonObject["attempt_id"]?.jsonPrimitive?.contentOrNull
+            assertNotNull(firstAttemptID)
+        } finally {
+            firstEngine.stop()
+        }
+
+        // Simulate process death before durable backoff could be written so recovery relies
+        // purely on the pre-send persisted outstanding connect attempt.
+        firstDB.writeTransaction { db ->
+            db.execSQL("DELETE FROM _synchro_backoff")
+        }
+
+        // Restart a fresh SyncEngine against the same database and verify exact attempt_id replay.
+        val (restartedEngine, restartedDB) = makeIntegrationEnv(dbName = dbName) { request ->
+            if (request.path.orEmpty().endsWith("/sync/connect")) {
+                connectBodies += request.body.readUtf8()
+                mockResponse(connectJSON).addHeader(
+                    "X-Synchro-Capabilities",
+                    "atomic_push,connect_attempt_id,empty_column_insert",
+                )
+            } else {
+                readyServerResponse(request)
+            }
+        }
+        try {
+            withTimeout(5_000) { restartedEngine.start() }
+            assertEquals(SyncStatus.Ready, restartedEngine.getSyncStatus())
+            assertEquals(2, connectBodies.size)
+            assertEquals(connectBodies[0], connectBodies[1])
+            assertNull(restartedDB.readTransaction { SynchroMeta.getOutstandingConnectAttempt(it) })
+            assertEquals(
+                setOf("atomic_push", "connect_attempt_id", "empty_column_insert"),
+                restartedDB.readTransaction { SynchroMeta.getServerCapabilities(it) },
+            )
+        } finally {
+            restartedEngine.stop()
+        }
+    }
+
+    @Test
+    fun connectDowngradesWhenLegacyServerRejectsAttemptId() = runBlocking {
+        val dbName = "synchro_downgrade_${UUID.randomUUID()}.sqlite"
+        val connectBodies = CopyOnWriteArrayList<String>()
+        val rejectAttemptID = AtomicBoolean(true)
+
+        val (firstEngine, firstDB) = makeIntegrationEnv(dbName = dbName) { request ->
+            if (request.path.orEmpty().endsWith("/sync/connect")) {
+                val body = request.body.readUtf8()
+                connectBodies += body
+                if (rejectAttemptID.compareAndSet(true, false)) {
+                    mockResponse(
+                        """{"error":{"code":"invalid_request","message":"unknown field \"attempt_id\"","retryable":false}}""",
+                        400,
+                    )
+                } else {
+                    mockResponse(connectJSON)
+                }
+            } else {
+                readyServerResponse(request)
+            }
+        }
+        firstDB.writeTransaction { db ->
+            SynchroMeta.setServerCapabilities(db, setOf("atomic_push", "connect_attempt_id"))
+        }
+        try {
+            val firstFailure = runCatching { withTimeout(5_000) { firstEngine.start() } }.exceptionOrNull()
+            assertTrue("Expected 400 failure, got $firstFailure", firstFailure is SynchroError.ServerError)
+            assertEquals(emptySet<String>(), firstDB.readTransaction { SynchroMeta.getServerCapabilities(it) })
+            assertNull(firstDB.readTransaction { SynchroMeta.getOutstandingConnectAttempt(it) })
+            withTimeout(5_000) { firstEngine.retry() }
+            assertEquals(SyncStatus.Ready, firstEngine.getSyncStatus())
+            assertEquals(2, connectBodies.size)
+            assertTrue(Json.parseToJsonElement(connectBodies[0]).jsonObject.containsKey("attempt_id"))
+            assertFalse(Json.parseToJsonElement(connectBodies[1]).jsonObject.containsKey("attempt_id"))
+        } finally {
+            firstEngine.stop()
+        }
+    }
+
+    @Test
+    fun connectOmitsAttemptIdWhenServerCapabilitiesExcludeIt() = runBlocking {
+        val connectBodies = CopyOnWriteArrayList<String>()
+        val (engine, _) = makeIntegrationEnv(serverCapabilities = emptySet()) { request ->
+            if (request.path.orEmpty().endsWith("/sync/connect")) {
+                connectBodies += request.body.readUtf8()
+                mockResponse(connectJSON)
+            } else {
+                readyServerResponse(request)
+            }
+        }
+        try {
+            withTimeout(5_000) { engine.start() }
+            assertEquals(1, connectBodies.size)
+            assertFalse(Json.parseToJsonElement(connectBodies[0]).jsonObject.containsKey("attempt_id"))
+        } finally {
+            engine.stop()
+        }
+    }
+
+    @Test
     fun neverArmedCollectorSurvivesStopAndStart() = runBlocking {
         val collector = com.trainstar.synchro.inspection.TransportObservationCollector()
         val connects = AtomicInteger()
@@ -4543,6 +4672,7 @@ class SyncEngineTests {
         authProvider: suspend () -> String = { "token" },
         transportObservationCollector: com.trainstar.synchro.inspection.TransportObservationCollector? = null,
         managedDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        serverCapabilities: Set<String>? = null,
         handler: (RecordedRequest) -> MockResponse
     ): Pair<SyncEngine, SynchroDatabase> {
         server?.shutdown()
@@ -4561,7 +4691,8 @@ class SyncEngineTests {
             appVersion = "1.0.0",
             syncInterval = syncInterval,
             pushDebounce = pushDebounce,
-            maxRetryAttempts = maxRetryAttempts
+            maxRetryAttempts = maxRetryAttempts,
+            serverCapabilities = serverCapabilities,
         )
         val observedConfig = transportObservationCollector?.let { config.withTransportObservation(it) } ?: config
         val db = databases.open(context, dbName)

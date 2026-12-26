@@ -15,6 +15,10 @@
     {
       "version": "0.4.0-rc.3",
       "artifact_sha256": "9f17ae7add1d2be34c98c2606afec2c027e0defd8ea51fd24f7a438efd12d77f"
+    },
+    {
+      "version": "0.4.0-rc.4",
+      "artifact_sha256": "ccc705dfb6ec2fe84cb15ed517711eca1e623b035b1400ffa6bffb84f6ca3a42"
     }
   ]
 }

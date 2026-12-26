@@ -658,6 +658,12 @@ pub struct ConnectRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_optional_non_null"
     )]
+    pub attempt_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
     pub client_generation: Option<i64>,
     pub platform: String,
     pub app_version: String,
@@ -682,6 +688,9 @@ pub struct ConnectRequest {
 impl ConnectRequest {
     pub fn validate(&self) -> Result<(), ContractViolation> {
         require_nonempty(&self.client_id)?;
+        if let Some(attempt_id) = &self.attempt_id {
+            validate_uuid(attempt_id)?;
+        }
         require_nonempty(&self.platform)?;
         if !is_semver(&self.app_version) {
             return Err(ContractViolation::InvalidSemver);
@@ -2174,6 +2183,7 @@ mod tests {
     fn continuing_connect_request() -> ConnectRequest {
         ConnectRequest {
             client_id: "ios-device-123".into(),
+            attempt_id: None,
             client_generation: Some(4),
             platform: "ios".into(),
             app_version: "3.0.1-beta.2+20260718".into(),
@@ -2264,6 +2274,7 @@ mod tests {
     fn connect_request_validates_fresh_and_continuing_clients() {
         let fresh = ConnectRequest {
             client_id: "ios-device-123".into(),
+            attempt_id: None,
             client_generation: None,
             platform: "ios".into(),
             app_version: "3.0.1-beta.2+20260718".into(),
@@ -2278,6 +2289,23 @@ mod tests {
             seed_receipts: None,
         };
         assert_eq!(fresh.validate(), Ok(()));
+
+        let with_attempt = ConnectRequest {
+            attempt_id: Some("ad66c6ef-3de2-4dbc-85b6-41edd9560446".into()),
+            ..fresh.clone()
+        };
+        assert_eq!(with_attempt.validate(), Ok(()));
+
+        let bad_attempt = ConnectRequest {
+            attempt_id: Some("not-a-uuid".into()),
+            ..fresh.clone()
+        };
+        assert!(bad_attempt.validate().is_err());
+
+        let null_attempt: Result<ConnectRequest, _> = serde_json::from_str(
+            r#"{"client_id":"c1","attempt_id":null,"platform":"ios","app_version":"1.0.0","protocol_version":3,"schema":{"version":0,"hash":""},"scope_set_version":0,"known_scopes":{}}"#,
+        );
+        assert!(null_attempt.is_err());
 
         let invalid = ConnectRequest {
             client_generation: Some(1),
@@ -3425,6 +3453,7 @@ mod tests {
 
         let fresh = ConnectRequest {
             client_id: "ios-device-123".into(),
+            attempt_id: None,
             client_generation: None,
             platform: "ios".into(),
             app_version: "3.0.1".into(),

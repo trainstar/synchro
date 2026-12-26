@@ -18,6 +18,11 @@ data class SynchroConfig(
     val pullPageSize: Int = 100,
     val pushBatchSize: Int = 100,
     val seedDatabasePath: String? = null,
+    /**
+     * Optional explicit server capability allowlist used before connect discovers
+     * server capabilities (for example `emptySet()` when rolling out against a 0.3.x server).
+     */
+    val serverCapabilities: Set<String>? = null,
 ) {
     internal var transportObservationCollector: TransportObservationCollector? = null
         private set

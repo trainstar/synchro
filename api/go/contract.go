@@ -16,17 +16,23 @@ const (
 )
 
 type ExtensionContractInfo struct {
-	ExtensionVersion          string `json:"extension_version"`
-	SQLContractVersion        int    `json:"sql_contract_version"`
-	ProtocolVersion           int    `json:"protocol_version"`
-	LibraryBuildFingerprint   string `json:"library_build_fingerprint"`
-	InstalledBuildFingerprint string `json:"installed_build_fingerprint"`
-	ExtensionObjectsCurrent   bool   `json:"extension_objects_current"`
+	ExtensionVersion          string   `json:"extension_version"`
+	SQLContractVersion        int      `json:"sql_contract_version"`
+	ProtocolVersion           int      `json:"protocol_version"`
+	LibraryBuildFingerprint   string   `json:"library_build_fingerprint"`
+	InstalledBuildFingerprint string   `json:"installed_build_fingerprint"`
+	ExtensionObjectsCurrent   bool     `json:"extension_objects_current"`
+	Capabilities              []string `json:"capabilities,omitempty"`
 }
 
 func RequireCompatibleExtension(ctx context.Context, db *sql.DB) error {
+	_, err := VerifyCompatibleExtension(ctx, db)
+	return err
+}
+
+func VerifyCompatibleExtension(ctx context.Context, db *sql.DB) (ExtensionContractInfo, error) {
 	if db == nil {
-		return fmt.Errorf("synchroapi: database is required")
+		return ExtensionContractInfo{}, fmt.Errorf("synchroapi: database is required")
 	}
 
 	var extensionSchema string
@@ -38,13 +44,13 @@ func RequireCompatibleExtension(ctx context.Context, db *sql.DB) error {
 		 WHERE e.extname = 'synchro_pg'`,
 	).Scan(&extensionSchema)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("synchro_pg extension is not installed")
+		return ExtensionContractInfo{}, fmt.Errorf("synchro_pg extension is not installed")
 	}
 	if err != nil {
-		return fmt.Errorf("checking synchro_pg extension: %w", err)
+		return ExtensionContractInfo{}, fmt.Errorf("checking synchro_pg extension: %w", err)
 	}
 	if extensionSchema != ExpectedExtensionSchema {
-		return fmt.Errorf(
+		return ExtensionContractInfo{}, fmt.Errorf(
 			"synchro_pg extension schema mismatch: expected %s, got %s",
 			ExpectedExtensionSchema,
 			extensionSchema,
@@ -53,19 +59,19 @@ func RequireCompatibleExtension(ctx context.Context, db *sql.DB) error {
 
 	var raw []byte
 	if err := db.QueryRowContext(ctx, "SELECT synchro.synchro_contract_info()").Scan(&raw); err != nil {
-		return fmt.Errorf("loading synchro_pg contract info: %w", err)
+		return ExtensionContractInfo{}, fmt.Errorf("loading synchro_pg contract info: %w", err)
 	}
 
 	var info ExtensionContractInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
-		return fmt.Errorf("decoding synchro_pg contract info: %w", err)
+		return ExtensionContractInfo{}, fmt.Errorf("decoding synchro_pg contract info: %w", err)
 	}
 	if err := requireCurrentExtensionObjects(info); err != nil {
-		return err
+		return ExtensionContractInfo{}, err
 	}
 
 	if info.SQLContractVersion != ExpectedSQLContractVersion {
-		return fmt.Errorf(
+		return ExtensionContractInfo{}, fmt.Errorf(
 			"synchro_pg sql contract mismatch: expected %d, got %d (extension %s)",
 			ExpectedSQLContractVersion,
 			info.SQLContractVersion,
@@ -73,7 +79,7 @@ func RequireCompatibleExtension(ctx context.Context, db *sql.DB) error {
 		)
 	}
 	if info.ProtocolVersion != ExpectedProtocolVersion {
-		return fmt.Errorf(
+		return ExtensionContractInfo{}, fmt.Errorf(
 			"synchro_pg protocol version mismatch: expected %d, got %d (extension %s)",
 			ExpectedProtocolVersion,
 			info.ProtocolVersion,
@@ -98,20 +104,23 @@ func RequireCompatibleExtension(ctx context.Context, db *sql.DB) error {
 			"SELECT pg_catalog.to_regprocedure($1) IS NOT NULL",
 			signature,
 		).Scan(&exists); err != nil {
-			return fmt.Errorf("checking synchro_pg function %s: %w", signature, err)
+			return ExtensionContractInfo{}, fmt.Errorf("checking synchro_pg function %s: %w", signature, err)
 		}
 		if !exists {
 			missing = append(missing, signature)
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf(
+		return ExtensionContractInfo{}, fmt.Errorf(
 			"synchro_pg is missing required canonical functions: %s",
 			strings.Join(missing, ", "),
 		)
 	}
+	if info.Capabilities == nil {
+		info.Capabilities = []string{}
+	}
 
-	return nil
+	return info, nil
 }
 
 func requireCurrentExtensionObjects(info ExtensionContractInfo) error {

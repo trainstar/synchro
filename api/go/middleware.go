@@ -183,11 +183,11 @@ func versionCheckMiddleware(minVersion string, next http.Handler) http.Handler {
 		versions := append([]string(nil), r.Header.Values("X-Client-Version")...)
 		versions = append(versions, r.Header.Values("X-App-Version")...)
 		if len(versions) != 1 {
-			writeJSONError(w, http.StatusUpgradeRequired, "client upgrade required")
+			writeClientUpgradeRequiredError(w, minVersion, "")
 			return
 		}
 		if err := checkVersion(versions[0], minVersion); err != nil {
-			writeJSONError(w, http.StatusUpgradeRequired, "client upgrade required")
+			writeClientUpgradeRequiredError(w, minVersion, versions[0])
 			return
 		}
 		next.ServeHTTP(w, r)

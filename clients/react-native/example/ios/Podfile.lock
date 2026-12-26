@@ -1746,9 +1746,9 @@ PODS:
   - ReactNativeDependencies (0.88.0)
   - SocketRocket (0.7.1):
     - ReactNativeDependencies
-  - Synchro (0.4.0-rc.4):
+  - Synchro (0.4.0-rc.5):
     - GRDB.swift (~> 7.8)
-  - SynchroReactNative (0.4.0-rc.4):
+  - SynchroReactNative (0.4.0-rc.5):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -1770,7 +1770,7 @@ PODS:
     - ReactCodegen
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
-    - Synchro (= 0.4.0-rc.4)
+    - Synchro (= 0.4.0-rc.5)
     - Yoga
   - SynchroReactNative/TestHost (0.4.0-rc.4):
     - hermes-engine
@@ -1794,7 +1794,7 @@ PODS:
     - ReactCodegen
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
-    - Synchro (= 0.4.0-rc.4)
+    - Synchro (= 0.4.0-rc.5)
     - Yoga
   - SynchroReactNative/Tests (0.4.0-rc.4):
     - hermes-engine
@@ -1818,7 +1818,7 @@ PODS:
     - ReactCodegen
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
-    - Synchro (= 0.4.0-rc.4)
+    - Synchro (= 0.4.0-rc.5)
     - SynchroReactNative/TestHost
     - Yoga
   - Yoga (0.0.0):

@@ -59,6 +59,9 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.capabilitiesHeader != "" {
+		w.Header().Set("X-Synchro-Capabilities", h.capabilitiesHeader)
+	}
 	writeJSONBResponse(w, resp)
 }
 

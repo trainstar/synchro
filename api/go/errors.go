@@ -16,9 +16,11 @@ type protocolErrorEnvelope struct {
 }
 
 type protocolError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
+	Code                  string  `json:"code"`
+	Message               string  `json:"message"`
+	Retryable             bool    `json:"retryable"`
+	MinimumClientVersion  *string `json:"minimum_client_version,omitempty"`
+	ReceivedClientVersion *string `json:"received_client_version,omitempty"`
 }
 
 var errAdapterQueryTimeout = errors.New("adapter database query timeout")
@@ -169,5 +171,17 @@ func writeProtocolError(w http.ResponseWriter, status int, code, message string,
 		Code:      code,
 		Message:   message,
 		Retryable: retryable,
+	}})
+}
+
+func writeClientUpgradeRequiredError(w http.ResponseWriter, minimumVersion, receivedVersion string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUpgradeRequired)
+	_ = json.NewEncoder(w).Encode(protocolErrorEnvelope{Error: protocolError{
+		Code:                  "upgrade_required",
+		Message:               "client upgrade required",
+		Retryable:             false,
+		MinimumClientVersion:  &minimumVersion,
+		ReceivedClientVersion: &receivedVersion,
 	}})
 }

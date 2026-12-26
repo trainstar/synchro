@@ -109,19 +109,21 @@ func runHTTPServer(ctx context.Context) error {
 		return fmt.Errorf("pinging database: %w", err)
 	}
 
-	if err := synchroapi.RequireCompatibleExtension(ctx, db); err != nil {
+	contractInfo, err := synchroapi.VerifyCompatibleExtension(ctx, db)
+	if err != nil {
 		return fmt.Errorf("verifying synchro_pg compatibility: %w", err)
 	}
 
 	jwksContext, cancelJWKS := context.WithCancel(ctx)
 	defer cancelJWKS()
 	syncHandler := synchroapi.Routes(synchroapi.Config{
-		DB:               db,
-		JWTSecret:        []byte(os.Getenv("JWT_SECRET")),
-		JWKSURL:          os.Getenv("JWKS_URL"),
-		JWKSContext:      jwksContext,
-		JWTUserClaim:     os.Getenv("JWT_USER_CLAIM"),
-		MinClientVersion: os.Getenv("MIN_CLIENT_VERSION"),
+		DB:                 db,
+		JWTSecret:          []byte(os.Getenv("JWT_SECRET")),
+		JWKSURL:            os.Getenv("JWKS_URL"),
+		JWKSContext:        jwksContext,
+		JWTUserClaim:       os.Getenv("JWT_USER_CLAIM"),
+		MinClientVersion:   os.Getenv("MIN_CLIENT_VERSION"),
+		ServerCapabilities: contractInfo.Capabilities,
 	})
 
 	listenAddr := envOr("LISTEN_ADDR", ":8080")

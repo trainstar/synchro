@@ -158,12 +158,22 @@ After a failed group with a conflict, local state holds the server row for the c
 
 ### Server version requirement
 
-The atomic API requires the Synchro `0.4.0` extension and adapter:
+The atomic API, key-only inserts with empty `columns`, and connect `attempt_id`
+recovery require the Synchro `0.4.0` extension and adapter:
 
-1. Install the `0.4.0` extension and adapter on the server.
-2. Release the client code that calls `atomicWriteTransaction`.
+1. If rolling out `0.4.0` clients while `0.3.x` servers are still serving
+   traffic, configure `serverCapabilities = emptySet()` (Kotlin) or
+   `serverCapabilities: []` (Swift) so the client gates `atomic_push`,
+   `empty_column_insert`, and `connect_attempt_id` before sealing batches until
+   the upgraded server advertises those capabilities on `/sync/connect`.
+2. Install the `0.4.0` extension and adapter on the server.
+3. Release the client code that calls `atomicWriteTransaction` or relies on
+   key-only inserts.
 
-A `0.4.0` client that never calls the atomic API works with a `0.3.x` server. A `0.3.x` server answers an atomic batch with `400 invalid_request`. The client keeps the sealed batch and reports the failure. It does not lose data.
+An older `0.3.x` server rejects atomic batches, empty-column inserts, and
+`attempt_id` with `400 invalid_request`. When capability gating blocks an
+unsupported batch before sealing, the client preserves local intent and queue
+order and reports an upgrade-required failure without losing data.
 
 ## React Native lossless SQLite values
 

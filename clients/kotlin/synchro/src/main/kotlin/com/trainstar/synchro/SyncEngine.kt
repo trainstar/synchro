@@ -32,6 +32,7 @@ internal class SyncEngine(
         val response: ConnectResponse,
         val requestJSON: String,
         val schemaReset: Boolean,
+        val serverCapabilities: Set<String>? = null,
     )
 
     private data class LocalConnectState(
@@ -563,6 +564,7 @@ internal class SyncEngine(
                         connectExecution.response,
                         connectExecution.requestJSON,
                         schemaReset = connectExecution.schemaReset,
+                        serverCapabilities = connectExecution.serverCapabilities,
                     )
                     pushProcessor.renewRequiredBatches(
                         clientID,
@@ -570,6 +572,7 @@ internal class SyncEngine(
                         schemaVersion,
                         schemaHash,
                         syncedTables,
+                        configuredServerCapabilities = config.serverCapabilities,
                     )
                     connected = true
 
@@ -725,20 +728,24 @@ internal class SyncEngine(
         if (request.clientID != clientID) {
             throw SynchroError.InvalidResponse("durable connect retry identity targets another client")
         }
-        val currentSeedReceipts = database.readTransaction { db -> SynchroMeta.getSeedReceipts(db) }
-        if (request.seedReceipts.orEmpty() != currentSeedReceipts) {
-            database.writeTransaction { db ->
-                DurableBackoffStore.clearMatching(db, RetryOperation.CONNECTING, backoff.workIdentity)
-            }
-            return connect(schemaReset = request.schemaReset == true)
+        val httpResponse = try {
+            httpClient.connectExactWithCapabilities(request, backoff.workIdentity)
+        } catch (e: SynchroError) {
+            handleConnectRejection(e, request, backoff.workIdentity)
+            throw e
         }
-        val response = httpClient.connectExact(request, backoff.workIdentity)
+        val response = httpResponse.response
         response.validate(
             request.knownScopes,
             request.scopeSetVersion,
             request.seedReceipts?.keys.orEmpty(),
         )
-        return ConnectExecution(response, backoff.workIdentity, schemaReset = request.schemaReset == true)
+        return ConnectExecution(
+            response,
+            backoff.workIdentity,
+            schemaReset = request.schemaReset == true,
+            serverCapabilities = httpResponse.serverCapabilities,
+        )
     }
 
     private suspend fun resumeDurableWork(backoff: DurableBackoffRecord) {
@@ -749,6 +756,7 @@ internal class SyncEngine(
                     execution.response,
                     execution.requestJSON,
                     schemaReset = execution.schemaReset,
+                    serverCapabilities = execution.serverCapabilities,
                 )
                 pushProcessor.renewRequiredBatches(
                     clientID,
@@ -756,6 +764,7 @@ internal class SyncEngine(
                     schemaVersion,
                     schemaHash,
                     syncedTables,
+                    configuredServerCapabilities = config.serverCapabilities,
                 )
                 runSyncCycle()
             }
@@ -848,6 +857,7 @@ internal class SyncEngine(
                     syncedTables = syncedTables,
                     batchSize = config.pushBatchSize,
                     expectedBatchID = nextExpectedBatchID,
+                    configuredServerCapabilities = config.serverCapabilities,
                 )
             } catch (_: PushRenewalRequiredException) {
                 reconnectAndRenewPushBatches()
@@ -900,6 +910,7 @@ internal class SyncEngine(
             connectExecution.response,
             connectExecution.requestJSON,
             schemaReset = connectExecution.schemaReset,
+            serverCapabilities = connectExecution.serverCapabilities,
         )
         if (!pushProcessor.renewRequiredBatches(
                 clientID,
@@ -907,6 +918,7 @@ internal class SyncEngine(
                 schemaVersion,
                 schemaHash,
                 syncedTables,
+                configuredServerCapabilities = config.serverCapabilities,
             )
         ) {
             throw SynchroError.InvalidResponse("push renewal lost its required batch")
@@ -921,6 +933,7 @@ internal class SyncEngine(
             connectExecution.requestJSON,
             obsoleteBackoff = obsoleteBackoff,
             schemaReset = connectExecution.schemaReset,
+            serverCapabilities = connectExecution.serverCapabilities,
         )
     }
 
@@ -1152,53 +1165,101 @@ internal class SyncEngine(
 
     // MARK: - Bootstrap
 
+    private fun isDefinitiveConnectRejection(error: Throwable): Boolean = when (error) {
+        is SynchroError.ServerError -> error.status in setOf(400, 409, 422)
+        else -> false
+    }
+
+    private fun isAttemptIDUnsupportedRejection(error: Throwable, request: ConnectRequest): Boolean {
+        if (request.attemptID == null) return false
+        return error is SynchroError.ServerError &&
+            error.status == 400 &&
+            error.message?.contains("attempt_id", ignoreCase = true) == true
+    }
+
+    private fun handleConnectRejection(error: Throwable, request: ConnectRequest, requestJSON: String) {
+        if (!isDefinitiveConnectRejection(error)) return
+        val attemptIDUnsupported = isAttemptIDUnsupportedRejection(error, request)
+        database.writeTransaction { db ->
+            SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON)
+            DurableBackoffStore.clearMatching(db, RetryOperation.CONNECTING, requestJSON)
+            if (attemptIDUnsupported) {
+                SynchroMeta.setServerCapabilities(db, emptySet())
+            }
+        }
+    }
+
     private suspend fun connect(schemaReset: Boolean = false): ConnectExecution {
         transitionTo(SyncStatus.Connecting)
         pullProcessor.reconcileSeedReceiptsBeforeConnect()
-        val localState = database.readTransaction { db ->
+        val (request, requestJSON) = database.writeTransaction { db ->
+            val currentSeedReceipts = SynchroMeta.getSeedReceipts(db)
             val knownScopes = SynchroMeta.getAllScopes(db).associate { scope ->
                 scope.scopeID to ScopeCursorRef(cursor = scope.cursor)
             }
-            val seedReceipts = SynchroMeta.getSeedReceipts(db)
-            if (!knownScopes.keys.containsAll(seedReceipts.keys)) {
+            if (!knownScopes.keys.containsAll(currentSeedReceipts.keys)) {
                 throw SynchroError.InvalidResponse("portable seed receipt has no locally known scope")
             }
-            LocalConnectState(
-                schema = SchemaRef(
-                    version = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION),
-                    hash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH) ?: "",
-                ),
-                clientGeneration = SynchroMeta.getInt64(db, MetaKey.CLIENT_GENERATION),
-                scopeSetVersion = SynchroMeta.getInt64(db, MetaKey.SCOPE_SET_VERSION),
-                knownScopes = knownScopes,
-                seedReceipts = seedReceipts,
+            val currentGeneration = SynchroMeta.getInt64(db, MetaKey.CLIENT_GENERATION).takeIf { it > 0 }
+            val currentSchema = SchemaRef(
+                version = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION),
+                hash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH) ?: "",
             )
-        }
-        val request = ConnectRequest(
-            clientID = clientID,
-            clientGeneration = localState.clientGeneration.takeIf { it > 0 },
-            platform = config.platform,
-            appVersion = config.appVersion,
-            protocolVersion = 3,
-            schemaReset = true.takeIf { schemaReset },
-            schema = localState.schema,
-            scopeSetVersion = localState.scopeSetVersion,
-            knownScopes = localState.knownScopes,
-            seedReceipts = localState.seedReceipts.takeIf { it.isNotEmpty() },
-        )
+            val currentScopeSetVersion = SynchroMeta.getInt64(db, MetaKey.SCOPE_SET_VERSION)
+            val savedAttemptJSON = SynchroMeta.getOutstandingConnectAttempt(db)
+            if (savedAttemptJSON != null) {
+                val savedRequest = runCatching { decodeBackoffRequest<ConnectRequest>(savedAttemptJSON) }.getOrNull()
+                if (savedRequest != null &&
+                    savedRequest.clientID == clientID &&
+                    savedRequest.clientGeneration == currentGeneration &&
+                    (savedRequest.schemaReset == true) == schemaReset
+                ) {
+                    return@writeTransaction savedRequest to savedAttemptJSON
+                }
+                SynchroMeta.clearOutstandingConnectAttempt(db)
+            }
 
-        val requestJSON = httpClient.connectRequestJSON(request)
-        val response = httpClient.connectExact(request, requestJSON)
+            val effectiveCapabilities = SynchroMeta.effectiveServerCapabilities(db, config.serverCapabilities)
+            val supportsAttemptID = effectiveCapabilities == null || "connect_attempt_id" in effectiveCapabilities
+            val freshRequest = ConnectRequest(
+                clientID = clientID,
+                clientGeneration = currentGeneration,
+                platform = config.platform,
+                appVersion = config.appVersion,
+                protocolVersion = 3,
+                schemaReset = true.takeIf { schemaReset },
+                schema = currentSchema,
+                scopeSetVersion = currentScopeSetVersion,
+                knownScopes = knownScopes,
+                seedReceipts = currentSeedReceipts.takeIf { it.isNotEmpty() },
+                attemptID = if (supportsAttemptID) java.util.UUID.randomUUID().toString().lowercase(java.util.Locale.US) else null,
+            )
+            val encoded = httpClient.connectRequestJSON(freshRequest)
+            SynchroMeta.saveOutstandingConnectAttempt(db, encoded)
+            freshRequest to encoded
+        }
+
+        val httpResponse = try {
+            httpClient.connectExactWithCapabilities(request, requestJSON)
+        } catch (e: SynchroError) {
+            handleConnectRejection(e, request, requestJSON)
+            throw e
+        }
+        val response = httpResponse.response
         response.validate(
             request.knownScopes,
             request.scopeSetVersion,
             request.seedReceipts?.keys.orEmpty(),
         )
 
-        return ConnectExecution(response, requestJSON, schemaReset)
+        return ConnectExecution(response, requestJSON, schemaReset, httpResponse.serverCapabilities)
     }
 
-    private suspend fun resolveConnectSchema(response: ConnectResponse): Pair<List<LocalSchemaTable>, Pair<Long, String>> {
+    private suspend fun resolveConnectSchema(
+        response: ConnectResponse,
+        resolvedRequestJSON: String? = null,
+        serverCapabilities: Set<String>? = null,
+    ): Pair<List<LocalSchemaTable>, Pair<Long, String>> {
         return when (response.schema.action) {
             SchemaAction.NONE -> {
                 val tables = schemaManager.loadStoredLocalSchema()
@@ -1233,6 +1294,15 @@ internal class SyncEngine(
                     for (removedScopeId in response.scopes.remove) {
                         SynchroMeta.deleteScope(db, removedScopeId)
                     }
+                    if (serverCapabilities != null) {
+                        SynchroMeta.setServerCapabilities(db, serverCapabilities)
+                    } else if (resolvedRequestJSON != null) {
+                        SynchroMeta.clearServerCapabilities(db)
+                    }
+                    resolvedRequestJSON?.let { requestJSON ->
+                        DurableBackoffStore.clearMatching(db, RetryOperation.CONNECTING, requestJSON)
+                        SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON)
+                    }
                 }
                 clientGeneration = response.clientGeneration
                 throw SynchroError.UnsupportedSchema(reason)
@@ -1246,8 +1316,9 @@ internal class SyncEngine(
         resolvedRequestJSON: String? = null,
         obsoleteBackoff: DurableBackoffRecord? = null,
         schemaReset: Boolean = false,
+        serverCapabilities: Set<String>? = null,
     ) {
-        val connectSchema = resolveConnectSchema(response)
+        val connectSchema = resolveConnectSchema(response, resolvedRequestJSON, serverCapabilities)
         if (schemaReset) validateSchemaResetResponse(response)
         val lifecycleManaged = synchronized(lifecycleLock) {
             started.get()
@@ -1265,7 +1336,30 @@ internal class SyncEngine(
         if (migration != null) {
             config.transportObservationCollector?.pauseIfArmed(com.trainstar.synchro.inspection.MigrationCheckpoint.PREPARED)
         }
+        val sentSeedReceipts = resolvedRequestJSON
+            ?.let { runCatching { decodeBackoffRequest<ConnectRequest>(it).seedReceipts }.getOrNull() }
+            .orEmpty()
         database.writeSyncLockedTransaction { db ->
+            val currentSeedReceipts = SynchroMeta.getSeedReceipts(db)
+            val invalidatedSeedScopes = sentSeedReceipts.filter { (scopeID, receipt) ->
+                currentSeedReceipts[scopeID] != receipt
+            }.keys
+            val effectiveScopeCursorUpdates = if (invalidatedSeedScopes.isEmpty()) {
+                response.scopeCursorUpdates
+            } else {
+                response.scopeCursorUpdates.mapValues { (scopeID, cursor) ->
+                    if (scopeID in invalidatedSeedScopes) null else cursor
+                }
+            }
+            val effectiveScopes = if (invalidatedSeedScopes.isEmpty()) {
+                response.scopes
+            } else {
+                response.scopes.copy(
+                    add = response.scopes.add.map { assignment ->
+                        if (assignment.id in invalidatedSeedScopes) assignment.copy(cursor = null) else assignment
+                    },
+                )
+            }
             bindClientIdentityInTransaction(db)
             if (migration != null) {
                 schemaManager.applyPreparedMigrationInTransaction(db)
@@ -1275,7 +1369,7 @@ internal class SyncEngine(
                     response.schema.version,
                     response.schema.hash,
                     connectSchema.first,
-                    response.scopeCursorUpdates,
+                    effectiveScopeCursorUpdates,
                     response.affectedScopes ?: emptyList(),
                 )
             }
@@ -1285,19 +1379,25 @@ internal class SyncEngine(
             }
             pullProcessor.installConnectedAssignmentInTransaction(
                 db,
-                response.scopes,
+                effectiveScopes,
                 response.scopeSetVersion,
                 response.clientGeneration,
                 connectSchema.first,
-                response.scopeCursorUpdates,
+                effectiveScopeCursorUpdates,
             )
             retireSupersededReadRetry(
                 db,
                 response.clientGeneration,
                 SchemaRef(connectSchema.second.first, connectSchema.second.second),
             )
+            if (serverCapabilities != null) {
+                SynchroMeta.setServerCapabilities(db, serverCapabilities)
+            } else if (resolvedRequestJSON != null) {
+                SynchroMeta.clearServerCapabilities(db)
+            }
             resolvedRequestJSON?.let { requestJSON ->
                 DurableBackoffStore.clearMatching(db, RetryOperation.CONNECTING, requestJSON)
+                SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON)
             }
             obsoleteBackoff?.let { backoff ->
                 DurableBackoffStore.clearMatching(db, backoff.resumeState, backoff.workIdentity)

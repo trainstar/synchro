@@ -9,6 +9,7 @@
         Spi::run_with_args(
             "UPDATE sync_clients
              SET created_at = now() - interval '30 days',
+                 generation_created_at = now() - interval '30 days',
                  last_sync_at = now() - interval '30 days' \
              WHERE user_id = $1",
             &["u1".into()],

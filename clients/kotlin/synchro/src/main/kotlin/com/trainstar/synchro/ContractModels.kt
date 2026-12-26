@@ -329,6 +329,7 @@ data class ConnectRequest(
     @SerialName("scope_set_version") val scopeSetVersion: Long,
     @SerialName("known_scopes") val knownScopes: Map<String, ScopeCursorRef>,
     @SerialName("seed_receipts") val seedReceipts: Map<String, String>? = null,
+    @SerialName("attempt_id") val attemptID: String? = null,
 )
 
 @Serializable

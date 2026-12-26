@@ -33,7 +33,7 @@ if (rootProject.findProperty("android.builtInKotlin")?.toString() == "false") {
 
 apply plugin: "com.facebook.react"
 
-def defaultSynchroVersion = "0.4.0-rc.4"
+def defaultSynchroVersion = "0.4.0-rc.5"
 def resolvedSynchroVersion = findProperty("synchroVersion")?.toString() ?: defaultSynchroVersion
 
 android {

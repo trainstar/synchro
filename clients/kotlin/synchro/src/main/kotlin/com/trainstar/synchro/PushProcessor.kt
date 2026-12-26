@@ -48,6 +48,7 @@ internal class PushProcessor(
         syncedTables: List<LocalSchemaTable>,
         batchSize: Int = 100,
         expectedBatchID: String? = null,
+        configuredServerCapabilities: Set<String>? = null,
     ): PushOutcome? {
         val batch = loadOrSealBatch(
             clientID,
@@ -56,6 +57,7 @@ internal class PushProcessor(
             schemaHash,
             syncedTables,
             batchSize,
+            configuredServerCapabilities,
         ) ?: return resolveMissingExpectedBatch(expectedBatchID)
         if (expectedBatchID != null && batch.request.batchID != expectedBatchID) {
             throw SynchroError.InvalidResponse("durable push retry identity does not match the sealed batch")
@@ -133,6 +135,7 @@ internal class PushProcessor(
         schemaHash: String,
         syncedTables: List<LocalSchemaTable>,
         batchSize: Int,
+        configuredServerCapabilities: Set<String>? = null,
     ): SealedPushBatch? = database.writeTransaction { db ->
         loadPendingSealedBatch(
             db,
@@ -152,6 +155,8 @@ internal class PushProcessor(
         val selection = leadingRun.ifEmpty { selectAtomicGroup(db) ?: return@writeTransaction null }
         val candidates = selection.map { it.first }
         val mutations = selection.map { it.second }
+        val isAtomic = leadingRun.isEmpty()
+        requireBatchCapabilities(db, isAtomic, mutations, configuredServerCapabilities)
         validateNewMutations(db, mutations, SchemaRef(schemaVersion, schemaHash), syncedTables)
         val request = PushRequest(
             clientID = clientID,
@@ -159,7 +164,7 @@ internal class PushProcessor(
             batchID = batchID,
             schema = SchemaRef(schemaVersion, schemaHash),
             mutations = mutations,
-            atomic = leadingRun.isEmpty().takeIf { it },
+            atomic = isAtomic.takeIf { it },
         )
         request.validate()
         val requestJSON = json.encodeToString(request)
@@ -407,6 +412,32 @@ internal class PushProcessor(
         }
     }
 
+    private fun requireBatchCapabilities(
+        db: SQLiteDatabase,
+        isAtomic: Boolean,
+        mutations: List<Mutation>,
+        configuredServerCapabilities: Set<String>?,
+    ) {
+        val effectiveCapabilities = SynchroMeta.effectiveServerCapabilities(db, configuredServerCapabilities)
+            ?: return
+        val missingCapability = when {
+            isAtomic && "atomic_push" !in effectiveCapabilities -> "atomic_push"
+            mutations.any { it.op == Operation.INSERT && it.columns.isNullOrEmpty() } &&
+                "empty_column_insert" !in effectiveCapabilities -> "empty_column_insert"
+            else -> null
+        } ?: return
+        throw SynchroError.BlockingFailure(
+            SyncFailure(
+                operation = SyncOperationKind.PUSHING,
+                code = SyncFailureCode.UPGRADE_REQUIRED,
+                retryable = false,
+                message = "The connected server does not advertise the $missingCapability capability required for pending local writes.",
+                recoveryAction = SyncRecoveryAction.RETRY,
+                metadata = mapOf("required_capability" to missingCapability),
+            ),
+        )
+    }
+
     /**
      * Rebinds a request only after connect installed a different generation or schema.
      * It keeps each mutation record and authored payload unchanged.
@@ -417,8 +448,17 @@ internal class PushProcessor(
         schemaVersion: Long,
         schemaHash: String,
         syncedTables: List<LocalSchemaTable>,
+        configuredServerCapabilities: Set<String>? = null,
     ): Boolean = database.writeTransaction { db ->
-        renewRequiredBatchesInTransaction(db, clientID, clientGeneration, schemaVersion, schemaHash, syncedTables)
+        renewRequiredBatchesInTransaction(
+            db,
+            clientID,
+            clientGeneration,
+            schemaVersion,
+            schemaHash,
+            syncedTables,
+            configuredServerCapabilities,
+        )
     }
 
     /**
@@ -457,6 +497,7 @@ internal class PushProcessor(
         schemaVersion: Long,
         schemaHash: String,
         syncedTables: List<LocalSchemaTable>,
+        configuredServerCapabilities: Set<String>? = null,
     ): Boolean {
         data class RenewableBatch(val id: String, val requestJSON: String, val state: String)
         val batches = mutableListOf<RenewableBatch>()
@@ -508,6 +549,12 @@ internal class PushProcessor(
                     throw SynchroError.InvalidResponse("renewal mutation is no longer sealed by its original batch")
                 }
             }
+            requireBatchCapabilities(
+                db,
+                isAtomic = oldRequest.atomic == true,
+                mutations = oldRequest.mutations,
+                configuredServerCapabilities = configuredServerCapabilities,
+            )
             val successor = PushRequest(
                 clientID = clientID,
                 clientGeneration = clientGeneration,

@@ -27,8 +27,36 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
 )
+
+const defaultServerCapabilitiesHeader = "atomic_push,connect_attempt_id,empty_column_insert"
+
+var supportedAdapterCapabilities = map[string]struct{}{
+	"atomic_push":         {},
+	"connect_attempt_id":  {},
+	"empty_column_insert": {},
+}
+
+func formatAdvertisedCapabilities(requested []string) string {
+	seen := make(map[string]struct{}, len(requested))
+	filtered := make([]string, 0, len(requested))
+	for _, raw := range requested {
+		capName := strings.TrimSpace(raw)
+		if _, ok := supportedAdapterCapabilities[capName]; !ok {
+			continue
+		}
+		if _, dup := seen[capName]; dup {
+			continue
+		}
+		seen[capName] = struct{}{}
+		filtered = append(filtered, capName)
+	}
+	sort.Strings(filtered)
+	return strings.Join(filtered, ",")
+}
 
 const (
 	maxReadinessResultBytes = 64
@@ -79,13 +107,18 @@ type Config struct {
 	// or change transaction isolation. Synchro does not interpret its settings.
 	// A nil callback preserves the direct query path. Other routes do not call it.
 	PreparePush func(ctx context.Context, tx *sql.Tx) error
+
+	// ServerCapabilities overrides the X-Synchro-Capabilities header advertised on
+	// POST /sync/connect. A nil slice uses the adapter's verified default set.
+	ServerCapabilities []string
 }
 
 // Handler holds the database connection and serves sync endpoints.
 type Handler struct {
-	db           *sql.DB
-	queryTimeout time.Duration
-	preparePush  func(context.Context, *sql.Tx) error
+	db                 *sql.DB
+	queryTimeout       time.Duration
+	preparePush        func(context.Context, *sql.Tx) error
+	capabilitiesHeader string
 }
 
 // Routes returns an http.Handler with all sync endpoints mounted.
@@ -118,7 +151,16 @@ func Routes(cfg Config) http.Handler {
 		panic("synchroapi: effective database query timeout must be positive")
 	}
 
-	h := &Handler{db: cfg.DB, queryTimeout: queryTimeout, preparePush: cfg.PreparePush}
+	capsHeader := defaultServerCapabilitiesHeader
+	if cfg.ServerCapabilities != nil {
+		capsHeader = formatAdvertisedCapabilities(cfg.ServerCapabilities)
+	}
+	h := &Handler{
+		db:                 cfg.DB,
+		queryTimeout:       queryTimeout,
+		preparePush:        cfg.PreparePush,
+		capabilitiesHeader: capsHeader,
+	}
 
 	mux := http.NewServeMux()
 

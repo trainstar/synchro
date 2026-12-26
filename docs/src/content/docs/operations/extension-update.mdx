@@ -88,14 +88,19 @@ changes.
 If a trigger or a cascade on a registered relation can delete such a row, do
 these steps before you update:
 
-1. Release the application versions that include the `0.4.0` clients. These
-   versions must not call the atomic API. A `0.4.0` client that does not call
-   the atomic API operates with a `0.3.x` server.
+1. Release the application versions that include the `0.4.0` clients configured
+   with `serverCapabilities = emptySet()` (Kotlin) or `serverCapabilities: []`
+   (Swift) while any `0.3.x` server remains online. This gates `atomic_push`,
+   `empty_column_insert`, and `connect_attempt_id` until the upgraded server
+   advertises them via `X-Synchro-Capabilities` on `/sync/connect`. Older `0.3.x`
+   servers reject atomic batches, key-only inserts with empty `columns`, and
+   `attempt_id` on connect.
 2. Set `MIN_CLIENT_VERSION` on the adapter to the first application version
    that includes the `0.4.0` clients.
 3. Update the extension and the adapter.
-4. Release the application code that calls the atomic API. The
-   [server version requirement](/synchro/clients/application-sql/#server-version-requirement)
+4. Once `X-Synchro-Capabilities` is advertised by all servers, enable the
+   application code that calls `atomicWriteTransaction` and key-only inserts.
+   The [server version requirement](/synchro/clients/application-sql/#server-version-requirement)
    of the atomic API applies.
 
 Version 0.4.0 evaluates each membership and impact function as its owner in a

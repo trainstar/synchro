@@ -443,9 +443,37 @@ public struct ConnectRequest: Codable, Sendable, Equatable {
     public var scopeSetVersion: Int64
     public var knownScopes: [String: ScopeCursorRef]
     public var seedReceipts: [String: String]?
+    public var attemptID: String?
+
+    public init(
+        clientID: String,
+        clientGeneration: Int64? = nil,
+        platform: String,
+        appVersion: String,
+        protocolVersion: Int,
+        schemaReset: Bool? = nil,
+        schema: SchemaRef,
+        scopeSetVersion: Int64,
+        knownScopes: [String: ScopeCursorRef],
+        seedReceipts: [String: String]? = nil,
+        attemptID: String? = nil
+    ) {
+        self.clientID = clientID
+        self.clientGeneration = clientGeneration
+        self.platform = platform
+        self.appVersion = appVersion
+        self.protocolVersion = protocolVersion
+        self.schemaReset = schemaReset
+        self.schema = schema
+        self.scopeSetVersion = scopeSetVersion
+        self.knownScopes = knownScopes
+        self.seedReceipts = seedReceipts
+        self.attemptID = attemptID
+    }
 
     enum CodingKeys: String, CodingKey {
         case clientID = "client_id"
+        case attemptID = "attempt_id"
         case clientGeneration = "client_generation"
         case platform
         case appVersion = "app_version"
