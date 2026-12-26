@@ -298,7 +298,7 @@ SELECT
              AND NOT attribute.attisdropped
              AND attribute.attgenerated <> ''
             CROSS JOIN configured_publication publication
-            WHERE (attribute.attgenerated = 'v' OR publication.pubgencols <> 's')
+            WHERE (attribute.attgenerated = 'v' OR __PUBLICATION_PUBGENCOLS__ <> 's')
               AND attribute.attname IN (
                   SELECT field.physical_column
                   FROM synchro.sync_registry_fields field
@@ -887,9 +887,13 @@ fn load_raw_readiness(
 ) -> Result<RawReadiness, String> {
     let database = configuration.database.as_deref().unwrap_or("");
     let publication = configuration.publication.as_deref().unwrap_or("");
+    let readiness_sql = READINESS_SQL.replace(
+        "__PUBLICATION_PUBGENCOLS__",
+        crate::PUBLICATION_PUBGENCOLS_EXPR,
+    );
     let row = client
         .select(
-            READINESS_SQL,
+            &readiness_sql,
             None,
             &[
                 database.into(),

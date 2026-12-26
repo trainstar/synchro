@@ -1,0 +1,79 @@
+services:
+  postgres:
+    build:
+      context: .
+      dockerfile: docker/postgres/Dockerfile
+      args:
+        PG_MAJOR: "18"
+    environment:
+      POSTGRES_DB: synchro_notes
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: synchro_dev_postgres_password
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - shared_preload_libraries=synchro_pg
+      - -c
+      - synchro.auto_start=on
+      - -c
+      - synchro.database=synchro_notes
+      - -c
+      - synchro.worker_login=synchro_worker_login
+      - -c
+      - synchro.publication=synchro_pub
+    ports:
+      - "127.0.0.1:${SYNCHRO_PG_PORT:-5432}:5432"
+    volumes:
+      - synchro_pg_data:/var/lib/postgresql
+      - ./examples/notes/init.sql:/docker-entrypoint-initdb.d/01-notes.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "psql -U postgres -d synchro_notes -tAc \"SELECT 1 FROM synchro.sync_registry_generations WHERE state = 'active' AND EXISTS (SELECT 1 FROM synchro.sync_registry WHERE table_name = 'notes') AND (synchro.synchro_readiness()->>'ready')::boolean = true\" | grep -qx 1"
+      interval: 2s
+      timeout: 5s
+      retries: 45
+      start_period: 5s
+
+  synchrod:
+    build:
+      context: .
+      dockerfile: docker/synchrod/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://synchro_adapter_login:synchro_dev_adapter_password@postgres:5432/synchro_notes?sslmode=disable
+      LISTEN_ADDR: ":8080"
+      JWT_SECRET: synchro-local-dev-secret-change-me-32b
+      LOG_LEVEL: info
+    ports:
+      - "127.0.0.1:${SYNCHRO_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
+  demo:
+    image: python:3.12-slim
+    profiles: ["demo"]
+    depends_on:
+      synchrod:
+        condition: service_healthy
+    environment:
+      SYNCHRO_URL: http://synchrod:8080
+      JWT_SECRET: synchro-local-dev-secret-change-me-32b
+    volumes:
+      - ./examples/notes:/demo:ro
+    command: ["python3", "/demo/demo.py"]
+
+volumes:
+  synchro_pg_data:

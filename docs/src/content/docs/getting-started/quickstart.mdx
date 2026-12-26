@@ -11,6 +11,25 @@ Do not run this tutorial against production data.
 The examples describe the Synchro `0.4.0-rc.5` interfaces.
 Use local-consumer artifacts until the matching release is available.
 
+## Fastest path: Docker Compose quickstart
+
+If you have Git and Docker installed, you can start PostgreSQL 18 with `synchro_pg`, boot `synchrod-pg`, and run the two-client SQLite Notes demo from the repository root with two commands:
+
+```bash
+docker compose up -d --build
+docker compose --profile demo run --rm demo
+```
+
+The demo opens two independent local SQLite databases, connects and rebuilds both clients, subscribes to live SSE wakeups (`GET /sync/events`), pushes a note from Client A, verifies live wakeup and convergence on Client B, and exercises offline editing with server-side conflict resolution.
+
+To tear down the local stack and wipe the disposable database volume:
+
+```bash
+docker compose down -v
+```
+
+For manual setup or mobile SDK onboarding, continue with the step-by-step guide below.
+
 ## 1. Prepare the server
 
 Complete [server setup](/synchro/getting-started/server-setup/).

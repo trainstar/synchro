@@ -102,7 +102,23 @@ pub(crate) fn evaluate_as_function_owner<T>(
     };
     PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
         // SAFETY: The GUC nest level opened above scopes this search path.
-        unsafe { pg_sys::RestrictSearchPath() };
+        #[cfg(any(feature = "pg17", feature = "pg18"))]
+        unsafe {
+            pg_sys::RestrictSearchPath();
+        }
+        #[cfg(not(any(feature = "pg17", feature = "pg18")))]
+        unsafe {
+            let _ = pg_sys::set_config_option(
+                c"search_path".as_ptr(),
+                c"".as_ptr(),
+                pg_sys::GucContext::PGC_USERSET,
+                pg_sys::GucSource::PGC_S_SESSION,
+                pg_sys::GucAction::GUC_ACTION_SAVE,
+                true,
+                0,
+                false,
+            );
+        }
         evaluation()
     }))
     .finally(move || unsafe {

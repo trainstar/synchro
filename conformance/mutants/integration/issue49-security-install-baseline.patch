@@ -2,7 +2,7 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
 --- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 +++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
 @@ -10,6 +10,10 @@
- -- synchro-pg/src/lib.rs:42
+ -- synchro-pg/src/lib.rs:47
  -- bootstrap
  
 +-- Mutant: opportunistic pre-baseline compatibility logic.
@@ -16,8 +16,8 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2092
-+-- synchro-pg/src/lib.rs:2096
+--- synchro-pg/src/lib.rs:2097
++-- synchro-pg/src/lib.rs:2101
  -- finalize
  
  DO $roles$

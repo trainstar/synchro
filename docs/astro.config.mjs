@@ -85,6 +85,7 @@ export default defineConfig({
 					label: 'Operations',
 					items: [
 						{ label: 'Configuration', slug: 'operations/configuration' },
+						{ label: 'Deployment', slug: 'operations/deployment' },
 						{ label: 'Extension Update', slug: 'operations/extension-update' },
 					],
 				},

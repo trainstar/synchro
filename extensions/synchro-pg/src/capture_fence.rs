@@ -154,7 +154,10 @@ fn immediate_key_attnum(relation: pg_sys::Relation, key_column: &str) -> i16 {
         Err(_) => 0,
     };
     // SAFETY: relation is valid for the duration of the trigger call.
+    #[cfg(feature = "pg18")]
     let index = unsafe { pg_sys::RelationGetPrimaryKeyIndex(relation, false) };
+    #[cfg(not(feature = "pg18"))]
+    let index = unsafe { pg_sys::RelationGetPrimaryKeyIndex(relation) };
     if attnum > 0 && index != pg_sys::InvalidOid {
         // SAFETY: The INDEXRELID cache takes one index OID key.
         let entry = unsafe {
@@ -243,7 +246,7 @@ fn delete_write(data: &pg_sys::TriggerData, relation_name: &str, key_attnum: i16
         );
     }
     // SAFETY: The update xid of the header copy is current, as HeapTupleHeaderGetCmax requires.
-    let cmax = unsafe { pg_sys::HeapTupleHeaderGetCmax(&old.header) };
+    let cmax = unsafe { pg_sys::HeapTupleHeaderGetCmax(tuple_header_arg(&old.header)) };
     Write {
         check: OrderCheck::LaterInsert(identity, cmax),
         record: superseded_entry(data.tg_relation, &old, update_xid),
@@ -260,8 +263,32 @@ fn registered_key_text(
     let (value, type_id) = unsafe {
         let descriptor = (*data.tg_relation).rd_att;
         let value = pg_sys::heap_getattr(tuple, i32::from(key_attnum), descriptor, &mut is_null);
-        let attribute = pg_sys::TupleDescAttr(descriptor, i32::from(key_attnum) - 1);
-        (value, (*attribute).atttypid)
+        let Ok(idx) = usize::try_from(i32::from(key_attnum) - 1) else {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                "invalid key attnum"
+            );
+        };
+        let Ok(natts) = usize::try_from((*descriptor).natts) else {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                "invalid tuple natts"
+            );
+        };
+        if idx >= natts {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                "key attnum out of range"
+            );
+        }
+        #[cfg(feature = "pg18")]
+        let atttypid = (*pg_sys::TupleDescAttr(descriptor, i32::from(key_attnum) - 1)).atttypid;
+        #[cfg(not(feature = "pg18"))]
+        let atttypid = (*descriptor).attrs.as_slice(natts)[idx].atttypid;
+        (value, atttypid)
     };
     if is_null {
         ereport!(
@@ -371,7 +398,7 @@ fn tuple_key(relation: pg_sys::Relation, tuple: &TupleHeader) -> TupleKey {
     let (relation_id, cmin) = unsafe {
         (
             (*relation).rd_id,
-            pg_sys::HeapTupleHeaderGetCmin(&tuple.header),
+            pg_sys::HeapTupleHeaderGetCmin(tuple_header_arg(&tuple.header)),
         )
     };
     (
@@ -407,11 +434,23 @@ fn heap_tuple_header_get_update_xid(header: &pg_sys::HeapTupleHeaderData) -> pg_
         && infomask & pg_sys::HEAP_XMAX_LOCK_ONLY == 0
     {
         // SAFETY: header is a valid heap tuple header copy with an updating multixact.
-        unsafe { pg_sys::HeapTupleGetUpdateXid(header) }
+        unsafe { pg_sys::HeapTupleGetUpdateXid(tuple_header_arg(header)) }
     } else {
         // SAFETY: A heap tuple header on a heap page uses the t_heap union field.
         unsafe { header.t_choice.t_heap.t_xmax }
     }
+}
+
+#[cfg(feature = "pg18")]
+#[inline]
+fn tuple_header_arg(header: &pg_sys::HeapTupleHeaderData) -> *const pg_sys::HeapTupleHeaderData {
+    std::ptr::from_ref(header)
+}
+
+#[cfg(not(feature = "pg18"))]
+#[inline]
+fn tuple_header_arg(header: &pg_sys::HeapTupleHeaderData) -> *mut pg_sys::HeapTupleHeaderData {
+    std::ptr::from_ref(header).cast_mut()
 }
 
 fn check_write_order(check: &OrderCheck) {

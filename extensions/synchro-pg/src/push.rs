@@ -2789,9 +2789,12 @@ pub(crate) fn update_row_lock(relation: pg_sys::Oid, assigned: &[String]) -> Sou
             // This is the rule of ExecInitGenerated for an UPDATE.
             let mut generated_columns: *mut pg_sys::Bitmapset = std::ptr::null_mut();
             let constraints = (*(*rel).rd_att).constr;
-            if !constraints.is_null()
-                && ((*constraints).has_generated_stored || (*constraints).has_generated_virtual)
-            {
+            #[cfg(feature = "pg18")]
+            let has_generated = !constraints.is_null()
+                && ((*constraints).has_generated_stored || (*constraints).has_generated_virtual);
+            #[cfg(not(feature = "pg18"))]
+            let has_generated = !constraints.is_null() && (*constraints).has_generated_stored;
+            if has_generated {
                 let before_row_trigger =
                     !(*rel).trigdesc.is_null() && (*(*rel).trigdesc).trig_update_before_row;
                 let descriptor = pgrx::PgTupleDesc::from_pg_unchecked((*rel).rd_att);
