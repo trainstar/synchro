@@ -3502,12 +3502,41 @@ fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
         .update(
             "INSERT INTO synchro.sync_bucket_edges (
                  relation_id, table_name, record_id, bucket_id,
-                 checksum, row_version, updated_at
+                 checksum, row_version, updated_at, row_identity
              )
-             SELECT relation_id, table_name, record_id, scope_id,
-                    checksum, row_version, now()
-             FROM synchro.sync_stream_reset_membership_edges
-             WHERE reset_id = $1::uuid",
+             SELECT edge.relation_id, edge.table_name, edge.record_id, edge.scope_id,
+                    edge.checksum, edge.row_version, now(),
+                    pg_catalog.convert_to('synchro:v3:row-identity:v1', 'UTF8')
+                    || pg_catalog.decode('00', 'hex')
+                    || pg_catalog.int8send(pg_catalog.octet_length(reg.table_id::text)::bigint)
+                    || pg_catalog.convert_to(reg.table_id::text, 'UTF8')
+                    || pg_catalog.int8send(pg_catalog.octet_length(reg.primary_key_field_id::text)::bigint)
+                    || pg_catalog.convert_to(reg.primary_key_field_id::text, 'UTF8')
+                    || CASE pk_field.portable_type
+                        WHEN 'string' THEN
+                            pg_catalog.decode('0101', 'hex')
+                            || pg_catalog.int8send(pg_catalog.octet_length(edge.record_id)::bigint)
+                            || pg_catalog.convert_to(edge.record_id, 'UTF8')
+                        WHEN 'int' THEN
+                            pg_catalog.decode('0201', 'hex')
+                            || pg_catalog.int4send(edge.record_id::integer)
+                        WHEN 'int64' THEN
+                            pg_catalog.decode('0301', 'hex')
+                            || pg_catalog.int8send(edge.record_id::bigint)
+                        ELSE NULL
+                    END
+             FROM synchro.sync_stream_reset_membership_edges edge
+             LEFT JOIN synchro.sync_registry_generations gen
+               ON gen.state = 'active'
+             LEFT JOIN synchro.sync_registry reg
+               ON reg.registry_generation = gen.generation
+              AND reg.relation_id = edge.relation_id
+              AND reg.registration_kind = 'synced'
+             LEFT JOIN synchro.sync_registry_fields pk_field
+               ON pk_field.registry_generation = reg.registry_generation
+              AND pk_field.relation_id = reg.relation_id
+              AND pk_field.field_id = reg.primary_key_field_id
+             WHERE edge.reset_id = $1::uuid",
             None,
             &[reset.reset_id.as_str().into()],
         )

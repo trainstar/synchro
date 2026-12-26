@@ -7,7 +7,7 @@ The ordering of items is not stable, it is driven by a dependency graph.
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:40
+-- synchro-pg/src/lib.rs:41
 -- bootstrap
 
 CREATE TABLE IF NOT EXISTS sync_runtime_state (
@@ -731,9 +731,13 @@ CREATE TABLE IF NOT EXISTS sync_bucket_edges (
     checksum BYTEA NOT NULL CHECK (octet_length(checksum) = 32),
     row_version UUID,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    row_identity BYTEA CHECK (row_identity IS NULL OR octet_length(row_identity) > 0),
     PRIMARY KEY (table_name, record_id, bucket_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_bucket ON sync_bucket_edges (bucket_id, table_name, record_id);
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
+    ON sync_bucket_edges (bucket_id, row_identity)
+    WHERE row_identity IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS sync_scope_digest_cache (
     scope_id TEXT PRIMARY KEY,
@@ -1623,6 +1627,8 @@ CREATE TABLE IF NOT EXISTS sync_rebuild_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_rebuild_sessions_expiry
     ON sync_rebuild_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_sync_rebuild_scope_boundary
+    ON sync_rebuild_sessions (scope_id, stream_generation, boundary_commit_lsn, expires_at);
 
 CREATE TABLE IF NOT EXISTS sync_rebuild_staged_rows (
     session_id UUID NOT NULL
@@ -2092,7 +2098,7 @@ AS 'MODULE_PATHNAME', 'synchro_complete_stream_reset_cleanup_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/client.rs:145
+-- synchro-pg/src/client.rs:149
 -- synchro_pg::client::synchro_connect
 CREATE  FUNCTION "synchro_connect"(
 	"p_user_id" TEXT, /* &str */
@@ -2157,7 +2163,7 @@ AS 'MODULE_PATHNAME', 'synchro_health_detail_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/compaction.rs:81
+-- synchro-pg/src/compaction.rs:83
 -- synchro_pg::compaction::synchro_inject_client_retention_expiry
 CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
 	"p_user_id" TEXT, /* core::option::Option<&str> */
@@ -2202,7 +2208,7 @@ AS 'MODULE_PATHNAME', 'synchro_portable_seed_manifest_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/portable_seed.rs:693
+-- synchro-pg/src/portable_seed.rs:694
 -- synchro_pg::portable_seed::synchro_portable_seed_scope
 CREATE  FUNCTION "synchro_portable_seed_scope"(
 	"p_scope_id" TEXT, /* &str */
@@ -2348,7 +2354,7 @@ AS 'MODULE_PATHNAME', 'synchro_pull_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/push.rs:171
+-- synchro-pg/src/push.rs:172
 -- synchro_pg::push::synchro_push
 CREATE  FUNCTION "synchro_push"(
 	"p_user_id" TEXT, /* &str */
@@ -2369,7 +2375,7 @@ AS 'MODULE_PATHNAME', 'synchro_readiness_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:99
+-- synchro-pg/src/rebuild.rs:96
 -- synchro_pg::rebuild::synchro_rebuild
 CREATE  FUNCTION "synchro_rebuild"(
 	"p_user_id" TEXT, /* &str */
@@ -2579,7 +2585,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2029
+-- synchro-pg/src/lib.rs:2036
 -- finalize
 
 DO $roles$

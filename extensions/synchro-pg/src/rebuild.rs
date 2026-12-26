@@ -1,9 +1,6 @@
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
-use synchro_core::checksum::{
-    row_identity, scope_digest, ChecksumObject, RowIdentity, SchemaHash, ScopeDigestEntry,
-    Sha256Digest,
-};
+use synchro_core::checksum::{row_identity, ChecksumObject, SchemaHash, Sha256Digest};
 use synchro_core::contract::{
     ErrorBody, ErrorResponse, ProtocolErrorCode, RebuildRecord, RebuildRequest, RebuildResponse,
 };
@@ -778,15 +775,25 @@ fn stage_records(
     });
     let schema_hash = SchemaHash::from_lower_hex(schema_hash)
         .map_err(|error| format!("rebuild schema hash is invalid: {error}"))?;
-    let scope_entries = staged
+    let mut digest_writer = synchro_core::checksum::ScopeDigestWriter::new(
+        schema_hash,
+        scope_id,
+        u64::try_from(staged.len())
+            .map_err(|_| "rebuild staged row count exceeds u64".to_string())?,
+    )
+    .map_err(|error| format!("initializing rebuild snapshot checksum: {error}"))?;
+    let mut by_identity = staged
         .iter()
-        .map(|record| {
-            let identity = RowIdentity::from_bytes(record.row_identity.clone())
-                .map_err(|error| format!("rebuild staged row identity is invalid: {error}"))?;
-            Ok(ScopeDigestEntry::new(identity, record.row_checksum))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let checksum = scope_digest(schema_hash, scope_id, &scope_entries)
+        .map(|record| (record.row_identity.as_slice(), record.row_checksum))
+        .collect::<Vec<_>>();
+    by_identity.sort_by(|left, right| left.0.cmp(right.0));
+    for (identity, row_checksum) in by_identity {
+        digest_writer
+            .push(identity, row_checksum)
+            .map_err(|error| format!("streaming rebuild snapshot checksum: {error}"))?;
+    }
+    let checksum = digest_writer
+        .finish()
         .map_err(|error| format!("computing rebuild snapshot checksum: {error}"))?;
     Ok((staged, ChecksumObject::new(checksum)))
 }
@@ -871,6 +878,8 @@ fn create_session(
         .and_then(parse_session)
 }
 
+const REBUILD_STAGE_INSERT_CHUNK_SIZE: usize = 256;
+
 fn insert_staged_records(
     client: &mut SpiClient<'_>,
     session: &RebuildSession,
@@ -879,52 +888,55 @@ fn insert_staged_records(
     if records.is_empty() {
         return Ok(());
     }
-    let staged = records
-        .iter()
-        .enumerate()
-        .map(|(ordinal, record)| {
-            Ok(serde_json::json!({
-                "row_ordinal": i64::try_from(ordinal)
-                    .map_err(|_| "rebuild row ordinal exceeds int64")?,
-                "table_id": record.table,
-                "row_identity_hex": encode_hex(&record.row_identity),
-                "primary_key": record.pk,
-                "row_data": record.row,
-                "row_checksum_hex": record.row_checksum.to_lower_hex(),
-                "server_version": record.server_version,
-            }))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    client
-        .update(
-            "INSERT INTO sync_rebuild_staged_rows (
-                 session_id, row_ordinal, table_id, row_identity,
-                 primary_key, row_data, row_checksum, server_version
-             )
-             SELECT $1::uuid,
-                    stage.row_ordinal,
-                    stage.table_id,
-                    decode(stage.row_identity_hex, 'hex'),
-                    stage.primary_key,
-                    stage.row_data,
-                    decode(stage.row_checksum_hex, 'hex'),
-                    stage.server_version
-             FROM jsonb_to_recordset($2::jsonb) AS stage(
-                 row_ordinal bigint,
-                 table_id text,
-                 row_identity_hex text,
-                 primary_key jsonb,
-                 row_data jsonb,
-                 row_checksum_hex text,
-                 server_version text
-             )",
-            None,
-            &[
-                session.session_id.as_str().into(),
-                pgrx::JsonB(serde_json::Value::Array(staged)).into(),
-            ],
-        )
-        .map_err(|error| format!("staging rebuild rows: {error}"))?;
+    for (chunk_index, chunk) in records.chunks(REBUILD_STAGE_INSERT_CHUNK_SIZE).enumerate() {
+        let base_ordinal = chunk_index * REBUILD_STAGE_INSERT_CHUNK_SIZE;
+        let staged = chunk
+            .iter()
+            .enumerate()
+            .map(|(offset, record)| {
+                Ok(serde_json::json!({
+                    "row_ordinal": i64::try_from(base_ordinal + offset)
+                        .map_err(|_| "rebuild row ordinal exceeds int64")?,
+                    "table_id": record.table,
+                    "row_identity_hex": encode_hex(&record.row_identity),
+                    "primary_key": record.pk,
+                    "row_data": record.row,
+                    "row_checksum_hex": record.row_checksum.to_lower_hex(),
+                    "server_version": record.server_version,
+                }))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        client
+            .update(
+                "INSERT INTO sync_rebuild_staged_rows (
+                     session_id, row_ordinal, table_id, row_identity,
+                     primary_key, row_data, row_checksum, server_version
+                 )
+                 SELECT $1::uuid,
+                        stage.row_ordinal,
+                        stage.table_id,
+                        decode(stage.row_identity_hex, 'hex'),
+                        stage.primary_key,
+                        stage.row_data,
+                        decode(stage.row_checksum_hex, 'hex'),
+                        stage.server_version
+                 FROM jsonb_to_recordset($2::jsonb) AS stage(
+                     row_ordinal bigint,
+                     table_id text,
+                     row_identity_hex text,
+                     primary_key jsonb,
+                     row_data jsonb,
+                     row_checksum_hex text,
+                     server_version text
+                 )",
+                None,
+                &[
+                    session.session_id.as_str().into(),
+                    pgrx::JsonB(serde_json::Value::Array(staged)).into(),
+                ],
+            )
+            .map_err(|error| format!("staging rebuild rows: {error}"))?;
+    }
     Ok(())
 }
 

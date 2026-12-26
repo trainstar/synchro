@@ -172,19 +172,26 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             .cloned()
             .collect();
 
+        let registry = load_registry_inner(client);
+
         if current_scopes.is_empty() {
-            let (checksums, cache_fills) =
-                match final_scope_checksums_snapshot(client, &snapshot, &server_scopes, false) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        snapshot.release();
-                        return protocol_error_response(
-                            ProtocolErrorCode::SyncIntegrityFailure,
-                            error,
-                            false,
-                        );
-                    }
-                };
+            let (checksums, cache_fills) = match final_scope_checksums_snapshot(
+                &snapshot,
+                &registry,
+                &request.schema.hash,
+                &server_scopes,
+                false,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    snapshot.release();
+                    return protocol_error_response(
+                        ProtocolErrorCode::SyncIntegrityFailure,
+                        error,
+                        false,
+                    );
+                }
+            };
             snapshot.release();
             let response = PullResponse {
                 changes: Vec::new(),
@@ -217,38 +224,26 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             return pgrx::JsonB(serde_json::to_value(response).unwrap());
         }
 
-        let registry = load_registry_inner(client);
-        let per_scope_limit = i64::try_from(limit + 1).unwrap_or(i64::MAX);
-        let mut streams = std::collections::BTreeMap::new();
-        for scope_id in &current_scopes {
-            let position = scope_positions
-                .get(scope_id)
-                .expect("current scope has a parsed position");
-            let candidates = match query_scope_candidates(
-                &snapshot,
-                &registry,
-                scope_id,
-                position,
-                &boundary,
-                per_scope_limit,
-            ) {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    snapshot.release();
-                    return protocol_error_response(
-                        ProtocolErrorCode::SyncIntegrityFailure,
-                        error,
-                        false,
-                    );
-                }
-            };
-            streams.insert(scope_id.clone(), candidates);
-        }
+        let candidate_page = match query_all_scope_candidates(
+            &snapshot,
+            &registry,
+            &current_scopes,
+            &scope_positions,
+            &boundary,
+            i64::try_from(limit + 1).unwrap_or(i64::MAX),
+        ) {
+            Ok(page) => page,
+            Err(error) => {
+                snapshot.release();
+                return protocol_error_response(
+                    ProtocolErrorCode::SyncIntegrityFailure,
+                    error,
+                    false,
+                );
+            }
+        };
 
-        let mut merged = streams
-            .values()
-            .flat_map(|candidates| candidates.iter().cloned())
-            .collect::<Vec<_>>();
+        let mut merged = candidate_page.candidates;
         merged.sort_by(compare_candidates);
         let has_more = merged.len() > limit;
         merged.truncate(limit);
@@ -281,9 +276,12 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
                 .get(scope_id.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let remaining = streams
-                .get(scope_id)
-                .is_some_and(|candidates| candidates.len() > selected.len());
+            let scope_total = candidate_page
+                .scope_totals
+                .get(scope_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let remaining = scope_total > selected.len() as i64;
             let safe_position = if remaining {
                 selected.last().map(|candidate| &candidate.entry.position)
             } else {
@@ -304,18 +302,23 @@ fn synchro_pull_contract(p_user_id: &str, p_request: pgrx::JsonB) -> pgrx::JsonB
             }
         }
 
-        let (checksums, cache_fills) =
-            match final_scope_checksums_snapshot(client, &snapshot, &server_scopes, has_more) {
-                Ok(result) => result,
-                Err(error) => {
-                    snapshot.release();
-                    return protocol_error_response(
-                        ProtocolErrorCode::SyncIntegrityFailure,
-                        error,
-                        false,
-                    );
-                }
-            };
+        let (checksums, cache_fills) = match final_scope_checksums_snapshot(
+            &snapshot,
+            &registry,
+            &request.schema.hash,
+            &server_scopes,
+            has_more,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                snapshot.release();
+                return protocol_error_response(
+                    ProtocolErrorCode::SyncIntegrityFailure,
+                    error,
+                    false,
+                );
+            }
+        };
         snapshot.release();
 
         let response = PullResponse {
@@ -634,8 +637,9 @@ type ScopeChecksumsWithFills = (
 );
 
 fn final_scope_checksums_snapshot(
-    client: &SpiClient<'_>,
     snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+    registry: &[TableRegistration],
+    schema_hash: &str,
     scope_ids: &[String],
     has_more: bool,
 ) -> Result<ScopeChecksumsWithFills, String> {
@@ -643,7 +647,8 @@ fn final_scope_checksums_snapshot(
         return Ok((None, Vec::new()));
     }
 
-    let (checksums, fills) = compute_bucket_checksums_snapshot(client, snapshot, scope_ids)?;
+    let (checksums, fills) =
+        compute_bucket_checksums_snapshot(snapshot, registry, schema_hash, scope_ids)?;
     let mut response = std::collections::BTreeMap::new();
     for scope_id in scope_ids {
         let checksum = checksums
@@ -834,33 +839,70 @@ fn load_registry_inner(client: &SpiClient<'_>) -> Vec<TableRegistration> {
         .unwrap_or_else(|e| pgrx::error!("loading registry: {}", e))
 }
 
-fn query_scope_candidates(
+struct CandidatePage {
+    candidates: Vec<PullCandidate>,
+    scope_totals: std::collections::HashMap<String, i64>,
+}
+
+fn query_all_scope_candidates(
     snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
     registry: &[TableRegistration],
-    scope_id: &str,
-    after: &StreamPosition,
+    current_scopes: &[String],
+    scope_positions: &std::collections::HashMap<String, StreamPosition>,
     boundary: &StreamBoundary,
-    limit: i64,
-) -> Result<Vec<PullCandidate>, String> {
-    let after_lsn = after.commit_lsn().unwrap_or_else(|| "0/0".to_string());
+    global_limit: i64,
+) -> Result<CandidatePage, String> {
+    if current_scopes.is_empty() {
+        return Ok(CandidatePage {
+            candidates: Vec::new(),
+            scope_totals: std::collections::HashMap::new(),
+        });
+    }
+    let scope_inputs: Vec<serde_json::Value> = current_scopes
+        .iter()
+        .map(|scope_id| {
+            let after = scope_positions
+                .get(scope_id)
+                .expect("current scope has a parsed position");
+            serde_json::json!({
+                "scope_id": scope_id,
+                "after_kind": after.kind(),
+                "after_lsn": after.commit_lsn().unwrap_or_else(|| "0/0".to_string()),
+                "after_event": after.event_ordinal().unwrap_or(0),
+                "after_effect": after.effect_ordinal().unwrap_or(0),
+            })
+        })
+        .collect();
+    let scope_inputs_json = pgrx::JsonB(serde_json::Value::Array(scope_inputs));
     let boundary_lsn = boundary.position.commit_lsn();
+
     let malformed = snapshot
         .select(
-            "SELECT EXISTS (
+            "WITH req_scopes AS (
+                 SELECT scope_id, after_lsn::pg_lsn AS after_lsn
+                 FROM jsonb_to_recordset($1::jsonb) AS s(
+                     scope_id text,
+                     after_kind text,
+                     after_lsn text,
+                     after_event bigint,
+                     after_effect integer
+                 )
+             )
+             SELECT EXISTS (
                  SELECT 1
-                 FROM sync_changelog
-                  WHERE bucket_id = $1
-                    AND (stream_generation IS NULL
-                         OR stream_generation = $2 AND (
-                             commit_lsn IS NULL
-                             OR (commit_lsn >= $3::pg_lsn
-                                 AND ($4::pg_lsn IS NULL OR commit_lsn <= $4::pg_lsn)
-                                 AND (event_ordinal IS NULL
-                                      OR event_ordinal < 0
-                                      OR effect_ordinal IS NULL
-                                      OR effect_ordinal < 0
-                                      OR relation_id IS NULL
-                                      OR row_version IS NULL
+                 FROM req_scopes rs
+                 JOIN sync_changelog ON sync_changelog.bucket_id = rs.scope_id
+                  WHERE (sync_changelog.stream_generation IS NULL
+                         OR sync_changelog.stream_generation = $2 AND (
+                             sync_changelog.commit_lsn IS NULL
+                             OR (sync_changelog.commit_lsn >= rs.after_lsn
+                                 AND ($3::pg_lsn IS NULL OR sync_changelog.commit_lsn <= $3::pg_lsn)
+                                 AND (sync_changelog.event_ordinal IS NULL
+                                      OR sync_changelog.event_ordinal < 0
+                                      OR sync_changelog.effect_ordinal IS NULL
+                                      OR sync_changelog.effect_ordinal < 0
+                                      OR sync_changelog.relation_id IS NULL
+                                      OR sync_changelog.row_version IS NULL
                                       OR NOT EXISTS (
                                           SELECT 1
                                           FROM sync_wal_events event
@@ -897,9 +939,6 @@ fn query_scope_candidates(
                                                                       AND captured.row_version = sync_changelog.row_version
                                                                       AND NOT captured.deleted
                                                                 )
-                                                                -- A dependency change that removes a live row from a
-                                                                -- scope has no row event at this position. Its evidence
-                                                                -- is the live reevaluation image at the same position.
                                                                 OR EXISTS (
                                                                     SELECT 1
                                                                     FROM sync_captured_projections projection
@@ -919,9 +958,8 @@ fn query_scope_candidates(
                           ))
                ) AS malformed",
             &[
-                scope_id.into(),
+                pgrx::JsonB(scope_inputs_json.0.clone()).into(),
                 boundary.stream_generation.as_str().into(),
-                after_lsn.as_str().into(),
                 boundary_lsn.as_deref().into(),
             ],
         )
@@ -938,69 +976,145 @@ fn query_scope_candidates(
         return Err("scope changelog contains a malformed stream position".to_string());
     }
     let StreamPosition::TransactionEnd { .. } = boundary.position else {
-        return Ok(Vec::new());
+        return Ok(CandidatePage {
+            candidates: Vec::new(),
+            scope_totals: std::collections::HashMap::new(),
+        });
     };
-    let after_event = after.event_ordinal().unwrap_or(0);
-    let after_effect = after.effect_ordinal().unwrap_or(0);
     let boundary_lsn =
         boundary_lsn.ok_or_else(|| "materialization boundary has no commit LSN".to_string())?;
-    let tup_table = snapshot
+
+    let count_rows = snapshot
         .select(
-            "WITH eligible AS (
-                 SELECT c.bucket_id, c.table_name, c.record_id, c.operation,
-                        c.commit_lsn::text AS commit_lsn,
-                        c.event_ordinal, c.effect_ordinal,
-                        c.relation_id::text AS relation_id,
-                        c.row_version::text AS row_version, c.projection_image,
-                        p.record_id AS projection_record_id, p.row_data AS projection_row,
-                        p.registry_generation AS projection_registry_generation,
-                        p.row_version::text AS projection_row_version,
-                        p.checksum AS projection_checksum, p.deleted AS projection_deleted
-                 FROM sync_changelog c
-                 LEFT JOIN sync_captured_projections p
-                   ON p.stream_generation = c.stream_generation
-                  AND p.commit_lsn = c.commit_lsn
-                  AND p.event_ordinal = c.event_ordinal
-                  AND p.relation_id = c.relation_id
-                  AND p.image_kind = c.projection_image
-                  AND p.record_id = c.record_id
-                 WHERE c.bucket_id = $1
-                   AND c.stream_generation = $2
+            "WITH req_scopes AS (
+                 SELECT scope_id, after_kind, after_lsn::pg_lsn AS after_lsn,
+                        after_event, after_effect
+                 FROM jsonb_to_recordset($1::jsonb) AS s(
+                     scope_id text,
+                     after_kind text,
+                     after_lsn text,
+                     after_event bigint,
+                     after_effect integer
+                 )
+             ), retained AS (
+                 SELECT DISTINCT ON (c.bucket_id, c.relation_id, c.record_id)
+                        c.bucket_id
+                 FROM req_scopes rs
+                 JOIN sync_changelog c ON c.bucket_id = rs.scope_id
+                 WHERE c.stream_generation = $2
                    AND c.commit_lsn IS NOT NULL
                    AND c.event_ordinal IS NOT NULL
                    AND c.effect_ordinal IS NOT NULL
                    AND c.relation_id IS NOT NULL
-                   AND c.commit_lsn <= $7::pg_lsn
+                   AND c.commit_lsn <= $3::pg_lsn
                    AND (
-                       $3 = 'generation_start'
-                       OR ($3 = 'transaction_end' AND c.commit_lsn > $4::pg_lsn)
-                       OR ($3 = 'effect' AND
+                       rs.after_kind = 'generation_start'
+                       OR (rs.after_kind = 'transaction_end' AND c.commit_lsn > rs.after_lsn)
+                       OR (rs.after_kind = 'effect' AND
                            (c.commit_lsn, c.event_ordinal, c.effect_ordinal) >
-                           ($4::pg_lsn, $5::bigint, $6::integer))
+                           (rs.after_lsn, rs.after_event, rs.after_effect))
                    )
-             ), retained AS (
-                 SELECT DISTINCT ON (relation_id, record_id) *
-                 FROM eligible
-                 ORDER BY relation_id, record_id,
-                          commit_lsn::pg_lsn DESC, event_ordinal DESC, effect_ordinal DESC
+                 ORDER BY c.bucket_id, c.relation_id, c.record_id,
+                          c.commit_lsn DESC, c.event_ordinal DESC, c.effect_ordinal DESC
              )
-             SELECT * FROM retained
-             ORDER BY commit_lsn::pg_lsn, event_ordinal, effect_ordinal
-             LIMIT $8",
+             SELECT bucket_id, count(*)::bigint AS total
+             FROM retained
+             GROUP BY bucket_id",
             &[
-                scope_id.into(),
+                pgrx::JsonB(scope_inputs_json.0.clone()).into(),
                 boundary.stream_generation.as_str().into(),
-                after.kind().into(),
-                after_lsn.as_str().into(),
-                after_event.into(),
-                after_effect.into(),
                 boundary_lsn.as_str().into(),
-                limit.into(),
+            ],
+        )
+        .map_err(|error| format!("counting scope changelog candidates: {error}"))?;
+    let mut scope_totals = std::collections::HashMap::with_capacity(count_rows.len());
+    for row in &count_rows {
+        let bucket_id = row
+            .get_by_name::<String, &str>("bucket_id")
+            .map_err(|_| "changelog count bucket is malformed".to_string())?
+            .ok_or_else(|| "changelog count bucket is null".to_string())?;
+        let total = row
+            .get_by_name::<i64, &str>("total")
+            .map_err(|_| "changelog count total is malformed".to_string())?
+            .unwrap_or(0);
+        scope_totals.insert(bucket_id, total);
+    }
+    if scope_totals.is_empty() {
+        return Ok(CandidatePage {
+            candidates: Vec::new(),
+            scope_totals,
+        });
+    }
+
+    let tup_table = snapshot
+        .select(
+            "WITH req_scopes AS (
+                 SELECT scope_id, after_kind, after_lsn::pg_lsn AS after_lsn,
+                        after_event, after_effect
+                 FROM jsonb_to_recordset($1::jsonb) AS s(
+                     scope_id text,
+                     after_kind text,
+                     after_lsn text,
+                     after_event bigint,
+                     after_effect integer
+                 )
+             ), retained AS (
+                 SELECT DISTINCT ON (c.bucket_id, c.relation_id, c.record_id)
+                        c.bucket_id, c.table_name, c.record_id, c.operation,
+                        c.stream_generation, c.commit_lsn,
+                        c.event_ordinal, c.effect_ordinal,
+                        c.relation_id, c.row_version, c.projection_image
+                 FROM req_scopes rs
+                 JOIN sync_changelog c ON c.bucket_id = rs.scope_id
+                 WHERE c.stream_generation = $2
+                   AND c.commit_lsn IS NOT NULL
+                   AND c.event_ordinal IS NOT NULL
+                   AND c.effect_ordinal IS NOT NULL
+                   AND c.relation_id IS NOT NULL
+                   AND c.commit_lsn <= $3::pg_lsn
+                   AND (
+                       rs.after_kind = 'generation_start'
+                       OR (rs.after_kind = 'transaction_end' AND c.commit_lsn > rs.after_lsn)
+                       OR (rs.after_kind = 'effect' AND
+                           (c.commit_lsn, c.event_ordinal, c.effect_ordinal) >
+                           (rs.after_lsn, rs.after_event, rs.after_effect))
+                   )
+                 ORDER BY c.bucket_id, c.relation_id, c.record_id,
+                          c.commit_lsn DESC, c.event_ordinal DESC, c.effect_ordinal DESC
+             ), page AS (
+                 SELECT *
+                 FROM retained
+                 ORDER BY commit_lsn, event_ordinal, effect_ordinal
+                 LIMIT $4
+             )
+             SELECT page.bucket_id, page.table_name, page.record_id, page.operation,
+                    page.commit_lsn::text AS commit_lsn,
+                    page.event_ordinal, page.effect_ordinal,
+                    page.relation_id::text AS relation_id,
+                    page.row_version::text AS row_version, page.projection_image,
+                    p.record_id AS projection_record_id, p.row_data AS projection_row,
+                    p.registry_generation AS projection_registry_generation,
+                    p.row_version::text AS projection_row_version,
+                    p.checksum AS projection_checksum, p.deleted AS projection_deleted
+             FROM page
+             LEFT JOIN sync_captured_projections p
+               ON p.stream_generation = page.stream_generation
+              AND p.commit_lsn = page.commit_lsn
+              AND p.event_ordinal = page.event_ordinal
+              AND p.relation_id = page.relation_id
+              AND p.image_kind = page.projection_image
+              AND p.record_id = page.record_id
+             ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal",
+            &[
+                scope_inputs_json.into(),
+                boundary.stream_generation.as_str().into(),
+                boundary_lsn.as_str().into(),
+                global_limit.into(),
             ],
         )
         .map_err(|error| format!("querying scope changelog: {error}"))?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(tup_table.len());
     for row in &tup_table {
         let bucket_id: String = match row.get_by_name::<String, &str>("bucket_id") {
             Ok(Some(v)) if !v.is_empty() => v,
@@ -1112,7 +1226,10 @@ fn query_scope_candidates(
         });
     }
     entries.sort_by(compare_candidates);
-    Ok(entries)
+    Ok(CandidatePage {
+        candidates: entries,
+        scope_totals,
+    })
 }
 
 pub(crate) fn lock_scope_states(
@@ -1488,26 +1605,24 @@ pub(crate) fn synced_row_projection_sql(table_reg: &TableRegistration, row_alias
     format!("({})", objects.join(" || "))
 }
 
+type SnapshotDigestResult = (
+    std::collections::HashMap<String, ChecksumObject>,
+    Vec<serde_json::Value>,
+);
+
 fn compute_bucket_checksums_snapshot(
-    client: &SpiClient<'_>,
     snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
+    registry: &[TableRegistration],
+    schema_hash: &str,
     bucket_ids: &[String],
-) -> Result<
-    (
-        std::collections::HashMap<String, ChecksumObject>,
-        Vec<serde_json::Value>,
-    ),
-    String,
-> {
+) -> Result<SnapshotDigestResult, String> {
     if bucket_ids.is_empty() {
         return Ok((std::collections::HashMap::new(), Vec::new()));
     }
-    let registry = load_registry_inner(client);
-    let (schema_version, schema_hash) = get_latest_schema(client);
-    if schema_version <= 0 || schema_hash.is_empty() {
+    if schema_hash.is_empty() {
         return Err("current immutable schema is missing".to_string());
     }
-    let schema_hash = SchemaHash::from_lower_hex(&schema_hash)
+    let schema_hash = SchemaHash::from_lower_hex(schema_hash)
         .map_err(|error| format!("current immutable schema hash is invalid: {error}"))?;
     let pending: std::collections::BTreeSet<String> = bucket_ids.iter().cloned().collect();
     let mut checksums = std::collections::HashMap::with_capacity(pending.len());
@@ -1570,66 +1685,91 @@ fn compute_bucket_checksums_snapshot(
     let miss_ids = misses.keys().cloned().collect::<Vec<_>>();
     let edge_rows = snapshot
         .select(
-            "SELECT bucket_id, relation_id::text AS relation_id, table_name, record_id, checksum
+            "SELECT bucket_id, relation_id::text AS relation_id, table_name, record_id,
+                    checksum, row_identity
              FROM synchro.sync_bucket_edges
              WHERE bucket_id = ANY($1)
-             ORDER BY bucket_id, table_name, record_id",
+             ORDER BY bucket_id COLLATE \"C\", row_identity NULLS LAST, table_name, record_id",
             &[miss_ids.into()],
         )
         .map_err(|_| "loading scope edges failed".to_string())?;
-    let mut entries_by_scope: std::collections::BTreeMap<String, Vec<ScopeDigestEntry>> = misses
-        .keys()
-        .cloned()
-        .map(|scope_id| (scope_id, Vec::new()))
-        .collect();
+    let mut entries_by_scope: std::collections::BTreeMap<String, Vec<(Vec<u8>, Sha256Digest)>> =
+        misses
+            .keys()
+            .cloned()
+            .map(|scope_id| (scope_id, Vec::new()))
+            .collect();
     for row in &edge_rows {
         let scope_id = row
             .get_by_name::<String, &str>("bucket_id")
             .map_err(|_| "scope edge bucket is malformed".to_string())?
             .ok_or_else(|| "scope edge bucket is null".to_string())?;
-        let table_name = row
-            .get_by_name::<String, &str>("table_name")
-            .map_err(|_| "scope edge table is malformed".to_string())?
-            .ok_or_else(|| "scope edge table is null".to_string())?;
-        let relation_id = row
-            .get_by_name::<String, &str>("relation_id")
-            .map_err(|_| "scope edge relation identity is malformed".to_string())?
-            .ok_or_else(|| "scope edge relation identity is null".to_string())?;
-        let record_id = row
-            .get_by_name::<String, &str>("record_id")
-            .map_err(|_| "scope edge record identity is malformed".to_string())?
-            .ok_or_else(|| "scope edge record identity is null".to_string())?;
         let digest = decode_digest(
             row.get_by_name::<Vec<u8>, &str>("checksum")
                 .map_err(|_| "scope edge row digest is malformed".to_string())?
                 .ok_or_else(|| "scope edge row digest is null".to_string())?,
             "scope edge row digest must contain exactly 32 octets",
         )?;
-        let table = registry
-            .iter()
-            .find(|table| table.relation_id == relation_id && table.table_name == table_name)
-            .ok_or_else(|| {
-                format!(
-                    "scope edge relation {relation_id:?} and table {table_name:?} are not registered together"
+        let identity_bytes = match row
+            .get_by_name::<Vec<u8>, &str>("row_identity")
+            .map_err(|_| "scope edge row identity is malformed".to_string())?
+        {
+            Some(bytes) if !bytes.is_empty() => bytes,
+            _ => {
+                let table_name = row
+                    .get_by_name::<String, &str>("table_name")
+                    .map_err(|_| "scope edge table is malformed".to_string())?
+                    .ok_or_else(|| "scope edge table is null".to_string())?;
+                let relation_id = row
+                    .get_by_name::<String, &str>("relation_id")
+                    .map_err(|_| "scope edge relation identity is malformed".to_string())?
+                    .ok_or_else(|| "scope edge relation identity is null".to_string())?;
+                let record_id = row
+                    .get_by_name::<String, &str>("record_id")
+                    .map_err(|_| "scope edge record identity is malformed".to_string())?
+                    .ok_or_else(|| "scope edge record identity is null".to_string())?;
+                let table = registry
+                    .iter()
+                    .find(|table| table.relation_id == relation_id && table.table_name == table_name)
+                    .ok_or_else(|| {
+                        format!(
+                            "scope edge relation {relation_id:?} and table {table_name:?} are not registered together"
+                        )
+                    })?;
+                let primary_key_json = row_primary_key_json(table, &record_id)?;
+                let canonical_table = canonical_table(table)?;
+                row_identity(
+                    &canonical_table,
+                    &serde_json::to_string(&primary_key_json)
+                        .map_err(|error| format!("encoding scope row identity: {error}"))?,
                 )
-            })?;
-        let primary_key_json = row_primary_key_json(table, &record_id)?;
-        let canonical_table = canonical_table(table)?;
-        let identity = row_identity(
-            &canonical_table,
-            &serde_json::to_string(&primary_key_json)
-                .map_err(|error| format!("encoding scope row identity: {error}"))?,
-        )
-        .map_err(|error| format!("computing scope row identity: {error}"))?;
+                .map_err(|error| format!("computing scope row identity: {error}"))?
+                .into_bytes()
+            }
+        };
         entries_by_scope
             .get_mut(&scope_id)
             .ok_or_else(|| format!("scope edge belongs to an unknown scope {scope_id:?}"))?
-            .push(ScopeDigestEntry::new(identity, digest));
+            .push((identity_bytes, digest));
     }
 
     let mut fills = Vec::new();
-    for (scope_id, entries) in entries_by_scope {
-        let digest = synchro_core::checksum::scope_digest(schema_hash, &scope_id, &entries)
+    for (scope_id, mut entries) in entries_by_scope {
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut writer = synchro_core::checksum::ScopeDigestWriter::new(
+            schema_hash,
+            &scope_id,
+            u64::try_from(entries.len())
+                .map_err(|_| "scope cardinality exceeds u64".to_string())?,
+        )
+        .map_err(|error| format!("initializing scope {scope_id:?} digest: {error}"))?;
+        for (identity, digest) in entries {
+            writer
+                .push(&identity, digest)
+                .map_err(|error| format!("streaming scope {scope_id:?} digest: {error}"))?;
+        }
+        let digest = writer
+            .finish()
             .map_err(|error| format!("computing scope {scope_id:?} digest: {error}"))?;
         if let Some(Some(edge_change_xid)) = misses.get(&scope_id) {
             fills.push(serde_json::json!({

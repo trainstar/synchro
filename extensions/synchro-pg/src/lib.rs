@@ -761,9 +761,13 @@ CREATE TABLE IF NOT EXISTS sync_bucket_edges (
     checksum BYTEA NOT NULL CHECK (octet_length(checksum) = 32),
     row_version UUID,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    row_identity BYTEA CHECK (row_identity IS NULL OR octet_length(row_identity) > 0),
     PRIMARY KEY (table_name, record_id, bucket_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_bucket ON sync_bucket_edges (bucket_id, table_name, record_id);
+CREATE INDEX IF NOT EXISTS idx_sync_bucket_edges_scope_identity
+    ON sync_bucket_edges (bucket_id, row_identity)
+    WHERE row_identity IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS sync_scope_digest_cache (
     scope_id TEXT PRIMARY KEY,
@@ -1653,6 +1657,8 @@ CREATE TABLE IF NOT EXISTS sync_rebuild_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_rebuild_sessions_expiry
     ON sync_rebuild_sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_sync_rebuild_scope_boundary
+    ON sync_rebuild_sessions (scope_id, stream_generation, boundary_commit_lsn, expires_at);
 
 CREATE TABLE IF NOT EXISTS sync_rebuild_staged_rows (
     session_id UUID NOT NULL

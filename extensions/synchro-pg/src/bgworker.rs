@@ -7150,29 +7150,32 @@ fn persist_impact_batch(
                  RETURNING edge.table_name, edge.record_id, edge.bucket_id
              ), edge_upsert_input AS (
                  SELECT relation_id, table_name, record_id, bucket_id,
-                        checksum_hex, row_version
+                        checksum_hex, row_version, row_identity_hex
                  FROM jsonb_to_recordset($3::jsonb) AS input(
                      relation_id text,
                      table_name text,
                      record_id text,
                      bucket_id text,
                      checksum_hex text,
-                     row_version text
+                     row_version text,
+                     row_identity_hex text
                  )
              ), edge_upserted AS (
                  INSERT INTO synchro.sync_bucket_edges (
                      relation_id, table_name, record_id, bucket_id,
-                     checksum, row_version, updated_at
+                     checksum, row_version, updated_at, row_identity
                  )
                  SELECT input.relation_id::uuid, input.table_name, input.record_id,
                         input.bucket_id, decode(input.checksum_hex, 'hex'),
-                        input.row_version::uuid, now()
+                        input.row_version::uuid, now(),
+                        decode(input.row_identity_hex, 'hex')
                  FROM edge_upsert_input input
                  ON CONFLICT (table_name, record_id, bucket_id) DO UPDATE SET
                      relation_id = EXCLUDED.relation_id,
                      checksum = EXCLUDED.checksum,
                      row_version = EXCLUDED.row_version,
-                     updated_at = now()
+                     updated_at = now(),
+                     row_identity = EXCLUDED.row_identity
                  RETURNING table_name, record_id, bucket_id
              )
              SELECT (SELECT count(*) FROM effect_input)::bigint AS effect_expected,
@@ -7426,6 +7429,15 @@ fn materialize_impacts(
                     .digest
                     .ok_or_else(|| failure("materialization_failed", transaction.commit_lsn))?;
                 let checksum_hex = digest.to_lower_hex();
+                let pk_json = crate::pull::row_primary_key_json(registration, &impact.record_id)
+                    .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
+                let canonical = crate::pull::canonical_table(registration)
+                    .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
+                let pk_json_str = serde_json::to_string(&pk_json)
+                    .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
+                let identity = synchro_core::checksum::row_identity(&canonical, &pk_json_str)
+                    .map_err(|_| failure("materialization_failed", transaction.commit_lsn))?;
+                let row_identity_hex = lower_hex(identity.as_bytes());
                 for bucket_id in diff.added.iter().chain(diff.kept.iter()) {
                     local_edge_upserts.push(serde_json::json!({
                         "relation_id": registration.relation_id,
@@ -7434,6 +7446,7 @@ fn materialize_impacts(
                         "bucket_id": bucket_id,
                         "checksum_hex": checksum_hex,
                         "row_version": impact.row_version,
+                        "row_identity_hex": row_identity_hex,
                     }));
                 }
                 for bucket_id in diff.removed {

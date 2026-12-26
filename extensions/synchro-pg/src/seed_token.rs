@@ -65,6 +65,8 @@ pub(crate) struct SeedPagePayload {
     pub(crate) snapshot_boundary: SeedSnapshotBoundary,
     pub(crate) next_row_ordinal: String,
     pub(crate) page_limit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_row_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +234,16 @@ fn validate_page_payload(payload: &SeedPagePayload) -> Result<(), String> {
     {
         return Err("portable seed page token payload is invalid".to_string());
     }
+    if let Some(last_identity) = payload.last_row_identity.as_deref() {
+        if last_identity.is_empty()
+            || !last_identity.len().is_multiple_of(2)
+            || !last_identity
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("portable seed page token keyset identity is invalid".to_string());
+        }
+    }
     payload.snapshot_boundary.validate()
 }
 
@@ -324,6 +336,7 @@ mod tests {
             snapshot_boundary: test_boundary(),
             next_row_ordinal: "0".to_string(),
             page_limit: "100".to_string(),
+            last_row_identity: None,
         };
         let token = issue_page(&payload, TEST_SECRET).expect("issue page token");
         let corrupted = corrupt_mac(&token);

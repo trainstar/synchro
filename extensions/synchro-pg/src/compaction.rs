@@ -67,10 +67,12 @@ fn synchro_compact(
             .unwrap_or_else(|| pgrx::error!("compaction stale inputs are invalid"));
         validate_stale_inputs(client, p_stale_threshold);
         let deactivated = deactivate_stale_clients(client, p_stale_threshold, p_batch_size);
+        let deleted_expired_rebuilds = collect_expired_rebuilds(client, p_batch_size);
         let (deleted_entries, last_deleted_seq) = delete_acknowledged_effects(client, p_batch_size);
 
         pgrx::JsonB(serde_json::json!({
             "deactivated_clients": deactivated,
+            "deleted_expired_rebuild_sessions": deleted_expired_rebuilds,
             "safe_seq": last_deleted_seq,
             "deleted_entries": deleted_entries,
         }))
@@ -162,6 +164,89 @@ fn deactivate_stale_clients(client: &mut SpiClient<'_>, threshold: &str, batch_s
         Ok(tup) => tup.len() as i64,
         Err(error) => pgrx::error!("deactivating stale clients: {}", error),
     }
+}
+
+fn collect_expired_rebuilds(client: &mut SpiClient<'_>, batch_size: i32) -> i64 {
+    let session_limit = batch_size.clamp(1, 250);
+    let session_ids: Vec<String> = client
+        .select(
+            "SELECT session_id::text AS session_id
+             FROM synchro.sync_rebuild_sessions
+             WHERE expires_at <= pg_catalog.statement_timestamp()
+             ORDER BY expires_at, session_id
+             LIMIT $1
+             FOR UPDATE SKIP LOCKED",
+            None,
+            &[session_limit.into()],
+        )
+        .unwrap_or_else(|error| pgrx::error!("selecting expired rebuild sessions: {error}"))
+        .filter_map(|row| {
+            row.get_by_name::<String, &str>("session_id")
+                .unwrap_or_else(|error| pgrx::error!("reading expired rebuild session id: {error}"))
+        })
+        .collect();
+    if session_ids.is_empty() {
+        return 0;
+    }
+
+    let mut deleted_sessions = 0_i64;
+    let row_chunk_limit = i64::from(batch_size.clamp(1, MAX_COMPACTION_BATCH_SIZE));
+    for session_id in session_ids {
+        // Delete child pages and staged rows in bounded chunks before removing
+        // the session row (foreign keys use ON DELETE RESTRICT and immutability
+        // triggers explicitly permit deletion once expires_at <= now()).
+        let _ = client
+            .update(
+                "WITH doomed AS (
+                     SELECT ctid
+                     FROM synchro.sync_rebuild_pages
+                     WHERE session_id = $1::uuid
+                     LIMIT $2
+                 )
+                 DELETE FROM synchro.sync_rebuild_pages target
+                 USING doomed
+                 WHERE target.ctid = doomed.ctid",
+                None,
+                &[session_id.as_str().into(), row_chunk_limit.into()],
+            )
+            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild pages: {error}"));
+        let _ = client
+            .update(
+                "WITH doomed AS (
+                     SELECT ctid
+                     FROM synchro.sync_rebuild_staged_rows
+                     WHERE session_id = $1::uuid
+                     LIMIT $2
+                 )
+                 DELETE FROM synchro.sync_rebuild_staged_rows target
+                 USING doomed
+                 WHERE target.ctid = doomed.ctid",
+                None,
+                &[session_id.as_str().into(), row_chunk_limit.into()],
+            )
+            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild staged rows: {error}"));
+        let deleted = client
+            .update(
+                "DELETE FROM synchro.sync_rebuild_sessions s
+                 WHERE s.session_id = $1::uuid
+                   AND s.expires_at <= pg_catalog.statement_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synchro.sync_rebuild_pages p
+                       WHERE p.session_id = s.session_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synchro.sync_rebuild_staged_rows r
+                       WHERE r.session_id = s.session_id
+                   )
+                 RETURNING s.session_id",
+                None,
+                &[session_id.as_str().into()],
+            )
+            .unwrap_or_else(|error| pgrx::error!("deleting expired rebuild session: {error}"))
+            .len();
+        deleted_sessions += deleted as i64;
+    }
+    deleted_sessions
 }
 
 fn delete_acknowledged_effects(client: &mut SpiClient<'_>, batch_size: i32) -> (i64, i64) {

@@ -638,6 +638,7 @@ fn synchro_portable_seed_manifest(p_page_limit: default!(i32, "1000")) -> pgrx::
                     snapshot_boundary: boundary_wire.clone(),
                     next_row_ordinal: "0".to_string(),
                     page_limit: page_limit.to_string(),
+                    last_row_identity: None,
                 },
                 &page_key.secret,
             )
@@ -810,38 +811,88 @@ fn synchro_portable_seed_scope(
         };
         let registry = load_registry_generation_from_client(client, state.registry_generation)
             .unwrap_or_else(|error| pgrx::error!("loading portable seed registry: {error}"));
-        let rows = load_seed_rows(
-            client,
-            &scope_state.scope,
-            &boundary,
-            &registry,
-            &state.schema_hash,
-        )
-        .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
-        let checksum = compute_scope_checksum(&state.schema_hash, p_scope_id, &rows)
-            .unwrap_or_else(|error| pgrx::error!("verifying portable seed page scope: {error}"));
-        if rows.len() as i64 != scope_state.cardinality
-            || checksum.digest() != scope_state.checksum.digest()
-        {
-            pgrx::error!("portable seed scope changed inside its export transaction");
-        }
-        if start > rows.len() as u64 {
+        let expected_cardinality = u64::try_from(scope_state.cardinality)
+            .unwrap_or_else(|_| pgrx::error!("portable seed scope cardinality is negative"));
+        if start > expected_cardinality {
             return protocol_error_response(
                 ProtocolErrorCode::InvalidRequest,
                 "portable seed page ordinal is outside the export",
                 false,
             );
         }
-        let start_index = start as usize;
-        let end_index = start_index
-            .checked_add(limit as usize)
-            .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"))
-            .min(rows.len());
-        let has_more = end_index < rows.len();
-        let records = rows[start_index..end_index]
-            .iter()
-            .map(seed_record)
-            .collect::<Vec<_>>();
+
+        let (page_rows, has_more, next_ordinal, next_last_identity) =
+            if scope_has_indexed_identities(client, p_scope_id)
+                && (start == 0 || page_payload.last_row_identity.is_some())
+            {
+                let after_identity = match page_payload.last_row_identity.as_deref() {
+                    Some(hex_str) => match decode_lower_hex_bytes(hex_str) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            return protocol_error_response(
+                                ProtocolErrorCode::InvalidRequest,
+                                error,
+                                false,
+                            )
+                        }
+                    },
+                    None => None,
+                };
+                let mut fetched = load_seed_page_keyset(
+                    client,
+                    &scope_state.scope,
+                    &boundary,
+                    &registry,
+                    &state.schema_hash,
+                    after_identity.as_deref(),
+                    limit + 1,
+                )
+                .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
+                let has_more = fetched.len() > limit as usize;
+                fetched.truncate(limit as usize);
+                let next_ordinal = start
+                    .checked_add(fetched.len() as u64)
+                    .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"));
+                if next_ordinal > expected_cardinality
+                    || (!has_more && next_ordinal != expected_cardinality)
+                {
+                    pgrx::error!("portable seed scope changed inside its export transaction");
+                }
+                let last_identity = fetched
+                    .last()
+                    .map(|row| encode_lower_hex_bytes(row.row_identity.as_bytes()));
+                (fetched, has_more, next_ordinal, last_identity)
+            } else {
+                let rows = load_seed_rows(
+                    client,
+                    &scope_state.scope,
+                    &boundary,
+                    &registry,
+                    &state.schema_hash,
+                )
+                .unwrap_or_else(|error| pgrx::error!("verifying portable seed page rows: {error}"));
+                let checksum = compute_scope_checksum(&state.schema_hash, p_scope_id, &rows)
+                    .unwrap_or_else(|error| {
+                        pgrx::error!("verifying portable seed page scope: {error}")
+                    });
+                if rows.len() as i64 != scope_state.cardinality
+                    || checksum.digest() != scope_state.checksum.digest()
+                {
+                    pgrx::error!("portable seed scope changed inside its export transaction");
+                }
+                let start_index = start as usize;
+                let end_index = start_index
+                    .checked_add(limit as usize)
+                    .unwrap_or_else(|| pgrx::error!("portable seed page ordinal overflow"))
+                    .min(rows.len());
+                let has_more = end_index < rows.len();
+                let slice = rows[start_index..end_index].to_vec();
+                let last_identity = slice
+                    .last()
+                    .map(|row| encode_lower_hex_bytes(row.row_identity.as_bytes()));
+                (slice, has_more, end_index as u64, last_identity)
+            };
+        let records = page_rows.iter().map(seed_record).collect::<Vec<_>>();
         let page_token = if has_more {
             let page_key = load_seed_key(client, "seed_page", None)
                 .unwrap_or_else(|error| pgrx::error!("loading portable seed page key: {error}"));
@@ -861,8 +912,9 @@ fn synchro_portable_seed_scope(
                         retention_generation: scope_state.scope.retention_generation.to_string(),
                         stream_generation: scope_state.scope.stream_generation.clone(),
                         snapshot_boundary: state.boundary.clone(),
-                        next_row_ordinal: end_index.to_string(),
+                        next_row_ordinal: next_ordinal.to_string(),
                         page_limit: limit.to_string(),
+                        last_row_identity: next_last_identity,
                     },
                     &page_key.secret,
                 )
@@ -1029,6 +1081,135 @@ fn load_export_scopes(
     Ok(scopes)
 }
 
+fn scope_has_indexed_identities(client: &SpiClient<'_>, scope_id: &str) -> bool {
+    client
+        .select(
+            "SELECT NOT EXISTS (
+                 SELECT 1
+                 FROM sync_bucket_edges
+                 WHERE bucket_id = $1 AND row_identity IS NULL
+             ) AS indexed",
+            None,
+            &[scope_id.into()],
+        )
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .and_then(|row| row.get_by_name::<bool, &str>("indexed").ok().flatten())
+        .unwrap_or(false)
+}
+
+fn encode_lower_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_lower_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
+    if !value.len().is_multiple_of(2) {
+        return Err("portable seed page token keyset identity is invalid".to_string());
+    }
+    let mut out = Vec::with_capacity(value.len() / 2);
+    let bytes = value.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return Err("portable seed page token keyset identity is invalid".to_string()),
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return Err("portable seed page token keyset identity is invalid".to_string()),
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn load_seed_page_keyset(
+    client: &SpiClient<'_>,
+    scope: &ExportScope,
+    boundary: &ExportBoundary,
+    registry: &[TableRegistration],
+    schema_hash: &str,
+    after_identity: Option<&[u8]>,
+    limit: i64,
+) -> Result<Vec<SeedRow>, String> {
+    let rows = match after_identity {
+        Some(after) => client.select(
+            "SELECT edge.relation_id::text AS edge_relation_id,
+                    edge.table_name,
+                    edge.record_id,
+                    edge.checksum AS edge_checksum,
+                    edge.row_version::text AS edge_row_version,
+                    captured.relation_id::text AS captured_relation_id,
+                    captured.row_data,
+                    captured.row_version::text AS captured_row_version,
+                    captured.checksum AS captured_checksum,
+                    captured.deleted,
+                    captured.source_stream_generation,
+                    captured.source_commit_lsn::text AS source_commit_lsn,
+                    captured.source_event_ordinal,
+                    captured.source_reset_id::text AS source_reset_id,
+                    source_reset.target_stream_generation AS reset_stream_generation,
+                    source_reset.lifecycle AS reset_lifecycle,
+                    captured.registry_generation
+             FROM sync_bucket_edges edge
+             LEFT JOIN sync_captured_rows captured
+               ON captured.relation_id = edge.relation_id
+              AND captured.record_id = edge.record_id
+             LEFT JOIN sync_stream_resets source_reset
+               ON source_reset.reset_id = captured.source_reset_id
+             WHERE edge.bucket_id = $1
+               AND edge.row_identity > $2
+             ORDER BY edge.row_identity
+             LIMIT $3",
+            None,
+            &[
+                scope.id.as_str().into(),
+                after.to_vec().into(),
+                limit.into(),
+            ],
+        ),
+        None => client.select(
+            "SELECT edge.relation_id::text AS edge_relation_id,
+                    edge.table_name,
+                    edge.record_id,
+                    edge.checksum AS edge_checksum,
+                    edge.row_version::text AS edge_row_version,
+                    captured.relation_id::text AS captured_relation_id,
+                    captured.row_data,
+                    captured.row_version::text AS captured_row_version,
+                    captured.checksum AS captured_checksum,
+                    captured.deleted,
+                    captured.source_stream_generation,
+                    captured.source_commit_lsn::text AS source_commit_lsn,
+                    captured.source_event_ordinal,
+                    captured.source_reset_id::text AS source_reset_id,
+                    source_reset.target_stream_generation AS reset_stream_generation,
+                    source_reset.lifecycle AS reset_lifecycle,
+                    captured.registry_generation
+             FROM sync_bucket_edges edge
+             LEFT JOIN sync_captured_rows captured
+               ON captured.relation_id = edge.relation_id
+              AND captured.record_id = edge.record_id
+             LEFT JOIN sync_stream_resets source_reset
+               ON source_reset.reset_id = captured.source_reset_id
+             WHERE edge.bucket_id = $1
+             ORDER BY edge.row_identity
+             LIMIT $2",
+            None,
+            &[scope.id.as_str().into(), limit.into()],
+        ),
+    }
+    .map_err(|error| format!("reading portable scope page projections: {error}"))?;
+    decode_seed_rows(rows, scope, boundary, registry, schema_hash, false)
+}
+
 fn load_seed_rows(
     client: &SpiClient<'_>,
     scope: &ExportScope,
@@ -1066,6 +1247,17 @@ fn load_seed_rows(
             &[scope.id.as_str().into()],
         )
         .map_err(|error| format!("reading portable scope projections: {error}"))?;
+    decode_seed_rows(rows, scope, boundary, registry, schema_hash, true)
+}
+
+fn decode_seed_rows(
+    rows: pgrx::spi::SpiTupleTable<'_>,
+    scope: &ExportScope,
+    boundary: &ExportBoundary,
+    registry: &[TableRegistration],
+    schema_hash: &str,
+    sort_by_identity: bool,
+) -> Result<Vec<SeedRow>, String> {
     let expected_schema_hash = SchemaHash::from_lower_hex(schema_hash)
         .map_err(|error| format!("portable seed schema hash is invalid: {error}"))?;
     let mut result = Vec::with_capacity(rows.len());
@@ -1224,11 +1416,13 @@ fn load_seed_rows(
             server_version,
         });
     }
-    result.sort_by(|left, right| {
-        left.row_identity
-            .as_bytes()
-            .cmp(right.row_identity.as_bytes())
-    });
+    if sort_by_identity {
+        result.sort_by(|left, right| {
+            left.row_identity
+                .as_bytes()
+                .cmp(right.row_identity.as_bytes())
+        });
+    }
     Ok(result)
 }
 
@@ -1806,4 +2000,51 @@ fn validate_shared_scope_id(scope_id: &str) {
     if trimmed.starts_with("user:") {
         pgrx::error!("shared scope_id must not use the reserved user: prefix");
     }
+}
+
+#[cfg(feature = "pg_test")]
+pub(crate) fn export_seed_keyset_pages_for_test(
+    scope_id: &str,
+    page_limit: i64,
+) -> Result<Vec<Vec<String>>, String> {
+    Spi::connect(|client| {
+        if !scope_has_indexed_identities(client, scope_id) {
+            return Err("scope does not have indexed row_identity values".to_string());
+        }
+        let boundary = load_export_boundary(client)?;
+        let (_, schema_hash) = load_export_schema(client, boundary.registry_generation)?;
+        let registry = load_registry_generation_from_client(client, boundary.registry_generation)
+            .map_err(|e| e.to_string())?;
+        let scopes = load_export_scopes(client, &boundary)?;
+        let scope = scopes
+            .into_iter()
+            .find(|s| s.id == scope_id)
+            .ok_or_else(|| format!("portable scope {scope_id:?} not found"))?;
+
+        let mut pages = Vec::new();
+        let mut after_identity: Option<Vec<u8>> = None;
+        loop {
+            let mut fetched = load_seed_page_keyset(
+                client,
+                &scope,
+                &boundary,
+                &registry,
+                &schema_hash,
+                after_identity.as_deref(),
+                page_limit + 1,
+            )?;
+            let has_more = fetched.len() > page_limit as usize;
+            fetched.truncate(page_limit as usize);
+            after_identity = fetched.last().map(|r| r.row_identity.as_bytes().to_vec());
+            let page_pks = fetched
+                .iter()
+                .map(|r| r.record_id.clone())
+                .collect::<Vec<_>>();
+            pages.push(page_pks);
+            if !has_more {
+                break;
+            }
+        }
+        Ok(pages)
+    })
 }
