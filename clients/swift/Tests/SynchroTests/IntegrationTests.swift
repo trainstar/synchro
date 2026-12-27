@@ -71,7 +71,8 @@ final class IntegrationTests: XCTestCase {
         userID: String,
         clientID: String = UUID().uuidString.lowercased(),
         dbPath: String,
-        syncInterval: TimeInterval = 999,
+        // Integration tests drive sync explicitly unless they opt into periodic/live sync.
+        syncInterval: TimeInterval = 0,
         pushDebounce: TimeInterval = 0.5,
         transportObservationCollector: TransportObservationCollector? = nil
     ) -> SynchroConfig {
@@ -108,7 +109,7 @@ final class IntegrationTests: XCTestCase {
             authProvider: { "bad.token" },
             clientID: clientID,
             appVersion: "1.0.0",
-            syncInterval: 999,
+            syncInterval: 0,
             maxRetryAttempts: 1
         )
     }
@@ -307,6 +308,7 @@ final class IntegrationTests: XCTestCase {
 
         try await clientB.start()
         try await waitForCondition {
+            try await self.syncAndWaitForScheduledRetry(clientB)
             let row = try clientB.queryOne("SELECT ship_address FROM orders WHERE id = ?", params: [orderID])
             return (row?["ship_address"] as? String) == #"{"street":"Delete Me"}"#
         }
@@ -394,11 +396,9 @@ final class IntegrationTests: XCTestCase {
 
     func testConcurrentSyncNowCallersEachCompleteTheirOwnCycleAgainstExtension() async throws {
         let collector = TransportObservationCollector()
-        // Disable background live-event wakeups so the pull count reflects only explicit syncNow calls.
         let config = makeConfig(
             userID: UUID().uuidString.lowercased(),
             dbPath: tempDBPath(),
-            syncInterval: 0,
             transportObservationCollector: collector
         )
         let client = try SynchroClient(config: config)
@@ -889,7 +889,7 @@ final class IntegrationTests: XCTestCase {
             authProvider: { token },
             clientID: UUID().uuidString.lowercased(),
             appVersion: "1.0.0",
-            syncInterval: 999,
+            syncInterval: 0,
             maxRetryAttempts: 1,
             pullPageSize: 4,
             transportObservationCollector: collector
