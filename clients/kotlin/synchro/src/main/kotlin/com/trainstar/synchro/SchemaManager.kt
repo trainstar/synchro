@@ -126,6 +126,14 @@ internal class SchemaManager(private val database: SynchroDatabase) {
                     MigrationPhase.AWAITING_REBUILD
                 }
                 updateMigrationPhase(db, phase)
+                // A prepared journal proves the source connect succeeded. Retire
+                // its retry with the new binding, preserving first registration replay.
+                if (journal.source != journal.target && SynchroMeta.getInt64(db, MetaKey.CLIENT_GENERATION) > 0) {
+                    SynchroMeta.getOutstandingConnectAttempt(db)?.let { request ->
+                        DurableBackoffStore.clearMatching(db, RetryOperation.CONNECTING, request)
+                        SynchroMeta.clearMatchingOutstandingConnectAttempt(db, request)
+                    }
+                }
                 return journal.copy(phase = phase)
             }
             current == journal.target && journal.phase in setOf(

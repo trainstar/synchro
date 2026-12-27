@@ -1,6 +1,7 @@
 package com.trainstar.synchro
 
 import android.database.sqlite.SQLiteDatabase
+import kotlinx.serialization.json.Json
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -308,7 +309,7 @@ internal object LedgerCompactor {
 
         val currentVersion = SynchroMeta.getInt64(db, MetaKey.SCHEMA_VERSION)
         val currentHash = SynchroMeta.get(db, MetaKey.SCHEMA_HASH).orEmpty()
-        val obsoleteArchives = mutableListOf<Pair<Long, String>>()
+        val obsoleteArchives = mutableSetOf<SchemaRef>()
         db.rawQuery(
             """
             SELECT a.schema_version, a.schema_hash
@@ -325,6 +326,11 @@ internal object LedgerCompactor {
                     AND r.schema_hash = a.schema_hash
               )
               AND NOT EXISTS (
+                  SELECT 1 FROM _synchro_migration_journal AS m
+                  WHERE m.source_schema_version = a.schema_version
+                    AND m.source_schema_hash = a.schema_hash
+              )
+              AND NOT EXISTS (
                   SELECT 1 FROM _synchro_seed_receipts AS s
                   WHERE s.schema_version = a.schema_version
                     AND s.schema_hash = a.schema_hash
@@ -334,7 +340,15 @@ internal object LedgerCompactor {
             arrayOf(currentVersion.toString(), currentHash, maxMutations.toString()),
         ).use { cursor ->
             while (cursor.moveToNext()) {
-                obsoleteArchives += cursor.getLong(0) to cursor.getString(1)
+                obsoleteArchives += SchemaRef(cursor.getLong(0), cursor.getString(1))
+            }
+        }
+        // Completed attempts leave receipts that still need their original schema for verification.
+        if (obsoleteArchives.isNotEmpty()) {
+            db.rawQuery("SELECT request_json FROM _synchro_rebuild_page_receipts", null).use { cursor ->
+                while (obsoleteArchives.isNotEmpty() && cursor.moveToNext()) {
+                    obsoleteArchives.remove(Json.decodeFromString<RebuildRequest>(cursor.getString(0)).schema)
+                }
             }
         }
         var compactedArchives = 0

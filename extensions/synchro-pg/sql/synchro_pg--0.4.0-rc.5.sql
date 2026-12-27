@@ -2527,7 +2527,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_status_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/pull.rs:26
+-- synchro-pg/src/pull.rs:25
 -- synchro_pg::pull::synchro_pull
 CREATE  FUNCTION "synchro_pull"(
 	"p_user_id" TEXT, /* &str */
@@ -2560,7 +2560,7 @@ AS 'MODULE_PATHNAME', 'synchro_readiness_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:106
+-- synchro-pg/src/rebuild.rs:109
 -- synchro_pg::rebuild::synchro_rebuild
 CREATE  FUNCTION "synchro_rebuild"(
 	"p_user_id" TEXT, /* &str */
@@ -2572,7 +2572,7 @@ AS 'MODULE_PATHNAME', 'synchro_rebuild_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/rebuild.rs:117
+-- synchro-pg/src/rebuild.rs:120
 -- synchro_pg::rebuild::synchro_rebuild_wire
 CREATE  FUNCTION "synchro_rebuild_wire"(
 	"p_user_id" TEXT, /* &str */

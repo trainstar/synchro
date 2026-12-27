@@ -99,11 +99,11 @@ impl<'a> PinnedReadSnapshot<'a> {
         &self,
         query: &str,
         args: &[DatumWithOid<'mcx>],
-        chunk_size: i64,
+        mut chunk_size: i64,
         mut on_chunk: F,
     ) -> SpiResult<Result<(), E>>
     where
-        F: FnMut(&SnapshotTable<'_>) -> Result<(), E>,
+        F: FnMut(&SnapshotTable<'_>) -> Result<i64, E>,
     {
         if !self.active || chunk_size <= 0 {
             return Err(SpiError::InvalidPosition);
@@ -173,9 +173,12 @@ impl<'a> PinnedReadSnapshot<'a> {
             if table.len() == 0 {
                 break;
             }
-            if let Err(err) = on_chunk(&table) {
-                return Ok(Err(err));
-            }
+            // The consumer sizes the next fetch from the observed row width.
+            chunk_size = match on_chunk(&table) {
+                Ok(size) if size > 0 => size,
+                Ok(_) => return Err(SpiError::InvalidPosition),
+                Err(err) => return Ok(Err(err)),
+            };
             // `table` drops here, immediately freeing `SPITupleTable` before the next fetch.
         }
         Ok(Ok(()))

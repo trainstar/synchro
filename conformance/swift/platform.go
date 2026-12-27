@@ -226,6 +226,8 @@ func (p *Platform) startResponseProxy() error {
 			return
 		}
 		if strings.HasSuffix(request.URL.Path, "/sync/rebuild") && request.Body != nil {
+			// Let Go negotiate and transparently decode gzip before cursor inspection.
+			request.Header.Del("Accept-Encoding")
 			body, readErr := io.ReadAll(io.LimitReader(request.Body, maximumMutatedResponseBytes+1))
 			request.Body.Close()
 			if readErr != nil || len(body) > maximumMutatedResponseBytes {

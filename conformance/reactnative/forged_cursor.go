@@ -796,6 +796,10 @@ func (c *ForgedCursorCoordinator) proxyAdapter(writer http.ResponseWriter, reque
 		proxyRequest.Out.Host = c.upstreamURL.Host
 		// Preserve the device request because the proxy changes only authored rebuild facts.
 		proxyRequest.Out.Header = proxyRequest.In.Header.Clone()
+		if rebuildRequest != 0 {
+			// Let Go negotiate and decode gzip before inspecting the rebuild.
+			proxyRequest.Out.Header.Del("Accept-Encoding")
+		}
 		proxyRequest.Out.ContentLength = proxyRequest.In.ContentLength
 		proxyRequest.Out.TransferEncoding = slices.Clone(proxyRequest.In.TransferEncoding)
 		proxyRequest.Out.Trailer = proxyRequest.In.Trailer.Clone()

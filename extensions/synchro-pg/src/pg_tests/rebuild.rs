@@ -821,6 +821,74 @@
     }
 
     #[pg_test]
+    fn test_rebuild_spill_matches_memory_and_recovers_from_temp_limit() {
+        setup_test_tables();
+        bind_test_wal_progress();
+        register_client("u1", "c1");
+        Spi::run("SELECT tests.materialize_test_orders_inserts(1, 1001, 256);
+                  SET LOCAL work_mem = '16MB'; SET LOCAL temp_file_limit = 0").unwrap();
+        let mut memory = rebuild_wire_request(501, "in-memory");
+        let first = check_wire_page(&memory);
+        memory["cursor"] = first["cursor"].clone();
+        let last = check_wire_page(&memory);
+        assert_eq!(first["records"].as_array().unwrap().len(), 501);
+        assert_eq!(last["records"].as_array().unwrap().len(), 500);
+        assert!(last["checksum"].is_object());
+
+        // Prove that the low budget requires a spill and leaves no partial session.
+        let mut spill = rebuild_wire_request(501, "spilled");
+        Spi::run(&format!(
+            "SET LOCAL work_mem = '64kB';
+             DO $spill$ BEGIN
+                PERFORM synchro.synchro_rebuild_wire('u1', '{}'::jsonb);
+                RAISE EXCEPTION 'expected temp file limit';
+             EXCEPTION WHEN configuration_limit_exceeded THEN NULL;
+             END $spill$;
+             SET LOCAL temp_file_limit = DEFAULT", spill
+        )).unwrap();
+        assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM sync_rebuild_sessions").unwrap(), Some(1));
+        for expected in [first, last] {
+            let page = check_wire_page(&spill);
+            assert_eq!(page["records"], expected["records"]);
+            assert_eq!(page["checksum"], expected["checksum"]);
+            assert_eq!(page["has_more"], expected["has_more"]);
+            spill["cursor"] = page["cursor"].clone();
+        }
+        assert!(spill["cursor"].is_null());
+    }
+
+    #[pg_test]
+    fn test_rebuild_oversized_record_selects_legacy_for_all_pages() {
+        setup_test_tables();
+        register_client("u1", "c1");
+        // Each control character expands to six bytes in canonical JSON.
+        for (i, len) in [1, 11 * 1024 * 1024].into_iter().enumerate() {
+            let id = format!("31000000-0000-4000-8000-{i:012x}");
+            Spi::run_with_args(
+                "INSERT INTO test_orders(id, user_id, title) VALUES ($1::uuid, 'u1', repeat(chr(1), $2))",
+                &[id.as_str().into(), len.into()]).unwrap();
+            insert_edge("test_orders", &id, "user:u1");
+            insert_changelog("user:u1", "test_orders", &id, 1);
+        }
+        let mut request = rebuild_wire_request(1, "legacy-oversize");
+        let page = check_wire_page(&request);
+        assert!(page["cursor"].is_string());
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT storage_version = 1 AND staged_row_count = 2
+                 AND (SELECT count(*) FROM sync_rebuild_staged_rows) = 2
+                 AND NOT EXISTS (SELECT FROM sync_rebuild_chunks)
+             FROM sync_rebuild_sessions"
+        ).unwrap(), Some(true));
+        request["cursor"] = page["cursor"].clone();
+        let bytes = rebuild_wire(&request);
+        assert!(bytes.len() > 64 * 1024 * 1024);
+        assert!(bytes == rebuild_wire(&request));
+        let last: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(last["checksum"].is_object());
+        assert_eq!(last["records"][0]["row"][field_id("test_orders", "title")].as_str().unwrap().len(), 11 * 1024 * 1024);
+    }
+
+    #[pg_test]
     fn test_rebuild_wire_float_escaping_and_single_record_pages() {
         setup_portable_type_contract_table();
         register_client("u1", "c1");

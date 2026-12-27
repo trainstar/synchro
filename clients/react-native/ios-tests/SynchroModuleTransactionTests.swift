@@ -244,6 +244,7 @@ final class SynchroModuleTransactionTests: XCTestCase {
     private var events: EventRecorder!
     private var cleanup: CleanupState!
     private var databasePath: String!
+    private let clientID = UUID().uuidString
     private var externalConnections: [ExternalConnection] = []
 
     override func setUpWithError() throws {
@@ -890,7 +891,7 @@ final class SynchroModuleTransactionTests: XCTestCase {
         let config: NSDictionary = [
             "dbPath": databasePath!,
             "serverURL": "https://synchro.invalid",
-            "clientID": UUID().uuidString,
+            "clientID": clientID,
             "platform": "ios",
             "appVersion": "1.0.0",
         ]
