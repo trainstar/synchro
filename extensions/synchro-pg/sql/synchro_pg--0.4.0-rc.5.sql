@@ -376,7 +376,6 @@ CREATE TABLE IF NOT EXISTS sync_changelog (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_sync_changelog_bucket_seq ON sync_changelog (bucket_id, seq);
-CREATE INDEX IF NOT EXISTS idx_sync_changelog_record ON sync_changelog (table_name, record_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_changelog_stream_position
     ON sync_changelog (bucket_id, stream_generation, commit_lsn, event_ordinal, effect_ordinal)
     WHERE stream_generation IS NOT NULL;
@@ -2668,7 +2667,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:985
+-- synchro-pg/src/bgworker.rs:978
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2795,7 +2794,7 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2222
+-- synchro-pg/src/lib.rs:2221
 -- finalize
 
 DO $roles$

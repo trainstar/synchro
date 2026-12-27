@@ -224,8 +224,8 @@ fn lock_registry(
 ) -> Result<(String, i64), PoisonFailure> {
     let invalid = || failure("validation_failed", first.commit_lsn);
     crate::registry::acquire_registry_read_lock(client).map_err(|_| invalid())?;
-    let stream = active_stream_generation(client).map_err(|_| invalid())?;
-    let generation = crate::registry::active_generation_for_load(client).map_err(|_| invalid())?;
+    let (stream, generation) =
+        crate::registry::active_stream_and_generation(client).map_err(|_| invalid())?;
     validate_progress_order(client, &stream, first)?;
     let rows = client.select(
         "SELECT DISTINCT registry.physical_relation_oid::bigint AS oid
@@ -375,21 +375,15 @@ pub(super) fn materialize(
         stream_generation: &stream,
     };
     let mut events = Vec::new();
-    let mut validation = Vec::new();
     let mut owners = HashMap::new();
-    let mut fence_ids = HashSet::new();
     let registry_us = started.elapsed().as_micros();
-    for tx in sources {
-        let fences = parse_fence_messages(tx)?;
-        let correlated = correlate_event_rows(
-            client,
-            tx,
-            registry,
-            &indexes,
-            &fences,
-            &mut validation,
-            0..u64::MAX,
-        )?;
+    let fences = sources
+        .iter()
+        .map(parse_fence_messages)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (tx, messages) in sources.iter().zip(&fences) {
+        let correlated =
+            correlate_event_rows(client, tx, registry, &indexes, messages, 0..u64::MAX)?;
         if correlated.len() != tx.events.len() {
             return Err(invalid());
         }
@@ -400,7 +394,6 @@ pub(super) fn materialize(
                     .membership_dependencies
                     .iter()
                     .any(|dep| dep.dependency_relation_id == *relation)
-                || !fence_ids.insert(event.fence_id.clone())
                 || owners
                     .insert((relation.as_str(), event.record_id.clone()), tx.commit_lsn)
                     .is_some_and(|previous| previous != tx.commit_lsn)
@@ -410,8 +403,6 @@ pub(super) fn materialize(
         }
         events.extend(correlated);
     }
-    validate_fence_rows(first, FenceTarget::Active, &validation)
-        .map_err(|_| failure("fence_correlation_failed", first.commit_lsn))?;
     let fence_us = started.elapsed().as_micros() - registry_us;
     // Keep the same typed ledger datums until finalization. The last
     // statement verifies the exact fields that were inserted here.
@@ -628,7 +619,9 @@ mod tests {
     #[test]
     fn windows_stop_at_whole_source_boundaries() {
         let mut sources = vec![source(1); 129];
-        assert_eq!(window(&sources, &[1; 129]), 128);
+        for count in [127, 128, 129] {
+            assert_eq!(window(&sources[..count], &vec![1; count]), count.min(128));
+        }
         assert_eq!(window(&sources, &[1, MAX_MATERIALIZE_BYTES - 1, 1]), 2);
         assert_eq!(window(&sources, &[MAX_MATERIALIZE_BYTES + 1, 1]), 1);
         sources[2].messages[0].prefix = REGISTRY_PREFIX.into();

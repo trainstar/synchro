@@ -1300,6 +1300,8 @@ func issue49RemainingOutcomeSchema(t *testing.T) {
 	if !sameRealSchemaReference(firstOutcome["outcome_schema"], oldSchema) {
 		t.Fatalf("first outcome has the wrong schema binding: %#v", firstOutcome)
 	}
+	// Finish publishing the old-schema write before taking the schema transition locks.
+	waitForRealWALRecords(t, ctx, harness, "cf_items", recordID)
 	_, currentTable := transitionRealSchemaQueue(t, ctx, harness)
 	client.Schema = currentTable.Schema
 	replayStatus, replay := postSync(t, ctx, harness.AdapterURL(), token, "/sync/push", phase4PushPayload(

@@ -162,7 +162,7 @@ pub(crate) fn membership_batch_query(registration: &TableRegistration) -> Result
         .ok_or_else(|| "registered scope fanout limit overflowed".to_string())?;
     Ok(format!(
         "SELECT input.record_id, membership.scope_id
-         FROM jsonb_to_recordset($1::jsonb) AS input(record_id text)
+         FROM pg_catalog.unnest($1::text[]) AS input(record_id)
          CROSS JOIN LATERAL (
              SELECT membership.scope_id
              FROM {}(input.record_id::{}) AS membership(scope_id)
@@ -193,21 +193,16 @@ pub(crate) fn resolve_membership_with_plan<'conn>(
         let maximum = usize::try_from(registration.max_scope_fanout)
             .unwrap_or_else(|_| pgrx::error!("registered scope fanout limit is invalid"));
         let mut memberships = std::collections::HashMap::with_capacity(record_ids.len());
-        let mut seen_records = std::collections::HashSet::with_capacity(record_ids.len());
         for record_id in record_ids {
-            if !seen_records.insert(record_id) {
+            if memberships.insert(record_id.clone(), Vec::new()).is_some() {
                 pgrx::error!("membership batch contains a duplicate record identity");
             }
-            memberships.insert(record_id.clone(), Vec::new());
         }
         if memberships.is_empty() {
             return Ok(memberships);
         }
 
-        let input = record_ids
-            .iter()
-            .map(|record_id| serde_json::json!({ "record_id": record_id }))
-            .collect::<Vec<_>>();
+        let input = record_ids.iter().map(String::as_str).collect::<Vec<_>>();
         let rows = crate::bucketing::evaluate_as_function_owner(
             &registration.membership_function,
             || {
@@ -216,14 +211,10 @@ pub(crate) fn resolve_membership_with_plan<'conn>(
                     None => {
                         let query = membership_batch_query(registration)
                             .unwrap_or_else(|error| pgrx::error!("{error}"));
-                        plan.insert(client.prepare(&query, &[pg_sys::JSONBOID.into()])?)
+                        plan.insert(client.prepare(&query, &[pg_sys::TEXTARRAYOID.into()])?)
                     }
                 };
-                client.select(
-                    &*statement,
-                    None,
-                    &[pgrx::JsonB(serde_json::Value::Array(input)).into()],
-                )
+                client.select(&*statement, None, &[input.into()])
             },
         )?;
         for row in rows {
