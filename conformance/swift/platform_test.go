@@ -1,6 +1,7 @@
 package swift
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -16,7 +17,10 @@ import (
 func TestPlatformRebuildCursorMutationIsConformanceOnlyAndOneShot(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
-		_, _ = response.Write([]byte(`{"cursor":"real-cursor","has_more":true,"row":{"large":9223372036854775807}}`))
+		response.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(response)
+		defer compressed.Close()
+		_, _ = compressed.Write([]byte(`{"cursor":"real-cursor","has_more":true,"row":{"large":9223372036854775807}}`))
 	}))
 	defer upstream.Close()
 	databaseDirectory := t.TempDir()

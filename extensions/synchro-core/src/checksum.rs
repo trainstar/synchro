@@ -507,6 +507,16 @@ impl<'de> Deserialize<'de> for ChecksumObject {
 
 /// Encodes a validated canonical wire value as a protocol typed value.
 pub fn encode_typed_value(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, DigestError> {
+    let mut out = Vec::new();
+    encode_typed_value_into(&mut out, spec, raw_json)?;
+    Ok(out)
+}
+
+fn encode_typed_value_into(
+    out: &mut Vec<u8>,
+    spec: &FieldSpec,
+    raw_json: &str,
+) -> Result<(), DigestError> {
     let raw_json = raw_json.trim();
     if raw_json.is_empty() {
         return Err(DigestError::new("typed value is empty"));
@@ -521,22 +531,28 @@ pub fn encode_typed_value(spec: &FieldSpec, raw_json: &str) -> Result<Vec<u8>, D
             return Err(DigestError::new("float wire value is not canonical"));
         }
     }
-    encode_typed_value_ref(spec, &value)
+    encode_typed_value_ref_into(out, spec, &value)
 }
 
 fn encode_typed_value_ref(spec: &FieldSpec, value: &Value) -> Result<Vec<u8>, DigestError> {
-    if value.is_null() {
-        if !spec.nullable {
-            return Err(DigestError::new("non-nullable field contains null"));
-        }
-        return Ok(vec![spec.portable_type.tag(), 0x00]);
-    }
+    let mut out = Vec::new();
+    encode_typed_value_ref_into(&mut out, spec, value)?;
+    Ok(out)
+}
 
-    let payload = typed_payload(spec, value)?;
-    let mut encoded = Vec::with_capacity(payload.len() + 2);
-    encoded.extend_from_slice(&[spec.portable_type.tag(), 0x01]);
-    encoded.extend_from_slice(&payload);
-    Ok(encoded)
+fn encode_typed_value_ref_into(
+    out: &mut Vec<u8>,
+    spec: &FieldSpec,
+    value: &Value,
+) -> Result<(), DigestError> {
+    if value.is_null() && !spec.nullable {
+        return Err(DigestError::new("non-nullable field contains null"));
+    }
+    out.extend_from_slice(&[spec.portable_type.tag(), u8::from(!value.is_null())]);
+    if !value.is_null() {
+        typed_payload(out, spec, value)?;
+    }
+    Ok(())
 }
 
 /// Computes the canonical row identity from the table's typed primary key.
@@ -588,21 +604,37 @@ pub fn row_digest_preimage(
     row: &CanonicalRow,
     server_version: &str,
 ) -> Result<Vec<u8>, DigestError> {
+    let mut bytes = Vec::new();
+    row_digest_canonical(schema_hash, table, row, server_version, |part| {
+        bytes.extend_from_slice(part)
+    })?;
+    Ok(bytes)
+}
+
+fn row_digest_canonical(
+    schema_hash: SchemaHash,
+    table: &CanonicalTable,
+    row: &CanonicalRow,
+    server_version: &str,
+    write: impl FnMut(&[u8]),
+) -> Result<(), DigestError> {
     require_nonempty_text(server_version, "server_version")?;
     let key = encode_typed_value(table.primary_key_field().spec(), row.primary_key_json())?;
-    let body = encode_row_body(table, row.fields.len(), &key, |field| {
+    let mut body = Vec::new();
+    encode_row_body(&mut body, table, row.fields.len(), &key, |out, field| {
         let raw = row
             .fields
             .iter()
             .find(|v| v.field_id == field.field_id)
             .ok_or_else(|| DigestError::new("row field missing"))?;
-        encode_typed_value(field.spec(), &raw.value_json)
+        encode_typed_value_into(out, field.spec(), &raw.value_json)
     })?;
     row_digest_frame(
         schema_hash,
         &row_identity_from_key(table, &key)?,
         &body,
         server_version,
+        write,
     )
 }
 
@@ -615,11 +647,47 @@ pub fn row_digest_from_value(
     row: &Value,
     server_version: &str,
 ) -> Result<(RowIdentity, Sha256Digest), DigestError> {
-    let (identity, preimage) =
-        row_digest_value_preimage(schema_hash, table, primary_key, row, server_version)?;
-    Ok((identity, sha256_digest(&preimage)))
+    let mut hash = Sha256::new();
+    let identity = row_digest_value(
+        schema_hash,
+        table,
+        primary_key,
+        row,
+        server_version,
+        |part| hash.update(part),
+    )?;
+    Ok((identity, Sha256Digest::from_bytes(hash.finalize().into())))
 }
 
+fn row_digest_value(
+    schema_hash: SchemaHash,
+    table: &CanonicalTable,
+    primary_key: &Value,
+    row: &Value,
+    server_version: &str,
+    write: impl FnMut(&[u8]),
+) -> Result<RowIdentity, DigestError> {
+    let fields = row
+        .as_object()
+        .ok_or_else(|| DigestError::new("row is not a JSON object"))?;
+    let mut scratch = RowDigestScratch::default();
+    let identity = scratch.encode(
+        table,
+        primary_key,
+        server_version,
+        fields.len(),
+        |out, field| {
+            let value = fields
+                .get(&field.field_id)
+                .ok_or_else(|| DigestError::new("row field missing"))?;
+            encode_typed_value_ref_into(out, field.spec(), value)
+        },
+    )?;
+    row_digest_frame(schema_hash, &identity, &scratch.body, server_version, write)?;
+    Ok(identity)
+}
+
+#[cfg(test)]
 fn row_digest_value_preimage(
     schema_hash: SchemaHash,
     table: &CanonicalTable,
@@ -627,22 +695,16 @@ fn row_digest_value_preimage(
     row: &Value,
     server_version: &str,
 ) -> Result<(RowIdentity, Vec<u8>), DigestError> {
-    let fields = row
-        .as_object()
-        .ok_or_else(|| DigestError::new("row is not a JSON object"))?;
-    digest_fields(
+    let mut bytes = Vec::new();
+    let id = row_digest_value(
         schema_hash,
         table,
         primary_key,
+        row,
         server_version,
-        fields.len(),
-        |field| {
-            let value = fields
-                .get(&field.field_id)
-                .ok_or_else(|| DigestError::new("row field missing"))?;
-            encode_typed_value_ref(field.spec(), value)
-        },
-    )
+        |part| bytes.extend_from_slice(part),
+    )?;
+    Ok((id, bytes))
 }
 
 /// Normalize nested JSON from storage and hash exactly the bytes installed
@@ -654,50 +716,80 @@ pub fn normalize_and_digest_row(
     row: &mut Value,
     server_version: &str,
 ) -> Result<(RowIdentity, Sha256Digest), DigestError> {
-    let fields = row
-        .as_object_mut()
-        .ok_or_else(|| DigestError::new("row is not a JSON object"))?;
-    let (identity, preimage) = digest_fields(
+    RowDigestScratch::default().normalize_and_digest_row(
         schema_hash,
         table,
         primary_key,
+        row,
         server_version,
-        fields.len(),
-        |field| {
-            let value = fields
-                .get_mut(&field.field_id)
-                .ok_or_else(|| DigestError::new("row field missing"))?;
-            let spec = field.spec();
-            if spec.portable_type != PortableType::Json || value.is_null() {
-                return encode_typed_value_ref(spec, value);
-            }
-            let canonical = canonicalize_json(decode_json_string(value)?)?;
-            let mut encoded = vec![spec.portable_type.tag(), 0x01];
-            append_blob(&mut encoded, &canonical)?;
-            *value = Value::String(
-                String::from_utf8(canonical)
-                    .map_err(|_| DigestError::new("invalid UTF-8 in canonical JSON"))?,
-            );
-            Ok(encoded)
-        },
-    )?;
-    Ok((identity, sha256_digest(&preimage)))
+    )
 }
 
-fn digest_fields(
-    schema_hash: SchemaHash,
-    table: &CanonicalTable,
-    primary_key: &Value,
-    server_version: &str,
-    count: usize,
-    encode: impl FnMut(&CanonicalField) -> Result<Vec<u8>, DigestError>,
-) -> Result<(RowIdentity, Vec<u8>), DigestError> {
-    require_nonempty_text(server_version, "server_version")?;
-    let key = encode_typed_value_ref(table.primary_key_field().spec(), primary_key)?;
-    let body = encode_row_body(table, count, &key, encode)?;
-    let identity = row_identity_from_key(table, &key)?;
-    let preimage = row_digest_frame(schema_hash, &identity, &body, server_version)?;
-    Ok((identity, preimage))
+/// Reusable storage for the typed key and length-prefixed row body.
+#[derive(Default)]
+pub struct RowDigestScratch {
+    key: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl RowDigestScratch {
+    fn encode(
+        &mut self,
+        table: &CanonicalTable,
+        primary_key: &Value,
+        server_version: &str,
+        count: usize,
+        encode: impl FnMut(&mut Vec<u8>, &CanonicalField) -> Result<(), DigestError>,
+    ) -> Result<RowIdentity, DigestError> {
+        require_nonempty_text(server_version, "server_version")?;
+        self.key.clear();
+        encode_typed_value_ref_into(&mut self.key, table.primary_key_field().spec(), primary_key)?;
+        self.body.clear();
+        encode_row_body(&mut self.body, table, count, &self.key, encode)?;
+        row_identity_from_key(table, &self.key)
+    }
+
+    /// Normalize stored JSON while producing the same typed frame as wire verification.
+    pub fn normalize_and_digest_row(
+        &mut self,
+        schema_hash: SchemaHash,
+        table: &CanonicalTable,
+        primary_key: &Value,
+        row: &mut Value,
+        server_version: &str,
+    ) -> Result<(RowIdentity, Sha256Digest), DigestError> {
+        let fields = row
+            .as_object_mut()
+            .ok_or_else(|| DigestError::new("row is not a JSON object"))?;
+        let identity = self.encode(
+            table,
+            primary_key,
+            server_version,
+            fields.len(),
+            |out, field| {
+                let value = fields
+                    .get_mut(&field.field_id)
+                    .ok_or_else(|| DigestError::new("row field missing"))?;
+                let spec = field.spec();
+                if spec.portable_type != PortableType::Json || value.is_null() {
+                    return encode_typed_value_ref_into(out, spec, value);
+                }
+                let canonical = canonicalize_json(decode_json_string(value)?)?;
+                out.extend_from_slice(&[spec.portable_type.tag(), 0x01]);
+                append_blob(out, &canonical)?;
+                *value = Value::String(
+                    String::from_utf8(canonical)
+                        .map_err(|_| DigestError::new("invalid UTF-8 in canonical JSON"))?,
+                );
+                Ok(())
+            },
+        )?;
+        let mut hash = Sha256::new();
+        row_digest_frame(schema_hash, &identity, &self.body, server_version, |part| {
+            hash.update(part)
+        })?;
+        Ok((identity, Sha256Digest::from_bytes(hash.finalize().into())))
+    }
 }
 
 fn row_digest_frame(
@@ -705,21 +797,16 @@ fn row_digest_frame(
     identity: &RowIdentity,
     row_body: &[u8],
     server_version: &str,
-) -> Result<Vec<u8>, DigestError> {
-    let mut preimage = Vec::with_capacity(
-        ROW_DIGEST_DOMAIN.len()
-            + schema_hash.as_bytes().len()
-            + identity.as_bytes().len()
-            + row_body.len()
-            + server_version.len()
-            + 24,
-    );
-    preimage.extend_from_slice(ROW_DIGEST_DOMAIN);
-    preimage.extend_from_slice(schema_hash.as_bytes());
-    append_blob(&mut preimage, identity.as_bytes())?;
-    append_blob(&mut preimage, row_body)?;
-    append_text(&mut preimage, server_version)?;
-    Ok(preimage)
+    mut write: impl FnMut(&[u8]),
+) -> Result<(), DigestError> {
+    write(ROW_DIGEST_DOMAIN);
+    write(schema_hash.as_bytes());
+    for part in [identity.as_bytes(), row_body, server_version.as_bytes()] {
+        let len = u64::try_from(part.len()).map_err(|_| DigestError::new("blob exceeds u64"))?;
+        write(&len.to_be_bytes());
+        write(part);
+    }
+    Ok(())
 }
 
 /// Computes the canonical SHA-256 row digest.
@@ -729,8 +816,11 @@ pub fn row_digest(
     row: &CanonicalRow,
     server_version: &str,
 ) -> Result<Sha256Digest, DigestError> {
-    let preimage = row_digest_preimage(schema_hash, table, row, server_version)?;
-    Ok(sha256_digest(&preimage))
+    let mut hash = Sha256::new();
+    row_digest_canonical(schema_hash, table, row, server_version, |part| {
+        hash.update(part)
+    })?;
+    Ok(Sha256Digest::from_bytes(hash.finalize().into()))
 }
 
 /// Returns the exact SHA-256 preimage for one ordered scope digest.
@@ -841,7 +931,9 @@ impl ScopeDigestWriter {
         self.hasher.update(len.to_be_bytes());
         self.hasher.update(row_identity);
         self.hasher.update(row_digest.as_bytes());
-        self.last_identity = Some(row_identity.to_vec());
+        let previous = self.last_identity.get_or_insert_with(Vec::new);
+        previous.clear();
+        previous.extend_from_slice(row_identity);
         self.pushed += 1;
         Ok(())
     }
@@ -861,11 +953,12 @@ impl ScopeDigestWriter {
 }
 
 fn encode_row_body(
+    body: &mut Vec<u8>,
     table: &CanonicalTable,
     count: usize,
     key: &[u8],
-    mut encode: impl FnMut(&CanonicalField) -> Result<Vec<u8>, DigestError>,
-) -> Result<Vec<u8>, DigestError> {
+    mut encode: impl FnMut(&mut Vec<u8>, &CanonicalField) -> Result<(), DigestError>,
+) -> Result<(), DigestError> {
     // Both input representations guarantee unique names. Equal cardinality and
     // a successful lookup for every manifest field also exclude extra fields.
     if count != table.fields.len() {
@@ -873,21 +966,20 @@ fn encode_row_body(
     }
     let field_count =
         u32::try_from(count).map_err(|_| DigestError::new("row field count exceeds u32"))?;
-    let mut body = Vec::new();
-    append_u32(&mut body, field_count);
+    append_u32(body, field_count);
     for field in &table.fields {
-        let encoded = encode(field).map_err(|error| {
+        append_text(body, &field.field_id)?;
+        let start = body.len();
+        encode(body, field).map_err(|error| {
             DigestError::new(format!("encode row field {:?}: {error}", field.field_id))
         })?;
-        if field.field_id == table.primary_key_field_id && encoded != key {
+        if field.field_id == table.primary_key_field_id && &body[start..] != key {
             return Err(DigestError::new(
                 "row primary key does not match separate primary key",
             ));
         }
-        append_text(&mut body, &field.field_id)?;
-        body.extend_from_slice(&encoded);
     }
-    Ok(body)
+    Ok(())
 }
 
 fn ordered_scope_entries(
@@ -907,20 +999,19 @@ fn ordered_scope_entries(
     Ok(ordered)
 }
 
-fn typed_payload(spec: &FieldSpec, input: &Value) -> Result<Vec<u8>, DigestError> {
+fn typed_payload(out: &mut Vec<u8>, spec: &FieldSpec, input: &Value) -> Result<(), DigestError> {
     match spec.portable_type {
         PortableType::String => {
             let value = decode_json_string(input)?;
-            let mut payload = Vec::new();
-            append_blob(&mut payload, value.as_bytes())?;
-            Ok(payload)
+            append_blob(out, value.as_bytes())
         }
         PortableType::Int => {
             let value = input
                 .as_i64()
                 .and_then(|v| i32::try_from(v).ok())
                 .ok_or_else(|| DigestError::new("int wire value is outside int32"))?;
-            Ok(value.to_be_bytes().to_vec())
+            out.extend_from_slice(&value.to_be_bytes());
+            Ok(())
         }
         PortableType::Int64 => {
             let value = decode_json_string(input)?;
@@ -930,7 +1021,8 @@ fn typed_payload(spec: &FieldSpec, input: &Value) -> Result<Vec<u8>, DigestError
             let value = value
                 .parse::<i64>()
                 .map_err(|_| DigestError::new("int64 wire value is outside int64"))?;
-            Ok(value.to_be_bytes().to_vec())
+            out.extend_from_slice(&value.to_be_bytes());
+            Ok(())
         }
         PortableType::Decimal => {
             let value = decode_json_string(input)?;
@@ -942,9 +1034,7 @@ fn typed_payload(spec: &FieldSpec, input: &Value) -> Result<Vec<u8>, DigestError
                 spec.precision.expect("decimal FieldSpec has precision"),
                 spec.scale.expect("decimal FieldSpec has scale"),
             )?;
-            let mut payload = Vec::new();
-            append_blob(&mut payload, value.as_bytes())?;
-            Ok(payload)
+            append_blob(out, value.as_bytes())
         }
         PortableType::Float => {
             let number = input
@@ -952,33 +1042,30 @@ fn typed_payload(spec: &FieldSpec, input: &Value) -> Result<Vec<u8>, DigestError
                 .filter(|n| n.is_finite())
                 .ok_or_else(|| DigestError::new("float wire value is not finite binary64"))?;
             let bits = if number == 0.0 { 0.0 } else { number }.to_bits();
-            Ok(bits.to_be_bytes().to_vec())
+            out.extend_from_slice(&bits.to_be_bytes());
+            Ok(())
         }
         PortableType::Boolean => match input.as_bool() {
-            Some(false) => Ok(vec![0x00]),
-            Some(true) => Ok(vec![0x01]),
+            Some(value) => {
+                out.push(u8::from(value));
+                Ok(())
+            }
             _ => Err(DigestError::new("boolean wire value is not true or false")),
         },
         PortableType::Datetime => {
             let value = decode_json_string(input)?;
             validate_datetime(value)?;
-            let mut payload = Vec::new();
-            append_blob(&mut payload, value.as_bytes())?;
-            Ok(payload)
+            append_blob(out, value.as_bytes())
         }
         PortableType::Date => {
             let value = decode_json_string(input)?;
             validate_date(value)?;
-            let mut payload = Vec::new();
-            append_blob(&mut payload, value.as_bytes())?;
-            Ok(payload)
+            append_blob(out, value.as_bytes())
         }
         PortableType::Time => {
             let value = decode_json_string(input)?;
             validate_time(value)?;
-            let mut payload = Vec::new();
-            append_blob(&mut payload, value.as_bytes())?;
-            Ok(payload)
+            append_blob(out, value.as_bytes())
         }
         PortableType::Json => {
             let value = decode_json_string(input)?;
@@ -986,16 +1073,12 @@ fn typed_payload(spec: &FieldSpec, input: &Value) -> Result<Vec<u8>, DigestError
             if canonical != value.as_bytes() {
                 return Err(DigestError::new("nested JSON wire value is not canonical"));
             }
-            let mut payload = Vec::new();
-            append_blob(&mut payload, &canonical)?;
-            Ok(payload)
+            append_blob(out, &canonical)
         }
         PortableType::Bytes => {
             let value = decode_json_string(input)?;
             let decoded = decode_base64url(value)?;
-            let mut payload = Vec::new();
-            append_blob(&mut payload, &decoded)?;
-            Ok(payload)
+            append_blob(out, &decoded)
         }
     }
 }
@@ -1394,6 +1477,7 @@ fn append_text(output: &mut Vec<u8>, value: &str) -> Result<(), DigestError> {
     append_blob(output, value.as_bytes())
 }
 
+#[cfg(test)]
 fn sha256_digest(input: &[u8]) -> Sha256Digest {
     let digest = Sha256::digest(input);
     let mut bytes = [0_u8; 32];
@@ -2164,6 +2248,9 @@ mod tests {
         assert_eq!(writer.finish().unwrap(), batch);
 
         // Rejects duplicate or out-of-order identities
+        assert!(ScopeDigestWriter::new(schema_hash, "", 0).is_err());
+        let mut invalid = ScopeDigestWriter::new(schema_hash, scope_id, 1).unwrap();
+        assert!(invalid.push(&[], sorted[0].row_digest).is_err());
         let mut dup_writer = ScopeDigestWriter::new(schema_hash, scope_id, 2).unwrap();
         dup_writer
             .push(sorted[0].row_identity.as_bytes(), sorted[0].row_digest)

@@ -1079,6 +1079,10 @@ func (c *RebuildRequestsCoordinator) proxyAdapter(writer http.ResponseWriter, re
 			upstreamRequest.Header.Add(name, value)
 		}
 	}
+	if rebuildRequestBody != nil {
+		// Let Go negotiate and decode gzip before inspecting the rebuild.
+		upstreamRequest.Header.Del("Accept-Encoding")
+	}
 	response, err := c.transport.Do(upstreamRequest)
 	if err != nil {
 		c.recordRebuildProxyFailure(errors.New("React Native rebuild-requests upstream request failed"))

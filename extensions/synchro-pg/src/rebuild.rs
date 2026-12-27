@@ -1,8 +1,13 @@
+mod sort;
+
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
 use sha2::{Digest, Sha256};
+use sort::RecordSort;
 use std::collections::HashMap;
-use synchro_core::checksum::{ChecksumObject, SchemaHash};
+use synchro_core::checksum::{
+    ChecksumObject, RowDigestScratch, SchemaHash, ScopeDigestWriter, Sha256Digest,
+};
 use synchro_core::contract::{
     ErrorBody, ErrorResponse, ProtocolErrorCode, RebuildRecord, RebuildRequest, RebuildResponse,
 };
@@ -18,9 +23,7 @@ use crate::rebuild_token::{
     RebuildContinuationInput,
 };
 use crate::registry::{load_registry_from_client, TableRegistration};
-use crate::spi_helpers::{
-    column_arrays, current_utc_timestamp, decode_digest, required_text, sized_batches,
-};
+use crate::spi_helpers::{column_arrays, current_utc_timestamp, decode_digest, required_text};
 use crate::stream_position::{StreamBoundary, StreamPosition};
 
 const SESSION_COLUMNS: &str = "
@@ -351,22 +354,26 @@ fn rebuild(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildOutput {
                 return integrity_failure_with_log("loading registry");
             }
         };
-        let (staged_records, checksum) = match stage_records(
+        let mut sort = RecordSort::new();
+        let staged = stage_records(
             client,
             &snapshot,
             &registry,
             &request.scope,
-            &request.schema.hash,
             &boundary,
-        ) {
-            Ok(staged) => staged,
-            Err(_) => {
-                snapshot.release();
-                return integrity_failure_with_log("staging snapshot");
-            }
-        };
+            &mut sort,
+        );
         snapshot.release();
-        let chunks = pack_chunks(&staged_records, request.limit as usize);
+        let (count, storage_version) = match staged {
+            Ok(staged) => staged,
+            Err(_) => return integrity_failure_with_log("staging snapshot"),
+        };
+        sort.perform();
+        let checksum =
+            match snapshot_checksum(&mut sort, &request.scope, &request.schema.hash, count) {
+                Ok(checksum) => checksum,
+                Err(_) => return integrity_failure_with_log("computing snapshot checksum"),
+            };
         let session = create_session(
             client,
             p_user_id,
@@ -375,28 +382,17 @@ fn rebuild(p_user_id: &str, p_request: pgrx::JsonB) -> RebuildOutput {
             &scope_binding,
             &boundary,
             checksum,
-            &staged_records,
-            if chunks.is_some() { 2 } else { 1 },
+            count,
+            storage_version,
         )
         .unwrap_or_else(|_| pgrx::error!("creating rebuild session failed"));
-        if let Some(chunks) = chunks {
-            drop(staged_records);
-            insert_chunks(&session, &chunks)
-                .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
-            let count = page_count(&session, 0).expect("valid first page");
-            let records = join_chunks(
-                chunks
-                    .into_iter()
-                    .take_while(|chunk| chunk.first < count as i64),
-                0,
-                count,
-            )
-            .unwrap_or_else(|error| pgrx::error!("assembling first rebuild page: {error}"));
-            issue_chunk_page(client, &session, 0, records)
-        } else {
-            insert_staged_records(client, &session, &staged_records)
-                .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
-            create_page(client, p_user_id, &session, 0)
+        sort.rewind();
+        let first = write_snapshot(&session, &mut sort)
+            .unwrap_or_else(|error| pgrx::error!("staging rebuild snapshot: {error}"));
+        drop(sort);
+        match first {
+            Some(records) => issue_chunk_page(client, &session, 0, records),
+            None => create_page(client, p_user_id, &session, 0),
         }
         .unwrap_or_else(|error| pgrx::error!("creating first rebuild page: {error}"))
     })
@@ -684,7 +680,7 @@ fn session_is_current(
 fn verify_staged_record(
     row: crate::read_snapshot::SnapshotRow<'_, '_>,
     prepared_table: &PreparedTable<'_>,
-    boundary: &StreamBoundary,
+    scratch: &mut RowDigestScratch,
 ) -> Result<StagedRecord, String> {
     let table = prepared_table.registration;
     let table_name = row
@@ -700,87 +696,28 @@ fn verify_staged_record(
         return Err("rebuild edge table identity is invalid".to_string());
     }
     let row_identity = row.get::<Vec<u8>>(4).map_err(|e| e.to_string())?;
-    let edge_checksum = row
-        .get::<Vec<u8>>(5)
-        .map_err(|error| format!("reading rebuild edge checksum: {error}"))?
-        .ok_or_else(|| "rebuild edge checksum is missing".to_string())?;
-    let captured_checksum = row
-        .get::<Vec<u8>>(9)
-        .map_err(|error| format!("reading rebuild captured checksum: {error}"))?
-        .ok_or_else(|| "rebuild captured row is missing".to_string())?;
+    // A missing LEFT JOIN or NULL evidence must fail just like a mismatch.
+    if row.get::<bool>(5).map_err(|e| e.to_string())? != Some(true)
+        || snapshot_required_positive_i64(&row, 6, "registry_generation")?
+            != table.registry_generation
+    {
+        return Err("rebuild captured row binding is invalid".into());
+    }
+    let server_version = snapshot_required_text(&row, 8, "captured_row_version")?;
     let row_checksum = decode_digest(
-        captured_checksum,
+        row.get::<Vec<u8>>(9)
+            .map_err(|error| format!("reading rebuild captured checksum: {error}"))?
+            .ok_or("rebuild captured checksum is missing")?,
         "rebuild captured checksum must contain exactly 32 octets",
     )?;
-    if edge_checksum.as_slice() != row_checksum.as_bytes() {
-        return Err("rebuild edge checksum differs from captured row".to_string());
-    }
-    let edge_version = row
-        .get::<String>(6)
-        .map_err(|error| format!("reading rebuild edge version: {error}"))?
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| "rebuild edge version is missing".to_string())?;
-    let server_version = row
-        .get::<String>(8)
-        .map_err(|error| format!("reading rebuild captured version: {error}"))?
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| "rebuild captured version is missing".to_string())?;
-    if edge_version != server_version {
-        return Err("rebuild edge version differs from captured row".to_string());
-    }
-    let deleted = row
-        .get::<bool>(10)
-        .map_err(|error| format!("reading rebuild captured deletion state: {error}"))?
-        .ok_or_else(|| "rebuild captured deletion state is missing".to_string())?;
-    if deleted {
-        return Err("rebuild edge references a captured tombstone".to_string());
-    }
-    let source_stream_generation = snapshot_required_text(&row, 11, "source_stream_generation")?;
-    let captured_generation = snapshot_required_positive_i64(&row, 17, "registry_generation")?;
-    if source_stream_generation != boundary.stream_generation
-        || captured_generation != table.registry_generation
-    {
-        return Err("rebuild captured row binding is invalid".to_string());
-    }
-    let source_reset_id = row
-        .get::<String>(14)
-        .map_err(|error| format!("reading rebuild reset provenance: {error}"))?;
-    if source_reset_id.is_some() {
-        let reset_stream_generation = snapshot_required_text(&row, 15, "reset_stream_generation")?;
-        let reset_lifecycle = snapshot_required_text(&row, 16, "reset_lifecycle")?;
-        let source_commit_lsn = row
-            .get::<String>(12)
-            .map_err(|error| format!("reading rebuild source LSN: {error}"))?;
-        let source_event_ordinal = row
-            .get::<i64>(13)
-            .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?;
-        if reset_stream_generation != boundary.stream_generation
-            || !matches!(reset_lifecycle.as_str(), "activated" | "cleanup_complete")
-            || source_commit_lsn.is_some()
-            || source_event_ordinal.is_some()
-        {
-            return Err("rebuild reset baseline binding is invalid".to_string());
-        }
-    } else {
-        let source_commit_lsn = snapshot_required_text(&row, 12, "source_commit_lsn")?;
-        row.get::<i64>(13)
-            .map_err(|error| format!("reading rebuild source event ordinal: {error}"))?
-            .filter(|ordinal| *ordinal >= 0)
-            .ok_or_else(|| "rebuild source event ordinal is invalid".to_string())?;
-        let source_position = StreamPosition::transaction_end(&source_commit_lsn)?;
-        if !matches!(&boundary.position, StreamPosition::TransactionEnd { .. })
-            || source_position > boundary.position
-        {
-            return Err("rebuild captured row is outside the snapshot boundary".to_string());
-        }
-    }
     let row = row
         .get::<pgrx::JsonB>(7)
         .map_err(|error| format!("reading rebuild captured row: {error}"))?
         .map(|value| value.0)
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| "rebuild captured row is missing".to_string())?;
-    let canonical = prepared_table.canonicalize(row, &record_id, &server_version)?;
+    let canonical =
+        prepared_table.canonicalize_with_scratch(row, &record_id, &server_version, scratch)?;
     if canonical.digest != row_checksum {
         return Err("rebuild captured row checksum does not match".to_string());
     }
@@ -822,9 +759,9 @@ fn stage_records(
     snapshot: &crate::read_snapshot::PinnedReadSnapshot<'_>,
     registry: &[TableRegistration],
     scope_id: &str,
-    schema_hash: &str,
     boundary: &StreamBoundary,
-) -> Result<(Vec<StagedRecord>, ChecksumObject), String> {
+    sort: &mut RecordSort,
+) -> Result<(i64, i16), String> {
     let mut registrations = HashMap::with_capacity(registry.len());
     for table in registry {
         if registrations
@@ -834,56 +771,64 @@ fn stage_records(
             return Err("duplicate rebuild relation".to_string());
         }
     }
-    let mut staged = Vec::new();
+    let mut count = 0i64;
+    let mut storage_version = 2;
+    let mut scratch = RowDigestScratch::default();
     let mut hashes = HashMap::new();
     let mut prepared = HashMap::new();
+    if boundary.stream_generation.is_empty() {
+        return Err("missing rebuild stream generation".into());
+    }
+    let through = match &boundary.position {
+        StreamPosition::TransactionEnd { .. } => boundary.position.commit_lsn(),
+        _ => None,
+    };
+    // Project the checks, never filter by them. This keeps every edge, uses
+    // native UUID, bytea and pg_lsn equality/order, and rejects unknowns.
     snapshot
         .for_each_chunk(
-            "SELECT edge.relation_id::text AS relation_id,
+            r#"SELECT edge.relation_id::text AS relation_id,
                     edge.table_name,
                     edge.record_id,
                     edge.row_identity AS edge_identity,
-                    edge.checksum AS edge_checksum,
-                    edge.row_version::text AS edge_row_version,
+                    (edge.checksum = captured.checksum
+                     AND edge.row_version = captured.row_version
+                     AND NOT captured.deleted
+                     AND captured.source_stream_generation COLLATE "C" = $2
+                     AND CASE WHEN captured.source_reset_id IS NULL THEN
+                            captured.source_commit_lsn <= $3::pg_lsn
+                            AND captured.source_event_ordinal >= 0
+                         ELSE
+                            captured.source_commit_lsn IS NULL
+                            AND captured.source_event_ordinal IS NULL
+                            AND source_reset.target_stream_generation COLLATE "C" = $2
+                            AND source_reset.lifecycle COLLATE "C" IN ('activated', 'cleanup_complete')
+                         END) AS binding_valid,
+                    captured.registry_generation,
                     captured.row_data,
                     captured.row_version::text AS captured_row_version,
-                    captured.checksum AS captured_checksum,
-                    captured.deleted AS captured_deleted,
-                     captured.source_stream_generation,
-                     captured.source_commit_lsn::text AS source_commit_lsn,
-                     captured.source_event_ordinal,
-                     captured.source_reset_id::text AS source_reset_id,
-                     source_reset.target_stream_generation AS reset_stream_generation,
-                     source_reset.lifecycle AS reset_lifecycle,
-                     captured.registry_generation
+                    captured.checksum AS captured_checksum
               FROM sync_bucket_edges edge
               LEFT JOIN sync_captured_rows captured
                 ON captured.relation_id = edge.relation_id
                AND captured.record_id = edge.record_id
               LEFT JOIN sync_stream_resets source_reset
                 ON source_reset.reset_id = captured.source_reset_id
-             WHERE edge.bucket_id = $1",
-            &[scope_id.into()],
-            1000,
-            |rows| -> Result<(), String> {
+             WHERE edge.bucket_id = $1"#,
+            &[scope_id.into(), boundary.stream_generation.as_str().into(), through.as_deref().into()],
+            128,
+            |rows| -> Result<i64, String> {
+                let mut widest = 1;
                 rows.check_columns(&[
                     "relation_id",
                     "table_name",
                     "record_id",
                     "edge_identity",
-                    "edge_checksum",
-                    "edge_row_version",
+                    "binding_valid",
+                    "registry_generation",
                     "row_data",
                     "captured_row_version",
                     "captured_checksum",
-                    "captured_deleted",
-                    "source_stream_generation",
-                    "source_commit_lsn",
-                    "source_event_ordinal",
-                    "source_reset_id",
-                    "reset_stream_generation",
-                    "reset_lifecycle",
-                    "registry_generation",
                 ])
                 .map_err(|_| "invalid rebuild staging projection".to_string())?;
                 for row in rows {
@@ -908,36 +853,48 @@ fn stage_records(
                             entry.insert(PreparedTable::new(table, hash)?)
                         }
                     };
-                    staged.push(verify_staged_record(row, prepared_table, boundary)?);
+                    let size = sort.push(|| {
+                        verify_staged_record(row, prepared_table, &mut scratch)
+                    })?;
+                    if size > MAX_CHUNK_BYTES - 2 {
+                        storage_version = 1;
+                    }
+                    count = count
+                        .checked_add(1)
+                        .ok_or("rebuild row count exceeds int64")?;
+                    widest = widest.max(size);
                 }
-                Ok(())
+                Ok((CHUNK_TARGET / widest).clamp(1, 1000) as i64)
             },
         )
         .map_err(|error| format!("loading rebuild source projections: {error}"))??;
-    staged.sort_by(|left, right| {
-        left.table
-            .as_bytes()
-            .cmp(right.table.as_bytes())
-            .then_with(|| left.row_identity.cmp(&right.row_identity))
-    });
+    Ok((count, storage_version))
+}
+
+fn snapshot_checksum(
+    sort: &mut RecordSort,
+    scope_id: &str,
+    schema_hash: &str,
+    count: i64,
+) -> Result<ChecksumObject, String> {
     let schema_hash = SchemaHash::from_lower_hex(schema_hash)
         .map_err(|error| format!("rebuild schema hash is invalid: {error}"))?;
-    let mut digest_writer = synchro_core::checksum::ScopeDigestWriter::new(
-        schema_hash,
-        scope_id,
-        u64::try_from(staged.len())
-            .map_err(|_| "rebuild staged row count exceeds u64".to_string())?,
-    )
-    .map_err(|error| format!("initializing rebuild snapshot checksum: {error}"))?;
-    for record in &staged {
+    let mut digest_writer = ScopeDigestWriter::new(schema_hash, scope_id, count as u64)
+        .map_err(|error| format!("initializing rebuild snapshot checksum: {error}"))?;
+    while let Some(row) = sort.next()? {
+        let digest = Sha256Digest::from_bytes(
+            row.digest
+                .try_into()
+                .map_err(|_| "invalid rebuild digest")?,
+        );
         digest_writer
-            .push(&record.row_identity, record.checksum.digest())
+            .push(row.identity, digest)
             .map_err(|error| format!("streaming rebuild snapshot checksum: {error}"))?;
     }
     let checksum = digest_writer
         .finish()
         .map_err(|error| format!("computing rebuild snapshot checksum: {error}"))?;
-    Ok((staged, ChecksumObject::new(checksum)))
+    Ok(ChecksumObject::new(checksum))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,11 +906,9 @@ fn create_session(
     scope_binding: &ScopeBinding,
     boundary: &StreamBoundary,
     checksum: ChecksumObject,
-    staged_records: &[StagedRecord],
+    staged_row_count: i64,
     storage_version: i16,
 ) -> Result<RebuildSession, String> {
-    let staged_row_count = i64::try_from(staged_records.len())
-        .map_err(|_| "rebuild staged row count exceeds int64".to_string())?;
     let boundary_lsn = boundary.position.commit_lsn();
     let rows = client
         .select(
@@ -1080,93 +1035,137 @@ fn encode_record(record: &RebuildRecord) -> serde_json::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn pack_chunks(staged: &[StagedRecord], limit: usize) -> Option<Vec<Chunk>> {
-    let mut chunks = Vec::with_capacity(staged.len().div_ceil(limit));
-    let mut first = 0;
-    for mut page in staged.chunks(limit) {
-        while !page.is_empty() {
-            let mut bytes = 2;
-            let mut count = 0;
-            for row in page {
-                let size = row.encoded.len() + usize::from(count > 0);
-                if count > 0 && bytes + size > CHUNK_TARGET {
-                    break;
-                }
-                bytes += size;
-                if bytes > MAX_CHUNK_BYTES {
-                    return None;
-                }
-                count += 1;
-            }
-            let (rows, rest) = page.split_at(count);
-            let mut records = Vec::with_capacity(bytes);
-            records.push(b'[');
-            for (index, row) in rows.iter().enumerate() {
-                if index > 0 {
-                    records.push(b',');
-                }
-                records.extend_from_slice(&row.encoded);
-            }
-            records.push(b']');
-            chunks.push(Chunk {
-                first,
-                count: count as i32,
-                digest: Sha256::digest(&records).into(),
-                records,
-            });
-            first += count as i64;
-            page = rest;
-        }
-    }
-    Some(chunks)
+#[derive(Default)]
+struct ChunkBuilder {
+    first: i64,
+    count: i32,
+    records: Vec<u8>,
 }
 
-fn insert_chunks(session: &RebuildSession, chunks: &[Chunk]) -> Result<(), String> {
-    let mut next = 0;
-    for chunk in chunks {
+impl ChunkBuilder {
+    fn push(&mut self, record: &[u8], limit: i64) -> Option<Chunk> {
+        let next = self.first + i64::from(self.count);
+        let complete = if self.count > 0
+            && (next % limit == 0 || self.records.len() + record.len() + 2 > CHUNK_TARGET)
+        {
+            self.finish()
+        } else {
+            None
+        };
+        self.records.push(if self.count == 0 { b'[' } else { b',' });
+        self.records.extend_from_slice(record);
+        self.count += 1;
+        complete
+    }
+
+    fn finish(&mut self) -> Option<Chunk> {
+        if self.count == 0 {
+            return None;
+        }
+        self.records.push(b']');
+        let chunk = Chunk {
+            first: self.first,
+            count: self.count,
+            digest: Sha256::digest(&self.records).into(),
+            records: std::mem::take(&mut self.records),
+        };
+        self.first += i64::from(self.count);
+        self.count = 0;
+        Some(chunk)
+    }
+}
+
+const INSERT_TARGET: usize = 8 * CHUNK_TARGET;
+const INSERT_ROWS: usize = 1000;
+
+fn write_snapshot(
+    session: &RebuildSession,
+    sort: &mut RecordSort,
+) -> Result<Option<Vec<u8>>, String> {
+    if session.storage_version == 1 {
+        write_legacy(session, sort)?;
+        return Ok(None);
+    }
+    let count = page_count(session, 0)?;
+    let mut first_page = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let mut next = 0i64;
+    let mut builder = ChunkBuilder::default();
+    loop {
+        let chunk = match sort.next()? {
+            Some(row) => match builder.push(row.encoded, session.page_limit) {
+                Some(chunk) => chunk,
+                None => continue,
+            },
+            None => match builder.finish() {
+                Some(chunk) => chunk,
+                None => break,
+            },
+        };
         if chunk.first != next
             || chunk.count <= 0
             || i64::from(chunk.count) > session.page_limit - next % session.page_limit
+            || chunk.records.len() > MAX_CHUNK_BYTES
         {
             return Err("invalid rebuild chunk span".into());
         }
-        next += i64::from(chunk.count);
+        next = next
+            .checked_add(i64::from(chunk.count))
+            .ok_or("rebuild row ordinal exceeds int64")?;
+        let size = chunk.records.len() + 64;
+        if !batch.is_empty() && (batch.len() == INSERT_ROWS || bytes + size > INSERT_TARGET) {
+            insert_chunks(session, &batch)?;
+            first_page.extend(batch.drain(..).take_while(|c| c.first < count as i64));
+            bytes = 0;
+        }
+        batch.push(chunk);
+        bytes += size;
     }
     if next != session.staged_row_count {
         return Err("incomplete rebuild snapshot".into());
     }
-    for batch in
-        crate::spi_helpers::sized_batches(chunks, 1000, |chunk| Ok(chunk.records.len() + 64))?
-    {
-        Spi::connect_mut(|client| -> Result<(), String> {
-            let arrays = column_arrays!(
-                batch,
-                |chunk| starts = chunk.first,
-                counts = chunk.count,
-                payloads = chunk.records.as_slice(),
-                hashes = chunk.digest.as_slice(),
-            )?;
-            let mut args = vec![session.session_id.as_str().into()];
-            args.extend(arrays);
-            let inserted = client
-                .update(
-                    "INSERT INTO synchro.sync_rebuild_chunks
-                    (session_id, first_ordinal, row_count, format, records, content_sha256)
-                 SELECT $1::uuid, first_ordinal, row_count, 1, records, digest
-                 FROM unnest($2::bigint[], $3::integer[], $4::bytea[], $5::bytea[])
-                    AS data(first_ordinal, row_count, records, digest)
-                 RETURNING first_ordinal",
-                    None,
-                    &args,
-                )
-                .map_err(|e| format!("inserting rebuild chunks: {e}"))?;
-            if inserted.len() != batch.len() {
-                return Err("rebuild chunk insert count differs".into());
-            }
-            Ok(())
-        })?;
+    if !batch.is_empty() {
+        insert_chunks(session, &batch)?;
+        first_page.extend(batch.into_iter().take_while(|c| c.first < count as i64));
     }
-    Ok(())
+    join_chunks(first_page.into_iter(), 0, count).map(Some)
+}
+
+fn insert_chunks(session: &RebuildSession, batch: &[Chunk]) -> Result<(), String> {
+    Spi::connect_mut(|client| -> Result<(), String> {
+        // Bind each payload once. Array construction and unnest would copy
+        // the whole batch and can spill a second time at low work_mem.
+        let mut sql = String::from(
+            "INSERT INTO synchro.sync_rebuild_chunks
+             (session_id, first_ordinal, row_count, format, records, content_sha256) VALUES ",
+        );
+        let mut args = vec![session.session_id.as_str().into()];
+        for chunk in batch {
+            if args.len() > 1 {
+                sql.push(',');
+            }
+            let first = args.len() + 1;
+            sql.push_str(&format!(
+                "($1::uuid, ${first}, ${}, 1, ${}, ${})",
+                first + 1,
+                first + 2,
+                first + 3
+            ));
+            args.push(chunk.first.into());
+            args.push(chunk.count.into());
+            args.push(chunk.records.as_slice().into());
+            args.push(chunk.digest.as_slice().into());
+        }
+        sql.push_str(" RETURNING first_ordinal");
+        let inserted = client
+            .update(&sql, None, &args)
+            .map_err(|e| format!("inserting rebuild chunks: {e}"))?;
+        if inserted.len() != batch.len() {
+            return Err("rebuild chunk insert count differs".into());
+        }
+        Ok(())
+    })
 }
 
 fn join_chunks(
@@ -1417,17 +1416,49 @@ fn replay_chunk_page(
     Ok(Some(bytes))
 }
 
-const REBUILD_STAGE_INSERT_CHUNK_SIZE: usize = 1000;
+fn write_legacy(session: &RebuildSession, sort: &mut RecordSort) -> Result<(), String> {
+    let mut base = 0i64;
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = sort.next()? {
+        let size = row.encoded.len() + row.identity.len() + 128;
+        if !batch.is_empty() && (batch.len() == INSERT_ROWS || bytes + size > INSERT_TARGET) {
+            insert_staged_records(session, base, &batch)?;
+            base = base
+                .checked_add(batch.len() as i64)
+                .ok_or("rebuild row ordinal exceeds int64")?;
+            batch.clear();
+            bytes = 0;
+        }
+        batch.push(StagedRecord {
+            table: std::str::from_utf8(row.table)
+                .map_err(|_| "invalid rebuild table")?
+                .to_owned(),
+            row_identity: row.identity.to_vec(),
+            checksum: ChecksumObject::new(Sha256Digest::from_bytes(
+                row.digest
+                    .try_into()
+                    .map_err(|_| "invalid rebuild digest")?,
+            )),
+            encoded: row.encoded.to_vec(),
+        });
+        bytes += size;
+    }
+    if session.staged_row_count - base != batch.len() as i64 {
+        return Err("rebuild staged snapshot is incomplete".to_string());
+    }
+    if !batch.is_empty() {
+        insert_staged_records(session, base, &batch)?;
+    }
+    Ok(())
+}
 
 fn insert_staged_records(
-    client: &mut SpiClient<'_>,
     session: &RebuildSession,
-    records: &[StagedRecord],
+    base: i64,
+    chunk: &[StagedRecord],
 ) -> Result<(), String> {
-    let mut base = 0i64;
-    for chunk in sized_batches(records, REBUILD_STAGE_INSERT_CHUNK_SIZE, |staged| {
-        Ok(staged.encoded.len() + staged.row_identity.len() + 128)
-    })? {
+    Spi::connect_mut(|client| -> Result<(), String> {
         // Only snapshots containing an oversized record need legacy JSONB columns.
         let decoded = chunk
             .iter()
@@ -1469,14 +1500,8 @@ fn insert_staged_records(
         if inserted.len() != chunk.len() {
             return Err("rebuild staging count differs".to_string());
         }
-        base = base
-            .checked_add(i64::try_from(chunk.len()).map_err(|_| "invalid chunk length")?)
-            .ok_or("rebuild row ordinal exceeds int64")?;
-    }
-    if base != session.staged_row_count {
-        return Err("rebuild staged snapshot is incomplete".to_string());
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn load_stored_page(
@@ -1814,7 +1839,13 @@ mod tests {
             .collect();
         for limit in [1, 2, 3, 1000] {
             let mut next = 0;
-            for chunk in pack_chunks(&staged, limit).unwrap() {
+            let mut builder = ChunkBuilder::default();
+            let mut chunks: Vec<_> = staged
+                .iter()
+                .filter_map(|row| builder.push(&row.encoded, limit as i64))
+                .collect();
+            chunks.extend(builder.finish());
+            for chunk in chunks {
                 let end = next + chunk.count as usize;
                 assert_eq!(chunk.first, next as i64);
                 assert_eq!(next / limit, (end - 1) / limit);

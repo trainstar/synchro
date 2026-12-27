@@ -440,6 +440,13 @@ final class SchemaManager: @unchecked Sendable {
         )
         try validatePhysicalSchema(db, tables: targetTables)
         try SynchroMeta.markSchemaMigrationApplied(db)
+        // A prepared journal proves the source connect succeeded. Retire
+        // its retry with the new binding, preserving first registration replay.
+        if try SynchroMeta.getInt64(db, key: .clientGeneration) > 0,
+           let request = try SynchroMeta.getOutstandingConnectAttempt(db) {
+            try SynchroMeta.clearMatchingBackoffRecord(db, resumeState: .connecting, workIdentity: request)
+            try SynchroMeta.clearMatchingOutstandingConnectAttempt(db, requestJSON: request)
+        }
         return SchemaMigrationJournal(
             source: journal.source,
             targetManifest: journal.targetManifest,

@@ -56,6 +56,7 @@ private const val LEGACY_REJECTION_SQL = """
 class SynchroModuleTransactionTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val databaseName = "synchro_bridge_${UUID.randomUUID()}.db"
+    private val clientID = UUID.randomUUID().toString()
     private val gates = ArrayDeque<AutoCloseable>()
     private lateinit var module: SynchroModule
 
@@ -340,7 +341,7 @@ class SynchroModuleTransactionTest {
         val config = JavaOnlyMap.of(
             "dbPath", databaseName,
             "serverURL", "https://synchro.invalid",
-            "clientID", UUID.randomUUID().toString(),
+            "clientID", clientID,
             "platform", "android",
             "appVersion", "1.0.0",
             "requireNewDatabase", false,

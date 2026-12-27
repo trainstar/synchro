@@ -2,9 +2,8 @@ use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use synchro_core::change::ChangeOperation;
 use synchro_core::checksum::{
-    normalize_and_digest_row, row_identity, row_identity_from_value, CanonicalField,
-    CanonicalTable, ChecksumObject, FieldSpec, PortableType, SchemaHash, ScopeDigestEntry,
-    Sha256Digest,
+    row_identity, row_identity_from_value, CanonicalField, CanonicalTable, ChecksumObject,
+    FieldSpec, PortableType, RowDigestScratch, SchemaHash, ScopeDigestEntry, Sha256Digest,
 };
 use synchro_core::contract::{
     ChangeRecord, Operation, ProtocolErrorCode, PullRequest, PullResponse,
@@ -872,20 +871,31 @@ impl<'a> PreparedTable<'a> {
 
     pub(crate) fn canonicalize(
         &self,
-        mut data: serde_json::Value,
+        data: serde_json::Value,
         record_id: &str,
         version: &str,
     ) -> Result<CanonicalizedRow, String> {
+        self.canonicalize_with_scratch(data, record_id, version, &mut RowDigestScratch::default())
+    }
+
+    pub(crate) fn canonicalize_with_scratch(
+        &self,
+        mut data: serde_json::Value,
+        record_id: &str,
+        version: &str,
+        scratch: &mut RowDigestScratch,
+    ) -> Result<CanonicalizedRow, String> {
         map_synced_fields(self.registration, &mut data)?;
         let primary_key = row_primary_key_json(self.registration, record_id)?;
-        let (identity, digest) = normalize_and_digest_row(
-            self.schema_hash,
-            &self.table,
-            &primary_key,
-            &mut data,
-            version,
-        )
-        .map_err(|error| format!("computing row digest: {error}"))?;
+        let (identity, digest) = scratch
+            .normalize_and_digest_row(
+                self.schema_hash,
+                &self.table,
+                &primary_key,
+                &mut data,
+                version,
+            )
+            .map_err(|error| format!("computing row digest: {error}"))?;
         Ok(CanonicalizedRow {
             data,
             primary_key,
@@ -1912,7 +1922,7 @@ fn compute_bucket_checksums_snapshot(
                             })?;
                         }
                     }
-                    Ok(())
+                    Ok(DIGEST_CURSOR_FETCH_SIZE)
                 },
             )
             .map_err(|_| "loading indexed scope edges failed".to_string())??;

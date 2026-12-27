@@ -1,6 +1,7 @@
 package kotlin
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -526,7 +527,10 @@ func TestPlatformRecordsProxiedRebuildContinuationFingerprint(t *testing.T) {
 			t.Errorf("proxied rebuild request body = %q, %v", body, err)
 		}
 		response.Header().Set("Content-Type", "application/json")
-		_, _ = response.Write([]byte(`{"cursor":"continuation-a","has_more":true}`))
+		response.Header().Set("Content-Encoding", "gzip")
+		compressed := gzip.NewWriter(response)
+		defer compressed.Close()
+		_, _ = compressed.Write([]byte(`{"cursor":"continuation-a","has_more":true}`))
 	}))
 	defer upstream.Close()
 	platform, err := NewPlatform(Config{

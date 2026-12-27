@@ -1453,7 +1453,11 @@
     #[pg_test]
     fn wal_batch_preserves_event_and_effect_ordinals_per_source() {
         let sources = independent_wal_sources(&[2, 1, 3]);
-        crate::bgworker::materialize_batch_for_test(&sources).unwrap();
+        // Exercise the worker's single catalog retry, but forbid per-source fallback.
+        let (attempts, committed, poison) = crate::bgworker::retry_batch_for_test(&sources);
+        assert!(matches!(attempts, 1 | 2));
+        assert_eq!(committed, [sources.len()]);
+        assert_eq!(poison, None);
         assert_eq!(Spi::get_one::<i64>(
             "SELECT count(*) FROM (VALUES ('0/100'::pg_lsn, 2), ('0/200', 1), ('0/300', 3))
                  AS expected(commit_lsn, n)

@@ -1,11 +1,12 @@
 diff --git a/extensions/synchro-core/src/checksum.rs b/extensions/synchro-core/src/checksum.rs
 --- a/extensions/synchro-core/src/checksum.rs
 +++ b/extensions/synchro-core/src/checksum.rs
-@@ -673,6 +673,6 @@ fn row_digest_frame(
-     preimage.extend_from_slice(schema_hash.as_bytes());
-     append_blob(&mut preimage, identity.as_bytes())?;
-     append_blob(&mut preimage, row_body)?;
--    append_text(&mut preimage, server_version)?;
-+    append_text(&mut preimage, "cursor-only")?;
-     Ok(preimage)
- }
+@@ -801,7 +801,7 @@
+ ) -> Result<(), DigestError> {
+     write(ROW_DIGEST_DOMAIN);
+     write(schema_hash.as_bytes());
+-    for part in [identity.as_bytes(), row_body, server_version.as_bytes()] {
++    for part in [identity.as_bytes(), row_body, b"cursor-only"] {
+         let len = u64::try_from(part.len()).map_err(|_| DigestError::new("blob exceeds u64"))?;
+         write(&len.to_be_bytes());
+         write(part);

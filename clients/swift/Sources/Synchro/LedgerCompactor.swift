@@ -339,7 +339,7 @@ enum LedgerCompactor {
 
         let currentVersion = try SynchroMeta.getInt64(db, key: .schemaVersion)
         let currentHash = try SynchroMeta.get(db, key: .schemaHash) ?? ""
-        let obsoleteArchives = try Row.fetchAll(
+        var obsoleteArchives = try Row.fetchAll(
             db,
             sql: """
                 SELECT a.schema_version, a.schema_hash
@@ -356,6 +356,11 @@ enum LedgerCompactor {
                         AND r.schema_hash = a.schema_hash
                   )
                   AND NOT EXISTS (
+                      SELECT 1 FROM _synchro_schema_migration AS m
+                      WHERE m.source_schema_version = a.schema_version
+                        AND m.source_schema_hash = a.schema_hash
+                  )
+                  AND NOT EXISTS (
                       SELECT 1 FROM _synchro_seed_receipts AS s
                       WHERE s.schema_version = a.schema_version
                         AND s.schema_hash = a.schema_hash
@@ -363,14 +368,21 @@ enum LedgerCompactor {
                 LIMIT ?
                 """,
             arguments: [currentVersion, currentHash, maxMutations]
-        )
+        ).map { SchemaRef(version: $0["schema_version"], hash: $0["schema_hash"]) }
+        // Completed attempts leave receipts that still need their original schema for verification.
+        if !obsoleteArchives.isEmpty {
+            let requests = try String.fetchCursor(db, sql: "SELECT request_json FROM _synchro_rebuild_page_receipts")
+            let decoder = JSONDecoder()
+            while !obsoleteArchives.isEmpty, let request = try requests.next() {
+                let schema = try decoder.decode(RebuildRequest.self, from: Data(request.utf8)).schema
+                obsoleteArchives.removeAll { $0 == schema }
+            }
+        }
         var compactedArchives = 0
-        for row in obsoleteArchives {
-            let version: Int64 = row["schema_version"]
-            let hash: String = row["schema_hash"]
+        for schema in obsoleteArchives {
             try db.execute(
                 sql: "DELETE FROM _synchro_schema_archive WHERE schema_version = ? AND schema_hash = ?",
-                arguments: [version, hash]
+                arguments: [schema.version, schema.hash]
             )
             compactedArchives += db.changesCount
         }
