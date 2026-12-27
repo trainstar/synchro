@@ -752,14 +752,16 @@ func TestRealIssue49PortableSeedScopeContinuationAndTokenBindings(t *testing.T) 
 	if len(scopes) > 0 {
 		scope, scopeOK = scopes[0].(map[string]any)
 	}
-	t.Run("assertion", func(t *testing.T) {
+	if !t.Run("assertion", func(t *testing.T) {
 		if !ok || len(scopes) != 1 {
 			t.Fatalf("seed exported a nonportable scope: %#v", scopes)
 		}
 		if !scopeOK || scope["id"] != "cf:global" {
 			t.Fatalf("seed exported a nonportable scope: %#v", scopes)
 		}
-	})
+	}) {
+		return
+	}
 	pageToken, pageTokenOK := scope["page_token"].(string)
 	receipt, receiptOK := scope["continuation"].(string)
 	if !pageTokenOK || pageToken == "" || !receiptOK || receipt == "" {

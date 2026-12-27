@@ -857,7 +857,7 @@
         .expect("run bounded membership backfill")
         .expect("bounded membership backfill response");
 
-        assert_eq!(query.matches("jsonb_to_recordset").count(), 1);
+        assert_eq!(query.matches("pg_catalog.unnest($1::text[])").count(), 1);
         assert_eq!(query.matches("CROSS JOIN LATERAL").count(), 1);
         assert_eq!(query_count, 1);
         assert_eq!(memberships.len(), 2);
@@ -1312,6 +1312,65 @@
         Spi::run("ALTER TABLE test_orders DISABLE TRIGGER USER").unwrap();
         assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (1, vec![], Some(0x100)));
         assert_eq!(Spi::get_one::<i64>("SELECT count(*) FROM synchro.sync_wal_transactions").unwrap(), Some(0));
+    }
+
+    #[pg_test]
+    fn wal_late_coverage_mismatch_rolls_back_every_page() {
+        let sources = independent_wal_sources(&[501]);
+        Spi::run(
+            "CREATE FUNCTION pg_temp.redirect_coverage() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 NEW.event_ordinal := NEW.event_ordinal + 1;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER redirect_coverage BEFORE UPDATE OF coverage ON synchro.sync_write_fences
+             FOR EACH ROW WHEN (NEW.event_ordinal = 500) EXECUTE FUNCTION pg_temp.redirect_coverage()"
+        ).unwrap();
+        assert_eq!(crate::bgworker::retry_batch_for_test(&sources), (0, vec![], Some(0x100)));
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT processed_end_lsn = '0/1' AND acknowledged_end_lsn IS NULL
+                 AND NOT EXISTS (SELECT FROM synchro.sync_wal_transactions)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_wal_events)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_changelog)
+                 AND NOT EXISTS (SELECT FROM synchro.sync_write_fences WHERE coverage <> 'pending')
+             FROM synchro.sync_wal_progress"
+        ).unwrap(), Some(true));
+    }
+
+    #[pg_test]
+    fn wal_membership_observes_only_committed_source_prefixes() {
+        Spi::run(
+            "CREATE TABLE test_orders (
+                 id UUID PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL,
+                 updated_at TIMESTAMPTZ DEFAULT now(), deleted_at TIMESTAMPTZ
+             );
+             SELECT synchro.synchro_prepare_projection_view(
+                 'public.test_orders', 'test_orders', ARRAY['user_id']
+             );
+             SELECT tests.register_test_table(
+                'test_orders',
+                $$SELECT 'first' FROM synchro_projection.test_orders current_row
+                  WHERE current_row.record_id = p_key::text
+                    AND NOT EXISTS (SELECT FROM synchro_projection.test_orders sibling
+                                    WHERE sibling.record_id <> current_row.record_id)$$,
+                'single_scope'
+             )"
+        ).unwrap();
+        activate_pending_registry_for_test();
+        bind_test_wal_progress();
+        let registration = Spi::connect(crate::registry::load_registry_from_client)
+            .unwrap().into_iter().find(|r| r.table_name == "test_orders").unwrap();
+        // Commit the lexically greater key first. Only it sees an empty sibling set.
+        let sources = [
+            wal_counting_transaction(&registration, 0x100, 2, 1),
+            wal_counting_transaction(&registration, 0x200, 1, 1),
+        ];
+        crate::bgworker::materialize_batch_for_test(&sources).unwrap();
+        assert_eq!(Spi::get_one::<bool>(
+            "SELECT count(*) = 1 AND bool_and(bucket_id = 'first' AND commit_lsn = '0/100'
+                    AND record_id = '31000000-0000-4000-8000-000000000002')
+             FROM synchro.sync_changelog"
+        ).unwrap(), Some(true));
     }
 
     #[pg_test]

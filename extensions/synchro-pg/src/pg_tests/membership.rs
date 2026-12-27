@@ -1136,7 +1136,7 @@ fn membership_function_limits_rows_before_rust_rejection() {
             &crate::materialize::membership_batch_query(&registration)
                 .expect("bounded membership query"),
             None,
-            &[pgrx::JsonB(json!([{"record_id": "1"}])).into()],
+            &[vec!["1"].into()],
         )?;
         Ok::<_, pgrx::spi::Error>(rows.into_iter().count())
     })
@@ -1255,6 +1255,28 @@ fn resolve_membership_as_worker(
         ))
     })
     .expect("resolve registered membership owner fixture")
+}
+
+#[pg_test]
+fn membership_batch_checks_raw_scopes_before_deduplication() {
+    let mut fixture = registered_membership_fixture(
+        "SELECT CASE p_key WHEN 1 THEN '' WHEN 2 THEN NULL WHEN 3 THEN chr(9) ELSE 'scope' END
+         FROM pg_catalog.generate_series(1, CASE WHEN p_key = 4 THEN 2 ELSE 1 END)",
+    );
+    let resolve = |fixture: &RegisteredMembershipFixture, keys: &[&str]| {
+        let ids = keys.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        Spi::connect(|client| {
+            crate::materialize::resolve_membership_batch(client, &fixture.registration, &ids)
+        })
+    };
+    assert!(resolve(&fixture, &[]).unwrap().is_empty());
+    for invalid in ["1", "2", "3", "4", "bad", ""] {
+        assert!(resolve(&fixture, &["5", invalid]).is_err());
+    }
+    assert!(resolve(&fixture, &["5", "5"]).is_err());
+    fixture.registration.max_scope_fanout = 2;
+    assert_eq!(resolve(&fixture, &["4"]).unwrap()["4"], ["scope"]);
+    drop_registered_membership_fixture(&fixture);
 }
 
 #[pg_test]

@@ -270,25 +270,6 @@ func TestRealIssue49SecurityRegistryIdentityAndKeys(t *testing.T) {
 		t.Fatalf("create registered key update control: %v", err)
 	}
 	waitForRealWALRecords(t, ctx, harness, "cf_items", recordID, peerID)
-	keyStageIDs := []string{recordID, changedID, peerID, triggerID}
-	beforeKeyUpdate := observeIssue49WALStages(t, ctx, admin, keyStageIDs)
-	keyUpdateErr := harness.Source().ExecContext(ctx, "UPDATE cf_items SET id = $2 WHERE id = $1", recordID, changedID)
-	keyConflictErr := harness.Source().ExecContext(ctx, "UPDATE cf_items SET id = $2 WHERE id = $1", recordID, peerID)
-	if _, err := admin.ExecContext(ctx, `CREATE FUNCTION public.cf_change_item_id() RETURNS trigger LANGUAGE plpgsql AS $$
-	BEGIN
-		NEW.id := '00000000-0000-4000-8a02-000000000003';
-		RETURN NEW;
-	END
-	$$;
-	CREATE TRIGGER zz_change_item_id BEFORE UPDATE ON public.cf_items
-	FOR EACH ROW EXECUTE FUNCTION public.cf_change_item_id()`); err != nil {
-		t.Fatalf("create key-changing BEFORE UPDATE trigger: %v", err)
-	}
-	triggerKeyErr := harness.Source().ExecContext(ctx, "UPDATE cf_items SET value = 'security49-trigger-key' WHERE id = $1", recordID)
-	if _, err := admin.ExecContext(ctx, "DROP TRIGGER zz_change_item_id ON public.cf_items"); err != nil {
-		t.Fatalf("drop key-changing BEFORE UPDATE trigger: %v", err)
-	}
-	afterKeyUpdate := observeIssue49WALStages(t, ctx, admin, keyStageIDs)
 
 	if _, err := admin.ExecContext(ctx, "ALTER TABLE public.cf_items REPLICA IDENTITY FULL"); err != nil {
 		t.Fatalf("inject active replica-identity drift: %v", err)
@@ -333,6 +314,27 @@ func TestRealIssue49SecurityRegistryIdentityAndKeys(t *testing.T) {
 	identityDrift := security49HealthDuringTransaction(t, ctx, admin, []string{
 		"ALTER TABLE public.security49_identity_drift ALTER COLUMN counter ADD GENERATED ALWAYS AS IDENTITY",
 	})
+
+	// A wrongly accepted key change can poison publication. Finish readiness probes first.
+	keyStageIDs := []string{recordID, changedID, peerID, triggerID}
+	beforeKeyUpdate := observeIssue49WALStages(t, ctx, admin, keyStageIDs)
+	keyUpdateErr := harness.Source().ExecContext(ctx, "UPDATE cf_items SET id = $2 WHERE id = $1", recordID, changedID)
+	keyConflictErr := harness.Source().ExecContext(ctx, "UPDATE cf_items SET id = $2 WHERE id = $1", recordID, peerID)
+	if _, err := admin.ExecContext(ctx, `CREATE FUNCTION public.cf_change_item_id() RETURNS trigger LANGUAGE plpgsql AS $$
+	BEGIN
+		NEW.id := '00000000-0000-4000-8a02-000000000003';
+		RETURN NEW;
+	END
+	$$;
+	CREATE TRIGGER zz_change_item_id BEFORE UPDATE ON public.cf_items
+	FOR EACH ROW EXECUTE FUNCTION public.cf_change_item_id()`); err != nil {
+		t.Fatalf("create key-changing BEFORE UPDATE trigger: %v", err)
+	}
+	triggerKeyErr := harness.Source().ExecContext(ctx, "UPDATE cf_items SET value = 'security49-trigger-key' WHERE id = $1", recordID)
+	if _, err := admin.ExecContext(ctx, "DROP TRIGGER zz_change_item_id ON public.cf_items"); err != nil {
+		t.Fatalf("drop key-changing BEFORE UPDATE trigger: %v", err)
+	}
+	afterKeyUpdate := observeIssue49WALStages(t, ctx, admin, keyStageIDs)
 
 	if _, err := admin.ExecContext(ctx, `
 		ALTER TABLE public.cf_items RENAME TO cf_items_registered_oid;

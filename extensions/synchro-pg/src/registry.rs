@@ -177,6 +177,8 @@ struct PrimaryKey {
 #[derive(Debug, Clone)]
 struct CatalogRelation {
     physical: PhysicalRelation,
+    privileges_valid: bool,
+    rls_valid: bool,
     owner_oid: u32,
 }
 
@@ -262,8 +264,6 @@ struct GenerationCatalog {
     publication: Option<CatalogPublication>,
     publication_relations: std::collections::HashSet<u32>,
     functions: std::collections::HashMap<u32, CatalogFunction>,
-    relation_privileges: std::collections::HashMap<u32, bool>,
-    relation_rls: std::collections::HashMap<u32, bool>,
     synchro_owner_oid: Option<u32>,
     staged_reconfigurations: std::collections::HashMap<String, StagedReconfiguration>,
     membership_limits: (i32, i32),
@@ -4691,25 +4691,44 @@ fn load_catalog_for_registrations(
         .filter(|registration| registration.is_synced())
         .map(|registration| registration.membership_function.oid)
         .collect::<std::collections::HashSet<_>>();
+    let rls_predicate = relation_rls_valid_predicate("relation_policy.oid");
     let relation_rows = client.select(
-        "SELECT relation.oid::bigint AS physical_relation_oid,
+        &format!("SELECT relation_policy.oid::bigint AS physical_relation_oid,
                 namespace.nspname::text AS physical_schema,
-                relation.relname::text AS physical_relation,
-                relation.relreplident::text AS replica_identity,
-                relation.relowner::bigint AS owner_oid
+                relation_policy.relname::text AS physical_relation,
+                relation_policy.relreplident::text AS replica_identity,
+                relation_policy.relowner::bigint AS owner_oid,
+                owner_role.oid::bigint AS synchro_owner_oid,
+                ({rls_predicate}) AS rls_valid,
+                (acl.can_select
+                 AND acl.can_insert = (registry.push_policy = 'enabled')
+                 AND acl.can_update = (registry.push_policy = 'enabled')
+                 AND acl.can_delete = (registry.push_policy = 'enabled' AND NOT registry.has_deleted_at)
+                ) AS privileges_valid
          FROM synchro.sync_registry registry
-         JOIN pg_catalog.pg_class relation
-           ON relation.oid = registry.physical_relation_oid
-         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
-          WHERE registry.registry_generation = $1
-            AND registry.physical_relation_oid = ANY($2::oid[])
-            AND relation.relkind IN ('r', 'p')
+         JOIN pg_catalog.pg_class relation_policy
+           ON relation_policy.oid = registry.physical_relation_oid
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation_policy.relnamespace
+         JOIN pg_catalog.pg_roles owner_role ON owner_role.rolname = 'synchro_owner'
+         CROSS JOIN LATERAL (
+             SELECT bool_or(privilege_type = 'SELECT') AS can_select,
+                    bool_or(privilege_type = 'INSERT') AS can_insert,
+                    bool_or(privilege_type = 'UPDATE') AS can_update,
+                    bool_or(privilege_type = 'DELETE') AS can_delete
+             FROM pg_catalog.aclexplode(COALESCE(relation_policy.relacl,
+                      pg_catalog.acldefault('r', relation_policy.relowner)))
+             WHERE grantee = owner_role.oid
+         ) acl
+         WHERE registry.registry_generation = $1
+           AND registry.physical_relation_oid = ANY($2::oid[])
+           AND relation_policy.relkind IN ('r', 'p')
            AND namespace.nspname !~ '^pg_'
-           AND namespace.nspname <> 'information_schema'",
+           AND namespace.nspname <> 'information_schema'"),
         None,
         &[generation.into(), relation_oids.clone().into()],
     )?;
     let mut relations = std::collections::HashMap::new();
+    let mut synchro_owner_oid = None;
     for row in relation_rows {
         let relation_oid = row
             .get_by_name::<i64, &str>("physical_relation_oid")?
@@ -4731,11 +4750,18 @@ fn load_catalog_for_registrations(
             .get_by_name::<i64, &str>("owner_oid")?
             .map(checked_oid)
             .unwrap_or_else(|| pgrx::error!("catalog relation has no owner"));
+        synchro_owner_oid = row
+            .get_by_name::<i64, _>("synchro_owner_oid")?
+            .map(checked_oid);
         relations.insert(
             relation_oid,
             CatalogRelation {
                 physical,
                 owner_oid,
+                privileges_valid: row
+                    .get_by_name::<bool, _>("privileges_valid")?
+                    .unwrap_or(false),
+                rls_valid: row.get_by_name::<bool, _>("rls_valid")?.unwrap_or(false),
             },
         );
     }
@@ -4816,134 +4842,6 @@ fn load_catalog_for_registrations(
     }
 
     let logical_id_kinds = load_logical_id_kinds_for_registrations(client, registrations)?;
-    let privilege_rows = client.select(
-        "WITH owner_role AS (
-             SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'synchro_owner'
-         ), relation_acl AS (
-             SELECT registry.physical_relation_oid::bigint AS physical_relation_oid,
-                    registry.push_policy = 'enabled' AS requires_write,
-                    registry.push_policy = 'enabled' AND NOT registry.has_deleted_at
-                        AS requires_delete,
-                    relation.relacl, relation.relowner
-             FROM synchro.sync_registry registry
-              JOIN pg_catalog.pg_class relation
-                ON relation.oid = registry.physical_relation_oid
-              WHERE registry.registry_generation = $1
-                AND registry.physical_relation_oid = ANY($2::oid[])
-         )
-         SELECT relation_acl.physical_relation_oid,
-                EXISTS (
-                    SELECT 1
-                    FROM owner_role
-                    WHERE EXISTS (
-                        SELECT 1
-                        FROM pg_catalog.aclexplode(
-                             COALESCE(relation_acl.relacl,
-                                      pg_catalog.acldefault('r', relation_acl.relowner))
-                        ) AS acl(grantor, grantee, privilege_type, is_grantable)
-                        WHERE acl.grantee = owner_role.oid
-                          AND acl.privilege_type = 'SELECT'
-                    )
-                      AND (
-                          NOT relation_acl.requires_write
-                          OR (
-                              EXISTS (
-                                  SELECT 1
-                                  FROM pg_catalog.aclexplode(
-                                       COALESCE(relation_acl.relacl,
-                                                pg_catalog.acldefault('r', relation_acl.relowner))
-                                  ) AS acl(grantor, grantee, privilege_type, is_grantable)
-                                  WHERE acl.grantee = owner_role.oid
-                                    AND acl.privilege_type = 'INSERT'
-                              )
-                              AND EXISTS (
-                                  SELECT 1
-                                  FROM pg_catalog.aclexplode(
-                                       COALESCE(relation_acl.relacl,
-                                                pg_catalog.acldefault('r', relation_acl.relowner))
-                                  ) AS acl(grantor, grantee, privilege_type, is_grantable)
-                                  WHERE acl.grantee = owner_role.oid
-                                    AND acl.privilege_type = 'UPDATE'
-                              )
-                          )
-                      )
-                      AND (
-                          NOT relation_acl.requires_delete
-                          OR EXISTS (
-                              SELECT 1
-                              FROM pg_catalog.aclexplode(
-                                   COALESCE(relation_acl.relacl,
-                                            pg_catalog.acldefault('r', relation_acl.relowner))
-                              ) AS acl(grantor, grantee, privilege_type, is_grantable)
-                              WHERE acl.grantee = owner_role.oid
-                                AND acl.privilege_type = 'DELETE'
-                          )
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM pg_catalog.aclexplode(
-                               COALESCE(relation_acl.relacl,
-                                        pg_catalog.acldefault('r', relation_acl.relowner))
-                          ) AS acl(grantor, grantee, privilege_type, is_grantable)
-                          WHERE acl.grantee = owner_role.oid
-                            AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')
-                            AND (
-                                (acl.privilege_type IN ('INSERT', 'UPDATE')
-                                    AND NOT relation_acl.requires_write)
-                                OR (acl.privilege_type = 'DELETE'
-                                    AND NOT relation_acl.requires_delete)
-                            )
-                      )
-                ) AS valid
-         FROM relation_acl",
-        None,
-        &[generation.into(), relation_oids.clone().into()],
-    )?;
-    let mut relation_privileges = std::collections::HashMap::new();
-    for row in privilege_rows {
-        let relation_oid = row
-            .get_by_name::<i64, &str>("physical_relation_oid")?
-            .map(checked_oid)
-            .unwrap_or_else(|| pgrx::error!("catalog privilege relation has no identity"));
-        let valid = row.get_by_name::<bool, &str>("valid")?.unwrap_or(false);
-        relation_privileges.insert(relation_oid, valid);
-    }
-
-    let rls_predicate = relation_rls_valid_predicate("relation_policy.physical_relation_oid");
-    let rls_query = format!(
-        "WITH owner_role AS (
-             SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'synchro_owner'
-         ), relation_policy AS (
-             SELECT registry.physical_relation_oid AS physical_relation_oid,
-                    relation.relrowsecurity, relation.relowner
-             FROM synchro.sync_registry registry
-              JOIN pg_catalog.pg_class relation
-                ON relation.oid = registry.physical_relation_oid
-              WHERE registry.registry_generation = $1
-                AND registry.physical_relation_oid = ANY($2::oid[])
-         )
-         SELECT relation_policy.physical_relation_oid::bigint AS physical_relation_oid,
-                EXISTS (
-                    SELECT 1
-                    FROM owner_role
-                    WHERE {rls_predicate}
-                ) AS valid
-         FROM relation_policy"
-    );
-    let rls_rows = client.select(
-        &rls_query,
-        None,
-        &[generation.into(), relation_oids.clone().into()],
-    )?;
-    let mut relation_rls = std::collections::HashMap::new();
-    for row in rls_rows {
-        let relation_oid = row
-            .get_by_name::<i64, &str>("physical_relation_oid")?
-            .map(checked_oid)
-            .unwrap_or_else(|| pgrx::error!("catalog RLS relation has no identity"));
-        let valid = row.get_by_name::<bool, &str>("valid")?.unwrap_or(false);
-        relation_rls.insert(relation_oid, valid);
-    }
     let trigger_rows = client.select(
         "SELECT trigger.tgrelid::bigint AS physical_relation_oid,
                 trigger.tgname::text AS trigger_name,
@@ -5008,66 +4906,36 @@ fn load_catalog_for_registrations(
 
     let publication_name = configured_publication_name();
     let publication_rows = client.select(
-        "SELECT pubowner::bigint AS owner_oid, puballtables
-         FROM pg_catalog.pg_publication
-         WHERE pubname = $1",
+        "SELECT publication.pubowner::bigint AS owner_oid, publication.puballtables,
+                member.prrelid::bigint AS physical_relation_oid
+         FROM pg_catalog.pg_publication publication
+         LEFT JOIN pg_catalog.pg_publication_rel member
+           ON member.prpubid = publication.oid
+          AND member.prrelid = ANY($2::oid[])
+          AND member.prattrs IS NULL AND member.prqual IS NULL
+         WHERE publication.pubname = $1",
         None,
-        &[publication_name.as_str().into()],
+        &[publication_name.as_str().into(), relation_oids.into()],
     )?;
-    let publication = match publication_rows.into_iter().next() {
-        Some(row) => Some(CatalogPublication {
-            owner_oid: row
-                .get_by_name::<i64, &str>("owner_oid")?
-                .map(checked_oid)
-                .unwrap_or_else(|| pgrx::error!("catalog publication has no owner")),
-            all_tables: row
-                .get_by_name::<bool, &str>("puballtables")?
-                .unwrap_or(false),
-        }),
-        None => None,
-    };
-    let publication_relation_rows = client.select(
-        "SELECT publication_relation.prrelid::bigint AS physical_relation_oid
-         FROM synchro.sync_registry registry
-         JOIN pg_catalog.pg_publication publication ON publication.pubname = $2
-          JOIN pg_catalog.pg_publication_rel publication_relation
-            ON publication_relation.prpubid = publication.oid
-           AND publication_relation.prrelid = registry.physical_relation_oid
-           AND publication_relation.prattrs IS NULL
-           AND publication_relation.prqual IS NULL
-           WHERE registry.registry_generation = $1
-             AND registry.physical_relation_oid = ANY($3::oid[])",
-        None,
-        &[
-            generation.into(),
-            publication_name.as_str().into(),
-            relation_oids.clone().into(),
-        ],
-    )?;
+    let mut publication = None;
     let mut publication_relations = std::collections::HashSet::new();
-    for row in publication_relation_rows {
-        let relation_oid = row
-            .get_by_name::<i64, &str>("physical_relation_oid")?
-            .map(checked_oid)
-            .unwrap_or_else(|| pgrx::error!("catalog publication relation has no identity"));
-        publication_relations.insert(relation_oid);
+    for row in publication_rows {
+        if publication.is_none() {
+            publication = Some(CatalogPublication {
+                owner_oid: row
+                    .get_by_name::<i64, &str>("owner_oid")?
+                    .map(checked_oid)
+                    .unwrap_or_else(|| pgrx::error!("catalog publication has no owner")),
+                all_tables: row
+                    .get_by_name::<bool, &str>("puballtables")?
+                    .unwrap_or(false),
+            });
+        }
+        if let Some(oid) = row.get_by_name::<i64, _>("physical_relation_oid")? {
+            publication_relations.insert(checked_oid(oid));
+        }
     }
-
     let functions = load_catalog_functions(client, &membership_function_oids)?;
-    let synchro_owner_rows = client.select(
-        "SELECT oid::bigint AS owner_oid FROM pg_catalog.pg_roles WHERE rolname = 'synchro_owner'",
-        None,
-        &[],
-    )?;
-    let synchro_owner_oid = match synchro_owner_rows.into_iter().next() {
-        Some(row) => Some(
-            row.get_by_name::<i64, &str>("owner_oid")?
-                .map(checked_oid)
-                .unwrap_or_else(|| pgrx::error!("catalog synchro owner has no identity")),
-        ),
-        None => None,
-    };
-
     let staged_rows = client.select(
         "SELECT registry.relation_id::text AS relation_id,
                 registry.registry_generation,
@@ -5112,8 +4980,6 @@ fn load_catalog_for_registrations(
         publication,
         publication_relations,
         functions,
-        relation_privileges,
-        relation_rls,
         synchro_owner_oid,
         staged_reconfigurations,
         membership_limits: configured_membership_limits(client)?,
@@ -5941,11 +5807,17 @@ fn validate_generation_identity(
 }
 
 pub(crate) fn active_generation_for_load(client: &SpiClient<'_>) -> Result<i64, spi::Error> {
+    active_stream_and_generation(client).map(|(_, generation)| generation)
+}
+
+pub(crate) fn active_stream_and_generation(
+    client: &SpiClient<'_>,
+) -> Result<(String, i64), spi::Error> {
     let rows = client.select(
-        "SELECT rg.generation AS registry_generation
+        "SELECT rg.generation AS registry_generation, rs.stream_generation::text AS stream_generation
          FROM synchro.sync_registry_generations rg
-         JOIN (SELECT * FROM synchro.sync_runtime_state WHERE singleton LIMIT 1) AS rs
-           ON rs.stream_generation = rg.stream_generation
+         JOIN synchro.sync_runtime_state rs
+           ON rs.singleton AND rs.stream_generation = rg.stream_generation
          WHERE rg.state = 'active'
            AND rg.validated",
         None,
@@ -5960,7 +5832,10 @@ pub(crate) fn active_generation_for_load(client: &SpiClient<'_>) -> Result<i64, 
     if generation <= 0 {
         pgrx::error!("active registry generation is invalid");
     }
-    Ok(generation)
+    let stream = row
+        .get_by_name::<String, _>("stream_generation")?
+        .unwrap_or_else(|| pgrx::error!("stream generation is unavailable"));
+    Ok((stream, generation))
 }
 
 fn same_registration_content(left: &TableRegistration, right: &TableRegistration) -> bool {
@@ -6245,7 +6120,11 @@ fn validate_relation_privileges_from_catalog(
     relation_oid: u32,
     catalog: &GenerationCatalog,
 ) -> Result<(), spi::Error> {
-    if catalog.relation_privileges.get(&relation_oid) != Some(&true) {
+    if !catalog
+        .relations
+        .get(&relation_oid)
+        .is_some_and(|relation| relation.privileges_valid)
+    {
         pgrx::error!("synchro_owner direct relation privileges do not match the push policy");
     }
     Ok(())
@@ -6255,7 +6134,11 @@ fn validate_relation_rls_from_catalog(
     relation_oid: u32,
     catalog: &GenerationCatalog,
 ) -> Result<(), spi::Error> {
-    if catalog.relation_rls.get(&relation_oid) != Some(&true) {
+    if !catalog
+        .relations
+        .get(&relation_oid)
+        .is_some_and(|relation| relation.rls_valid)
+    {
         pgrx::error!("registered relation row-level security policy is invalid");
     }
     Ok(())

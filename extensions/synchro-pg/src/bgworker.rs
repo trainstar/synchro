@@ -81,13 +81,6 @@ struct RegistryActivation {
     action: String,
 }
 
-struct FenceValidation {
-    fence: FenceMessage,
-    source_xid: i64,
-    event_ordinal: i64,
-    dml_ordinal: i64,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FenceMessage {
@@ -114,10 +107,8 @@ struct ApplicableEvent<'a> {
     operation: ChangeOperation,
     operation_name: &'static str,
     record_id: String,
-    old_capture_key: Option<serde_json::Value>,
-    new_capture_key: Option<serde_json::Value>,
-    row_version: String,
-    fence_id: String,
+    fence: &'a FenceMessage,
+    source_xid: i64,
 }
 
 #[derive(Clone)]
@@ -350,7 +341,9 @@ impl CandidateRow for SpiHeapTupleData<'_> {
 
 #[derive(Clone, Copy)]
 enum FenceTarget<'a> {
-    Active,
+    Active {
+        stream_generation: &'a str,
+    },
     Candidate {
         source_stream_generation: &'a str,
         source_registry_generation: i64,
@@ -2590,19 +2583,26 @@ fn materialize_candidate(
                 return Err("candidate WAL contains a registered truncate".to_string());
             }
             let fences = parse_fence_messages(transaction).map_err(candidate_failure)?;
-            let applicable = correlate_events(
+            let applicable = correlate_event_rows(
                 client,
                 transaction,
                 &registry,
+                &registration_indexes(&registry),
                 &fences,
+                0..u64::MAX,
+            )
+            .map_err(candidate_failure)?;
+            reconcile_fences(
                 FenceTarget::Candidate {
                     source_stream_generation: &bootstrap.source_stream_generation,
                     source_registry_generation: bootstrap.source_registry_generation,
                     target_registry_generation: bootstrap.identity.registry_generation,
                 },
-                0..u64::MAX,
+                &applicable,
             )
-            .map_err(candidate_failure)?;
+            .map_err(|_| {
+                candidate_failure(failure("fence_correlation_failed", transaction.commit_lsn))
+            })?;
             // A candidate rejects every registry activation, so the message
             // boundary cannot select a generation there.
             let content_hash =
@@ -2645,9 +2645,15 @@ fn materialize_candidate(
                 bootstrap_id: &bootstrap.identity.bootstrap_id,
                 registry_generation: bootstrap.identity.registry_generation,
             };
-            let persisted =
-                persist_events_and_projections(client, target, transaction, &registry, &applicable)
-                    .map_err(candidate_failure)?;
+            let persisted = persist_events_and_projections(
+                client,
+                target,
+                transaction,
+                &registry,
+                &applicable,
+                &dependencies,
+            )
+            .map_err(candidate_failure)?;
             let impacts = collect_membership_impacts(
                 client,
                 target,
@@ -2870,7 +2876,7 @@ fn verify_candidate_events(
                 != Some(event.event.relation.name.as_str())
             || relation_oid != Some(event.event.relation.oid)
             || optional_text(&row, "operation")?.as_deref() != Some(event.operation_name)
-            || optional_text(&row, "fence_id")?.as_deref() != Some(event.fence_id.as_str())
+            || optional_text(&row, "fence_id")?.as_deref() != Some(event.fence.fence_id.as_str())
         {
             return Err("candidate replay event identity differs".to_string());
         }
@@ -3672,20 +3678,23 @@ fn poll_and_process(
                     started.elapsed().as_micros()
                 );
             }
-            record_oldest_unmaterialized_commit(
-                transactions
-                    .get(next)
-                    .map(|tx| tx.commit_timestamp)
-                    .or_else(|| decoder.pending_commit_timestamp()),
-                worker_role_oid,
-            )
-            .map_err(|_| PollFailure::Transient("lag_record"))
+            if let Some(tx) = transactions.get(next) {
+                record_oldest_unmaterialized_commit(Some(tx.commit_timestamp), worker_role_oid)
+                    .map_err(|_| PollFailure::Transient("lag_record"))?;
+            }
+            Ok(())
         },
     )?;
     if let Some((commit_lsn, end_lsn)) = acknowledged_boundary {
         let started = std::time::Instant::now();
-        advance_slot(slot, commit_lsn, end_lsn, worker_role_oid)
-            .map_err(|_| PollFailure::Transient("slot_advance"))?;
+        advance_slot(
+            slot,
+            commit_lsn,
+            end_lsn,
+            worker_role_oid,
+            decoder.pending_commit_timestamp(),
+        )
+        .map_err(|_| PollFailure::Transient("slot_advance"))?;
         wal_debug!(
             "synchro WAL advance elapsed_us={}",
             started.elapsed().as_micros()
@@ -4004,12 +4013,12 @@ fn materialize_transaction(
         let end = groups
             .get(segment)
             .map_or(u64::MAX, |group| group.event_boundary);
-        applicable_segments.push(correlate_events(
+        applicable_segments.push(correlate_event_rows(
             client,
             transaction,
             registry,
+            &registration_indexes(registry),
             &segment_fences[segment],
-            FenceTarget::Active,
             start..end,
         )?);
     }
@@ -4087,6 +4096,7 @@ fn materialize_transaction(
             transaction,
             registry,
             applicable,
+            &segment_dependencies[segment],
         )?;
         // The first touch of a row in the transaction tells whether it existed
         // before the transaction.
@@ -4861,7 +4871,6 @@ fn validate_activation_chain(
 fn parse_fence_messages(transaction: &WalTransaction) -> Result<Vec<FenceMessage>, PoisonFailure> {
     let mut fences = Vec::new();
     let mut ids = HashSet::new();
-    let mut ordinals = HashSet::new();
     for message in transaction
         .messages
         .iter()
@@ -4898,7 +4907,6 @@ fn parse_fence_messages(transaction: &WalTransaction) -> Result<Vec<FenceMessage
         if fence.dml_ordinal != expected_ordinal
             || !shape_valid
             || !ids.insert(fence.fence_id.clone())
-            || !ordinals.insert(fence.dml_ordinal)
         {
             log!("synchro WAL fence source ordering was invalid");
             return Err(failure("fence_correlation_failed", transaction.commit_lsn));
@@ -4968,39 +4976,12 @@ fn partition_fence_relations<'a>(
     Ok(partitions)
 }
 
-fn correlate_events<'a>(
-    client: &SpiClient<'_>,
-    transaction: &'a WalTransaction,
-    registry: &'a [TableRegistration],
-    fences: &[FenceMessage],
-    fence_target: FenceTarget<'_>,
-    event_ordinals: std::ops::Range<u64>,
-) -> Result<Vec<ApplicableEvent<'a>>, PoisonFailure> {
-    let mut fence_validation_rows = Vec::new();
-    let applicable = correlate_event_rows(
-        client,
-        transaction,
-        registry,
-        &registration_indexes(registry),
-        fences,
-        &mut fence_validation_rows,
-        event_ordinals,
-    )?;
-    validate_fence_rows(transaction, fence_target, &fence_validation_rows).map_err(|_| {
-        log!("synchro WAL durable fence correlation failed");
-        failure("fence_correlation_failed", transaction.commit_lsn)
-    })?;
-
-    Ok(applicable)
-}
-
 fn correlate_event_rows<'a>(
     client: &SpiClient<'_>,
     transaction: &'a WalTransaction,
     registry: &'a [TableRegistration],
     relation_indexes: &HashMap<&str, usize>,
-    fences: &[FenceMessage],
-    fence_validation_rows: &mut Vec<FenceValidation>,
+    fences: &'a [FenceMessage],
     event_ordinals: std::ops::Range<u64>,
 ) -> Result<Vec<ApplicableEvent<'a>>, PoisonFailure> {
     let mut applicable = Vec::new();
@@ -5198,15 +5179,6 @@ fn correlate_event_rows<'a>(
             );
             return Err(failure("fence_correlation_failed", transaction.commit_lsn));
         }
-        fence_validation_rows.push(FenceValidation {
-            fence: fence.clone(),
-            source_xid: i64::from(transaction.xid),
-            dml_ordinal: i64::try_from(fence.dml_ordinal)
-                .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?,
-            event_ordinal: i64::try_from(event.event_ordinal)
-                .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?,
-        });
-
         let mut operation = event.operation;
         let mut record_id = if registration.is_synced() {
             new_record_id
@@ -5246,10 +5218,8 @@ fn correlate_event_rows<'a>(
             operation,
             operation_name,
             record_id,
-            old_capture_key,
-            new_capture_key,
-            row_version: fence.row_version.clone(),
-            fence_id: fence.fence_id.clone(),
+            fence,
+            source_xid: i64::from(transaction.xid),
         });
     }
 
@@ -5274,21 +5244,68 @@ fn pair_fences_by_row_identity(
     unpaired.values().all(Vec::is_empty).then_some(pairs)
 }
 
-fn validate_fence_rows(
-    transaction: &WalTransaction,
-    target: FenceTarget<'_>,
-    rows: &[FenceValidation],
-) -> Result<(), String> {
+// The candidate only observes durable evidence. Active coverage belongs to
+// the segment that publishes these events, after its generation is activated.
+fn reconcile_fences(target: FenceTarget<'_>, rows: &[ApplicableEvent<'_>]) -> Result<(), String> {
+    let invalid = || "fence correlation failed".to_string();
     if rows.is_empty() {
         return Ok(());
     }
-    let coverage_predicate = match target {
-        FenceTarget::Active => "fence.coverage = 'pending'",
-        FenceTarget::Candidate { .. } => {
-            "(
+    let mut expected = HashMap::with_capacity(rows.len());
+    let mut coordinates = HashSet::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let coordinate = (row.commit_lsn, row.event.event_ordinal);
+        if !coordinates.insert(coordinate)
+            || expected
+                .insert(
+                    row.fence.fence_id.as_str(),
+                    (index / JSONB_BATCH_SIZE, coordinate),
+                )
+                .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    let identity = "unnest($1::uuid[], $2::bigint[], $3::uuid[], $4::text[], $5::text[],
+                         $6::text[], $7::text[], $8::bigint[], $9::text[], $10::text[],
+                         $11::text[], $12::jsonb[], $13::jsonb[], $14::uuid[], $15::bigint[],
+                         $16::bigint[], $17::pg_lsn[]) AS input(
+                 fence_id, dml_ordinal, relation_id, registration_kind, table_id,
+                 physical_schema, physical_relation, physical_relation_oid, operation,
+                 old_record_id, new_record_id, old_capture_key, new_capture_key,
+                 row_version, event_ordinal, source_xid, commit_lsn
+             )
+         WHERE fence.fence_id = input.fence_id
+          AND fence.dml_ordinal = input.dml_ordinal
+          AND fence.relation_id = input.relation_id::uuid
+          AND fence.registration_kind = input.registration_kind
+          AND fence.table_id::text IS NOT DISTINCT FROM input.table_id
+          AND fence.physical_schema = input.physical_schema
+          AND fence.physical_relation = input.physical_relation
+          AND fence.physical_relation_oid = input.physical_relation_oid::oid
+          AND fence.operation = input.operation
+          AND fence.old_record_id IS NOT DISTINCT FROM input.old_record_id
+          AND fence.new_record_id IS NOT DISTINCT FROM input.new_record_id
+          AND fence.old_capture_key IS NOT DISTINCT FROM input.old_capture_key
+          AND fence.new_capture_key IS NOT DISTINCT FROM input.new_capture_key
+          AND fence.row_version = input.row_version::uuid
+          AND (fence.transaction_xid::text::numeric % 4294967296) = input.source_xid";
+    let query = match target {
+        FenceTarget::Active { .. } => format!(
+            "UPDATE synchro.sync_write_fences fence
+             SET coverage = 'materialized', stream_generation = $18,
+                 commit_lsn = input.commit_lsn, event_ordinal = input.event_ordinal,
+                 materialized_at = now()
+             FROM {identity} AND fence.coverage = 'pending'
+             RETURNING fence.fence_id::text, fence.commit_lsn::text, fence.event_ordinal,
+                       fence.stream_generation = $18 AND fence.coverage = 'materialized' AS covered"
+        ),
+        FenceTarget::Candidate { .. } => format!(
+            "SELECT count(*) AS count FROM synchro.sync_write_fences fence,
+             {identity} AND (
                     (fence.coverage = 'materialized'
-                     AND fence.stream_generation = $17
-                     AND fence.commit_lsn = $18::pg_lsn
+                     AND fence.stream_generation = $18
+                     AND fence.commit_lsn = input.commit_lsn
                      AND fence.event_ordinal = input.event_ordinal)
                     OR
                     (fence.coverage = 'pending'
@@ -5303,51 +5320,14 @@ fn validate_fence_rows(
                             AND source_registry.relation_id = fence.relation_id
                      ))
                   )"
-        }
+        ),
     };
-    let query = format!(
-        "WITH input AS (
-             SELECT fence_id, dml_ordinal, relation_id, registration_kind, table_id,
-                    physical_schema, physical_relation, physical_relation_oid, operation,
-                    old_record_id, new_record_id, old_capture_key, new_capture_key,
-                    row_version, event_ordinal, source_xid
-             FROM unnest($1::uuid[], $2::bigint[], $3::uuid[], $4::text[], $5::text[],
-                         $6::text[], $7::text[], $8::bigint[], $9::text[], $10::text[],
-                         $11::text[], $12::jsonb[], $13::jsonb[], $14::uuid[], $15::bigint[],
-                         $16::bigint[]) AS input(
-                 fence_id, dml_ordinal, relation_id, registration_kind, table_id,
-                 physical_schema, physical_relation, physical_relation_oid, operation,
-                 old_record_id, new_record_id, old_capture_key, new_capture_key,
-                 row_version, event_ordinal, source_xid
-             )
-         )
-         SELECT count(*)::bigint AS count
-         FROM input
-         JOIN synchro.sync_write_fences fence
-           ON fence.fence_id = input.fence_id::uuid
-          AND fence.dml_ordinal = input.dml_ordinal
-          AND fence.relation_id = input.relation_id::uuid
-          AND fence.registration_kind = input.registration_kind
-          AND fence.table_id::text IS NOT DISTINCT FROM input.table_id
-          AND fence.physical_schema = input.physical_schema
-          AND fence.physical_relation = input.physical_relation
-          AND fence.physical_relation_oid = input.physical_relation_oid::oid
-          AND fence.operation = input.operation
-          AND fence.old_record_id IS NOT DISTINCT FROM input.old_record_id
-          AND fence.new_record_id IS NOT DISTINCT FROM input.new_record_id
-          AND fence.old_capture_key IS NOT DISTINCT FROM input.old_capture_key
-          AND fence.new_capture_key IS NOT DISTINCT FROM input.new_capture_key
-          AND fence.row_version = input.row_version::uuid
-          AND (fence.transaction_xid::text::numeric % 4294967296) = input.source_xid
-          AND {coverage_predicate}"
-    );
-    let commit_lsn = format_lsn(transaction.commit_lsn);
-    for batch in rows.chunks(JSONB_BATCH_SIZE) {
-        Spi::connect(|client| {
+    for (chunk, batch) in rows.chunks(JSONB_BATCH_SIZE).enumerate() {
+        Spi::connect_mut(|client| {
             let arrays = column_arrays!(
                 batch,
                 |v| fences = v.fence.fence_id.as_str(),
-                dml = v.dml_ordinal,
+                dml = i64::try_from(v.fence.dml_ordinal).map_err(|_| invalid())?,
                 relations = v.fence.relation_id.as_str(),
                 kinds = v.fence.registration_kind.as_str(),
                 tables = v.fence.table_id.as_deref(),
@@ -5360,34 +5340,60 @@ fn validate_fence_rows(
                 old_keys = v.fence.old_capture_key.clone().map(pgrx::JsonB),
                 new_keys = v.fence.new_capture_key.clone().map(pgrx::JsonB),
                 versions = v.fence.row_version.as_str(),
-                events = v.event_ordinal,
+                events = i64::try_from(v.event.event_ordinal).map_err(|_| invalid())?,
                 xids = v.source_xid,
+                commits = format_lsn(v.commit_lsn),
             )?;
             let mut values = Vec::from(arrays);
-            if let FenceTarget::Candidate {
-                source_stream_generation,
-                source_registry_generation,
-                target_registry_generation,
-            } = target
-            {
-                values.extend([
-                    source_stream_generation.into(),
-                    commit_lsn.as_str().into(),
-                    source_registry_generation.into(),
-                    target_registry_generation.into(),
-                ]);
-            }
-            let count = client
-                .select(&query, None, &values)
-                .map_err(|_| "loading fence failed".to_string())?
-                .first()
-                .get_by_name::<i64, &str>("count")
-                .map_err(|_| "loading fence failed".to_string())?
-                .unwrap_or(0);
-            if count
-                != i64::try_from(batch.len()).map_err(|_| "fence batch is invalid".to_string())?
-            {
-                return Err("fence correlation failed".to_string());
+            match target {
+                FenceTarget::Candidate {
+                    source_stream_generation,
+                    source_registry_generation,
+                    target_registry_generation,
+                } => {
+                    values.extend([
+                        source_stream_generation.into(),
+                        source_registry_generation.into(),
+                        target_registry_generation.into(),
+                    ]);
+                    let count = client
+                        .select(&query, None, &values)
+                        .map_err(|_| invalid())?
+                        .first()
+                        .get_by_name::<i64, _>("count")
+                        .map_err(|_| invalid())?;
+                    if count != Some(batch.len() as i64) {
+                        return Err(invalid());
+                    }
+                }
+                FenceTarget::Active { stream_generation } => {
+                    values.push(stream_generation.into());
+                    let covered = client
+                        .update(&query, None, &values)
+                        .map_err(|_| invalid())?;
+                    if covered.len() != batch.len() {
+                        return Err(invalid());
+                    }
+                    for row in covered {
+                        let id = crate::spi_helpers::required_text(&row, "fence_id", "returned ")?;
+                        let commit =
+                            crate::spi_helpers::required_text(&row, "commit_lsn", "returned ")?;
+                        let commit = parse_lsn(&commit).ok_or_else(invalid)?;
+                        let ordinal = row
+                            .get_by_name::<i64, _>("event_ordinal")
+                            .map_err(|_| invalid())?
+                            .and_then(|n| u64::try_from(n).ok())
+                            .ok_or_else(invalid)?;
+                        if row
+                            .get_by_name::<bool, _>("covered")
+                            .map_err(|_| invalid())?
+                            != Some(true)
+                            || expected.remove(id.as_str()) != Some((chunk, (commit, ordinal)))
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
             }
             Ok(())
         })?;
@@ -5958,7 +5964,7 @@ fn convert_synced_after_batches(
                     .get(pending_item.event_index)
                     .ok_or_else(|| "canonical captured row event is unavailable".to_string())?;
                 let canonical =
-                    prepared.canonicalize(row_data, &event.record_id, &event.row_version)?;
+                    prepared.canonicalize(row_data, &event.record_id, &event.fence.row_version)?;
                 let row_data = canonical.data;
                 let deleted = if registration.has_deleted_at {
                     captured_row_deleted(
@@ -5977,7 +5983,7 @@ fn convert_synced_after_batches(
                 result[index] = Some(SyncedImage::new(CapturedRow {
                     identity: Some(canonical.identity),
                     row_data: Rc::new(row_data),
-                    row_version: event.row_version.clone(),
+                    row_version: event.fence.row_version.clone(),
                     digest: canonical.digest,
                     deleted,
                     registry_generation: registration.registry_generation,
@@ -6566,8 +6572,8 @@ fn write_candidate_row_version_batches(
             batch,
             |e| relations = e.registration.relation_id.as_str(),
             records = e.record_id.as_str(),
-            versions = e.row_version.as_str(),
-            fences = e.fence_id.as_str(),
+            versions = e.fence.row_version.as_str(),
+            fences = e.fence.fence_id.as_str(),
             deleted = e.operation == ChangeOperation::Delete,
         )
         .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
@@ -6609,12 +6615,16 @@ fn persist_event_rows(
     transaction: &WalTransaction,
     events: &[ApplicableEvent<'_>],
 ) -> Result<(), PoisonFailure> {
+    if let ProjectionTarget::Active { stream_generation } = target {
+        reconcile_fences(FenceTarget::Active { stream_generation }, events)
+            .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?;
+    }
     for batch in events.chunks(JSONB_BATCH_SIZE) {
         Spi::connect_mut(|client| {
             let invalid = || failure("validation_failed", transaction.commit_lsn);
             let arrays = column_arrays!(
                 batch,
-                |e| fences = e.fence_id.as_str(),
+                |e| fences = e.fence.fence_id.as_str(),
                 ordinals = i64::try_from(e.event.event_ordinal).map_err(|_| invalid())?,
                 commits = format_lsn(e.commit_lsn),
                 relations = e.registration.relation_id.as_str(),
@@ -6670,28 +6680,6 @@ fn persist_event_rows(
             if inserted.len() != batch.len() {
                 return Err(failure("materialization_failed", transaction.commit_lsn));
             }
-            if let ProjectionTarget::Active { stream_generation } = target {
-                params.truncate(3);
-                params.push(stream_generation.into());
-                let covered = client
-                    .update(
-                        "UPDATE synchro.sync_write_fences fence
-                 SET coverage = 'materialized', stream_generation = $4,
-                     commit_lsn = input.commit_lsn, event_ordinal = input.event_ordinal,
-                     materialized_at = now()
-                 FROM unnest($1::uuid[], $2::bigint[], $3::pg_lsn[])
-                     AS input(fence_id, event_ordinal, commit_lsn)
-                 WHERE fence.fence_id = input.fence_id
-                   AND fence.coverage = 'pending'
-                 RETURNING fence.fence_id",
-                        None,
-                        &params,
-                    )
-                    .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?;
-                if covered.len() != batch.len() {
-                    return Err(failure("fence_correlation_failed", transaction.commit_lsn));
-                }
-            }
             Ok(())
         })?;
     }
@@ -6705,13 +6693,14 @@ fn persist_events_and_projections(
     transaction: &WalTransaction,
     registry: &[TableRegistration],
     events: &[ApplicableEvent<'_>],
+    dependencies: &[MembershipDependency],
 ) -> Result<PersistedEvents, PoisonFailure> {
     persist_event_rows(target, transaction, events)?;
     let tables = prepare_synced_tables(client, events, None)
         .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
     let mut persisted = PersistedEvents {
         direct_impacts: Vec::with_capacity(events.len()),
-        dependency_events: Vec::with_capacity(events.len()),
+        dependency_events: Vec::new(),
         initial_presence: Vec::with_capacity(events.len()),
     };
     // Pages share the source transaction. Membership reads only the final projection.
@@ -6731,7 +6720,9 @@ fn persist_events_and_projections(
             Ok(page.persisted)
         })?;
         persisted.direct_impacts.extend(batch.direct_impacts);
-        persisted.dependency_events.extend(batch.dependency_events);
+        if !dependencies.is_empty() {
+            persisted.dependency_events.extend(batch.dependency_events);
+        }
         persisted.initial_presence.extend(batch.initial_presence);
     }
     Ok(persisted)
@@ -6773,9 +6764,10 @@ fn fold_projection_page(
             }
         } else {
             let capture_key = event
+                .fence
                 .new_capture_key
                 .as_ref()
-                .or(event.old_capture_key.as_ref())
+                .or(event.fence.old_capture_key.as_ref())
                 .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?
                 .clone();
             let key = (
@@ -6887,9 +6879,10 @@ fn fold_projection_page(
         }
 
         let capture_key = event
+            .fence
             .new_capture_key
             .as_ref()
-            .or(event.old_capture_key.as_ref())
+            .or(event.fence.old_capture_key.as_ref())
             .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?
             .clone();
         let key = (
@@ -7053,7 +7046,7 @@ fn fold_projection_page(
             operation: event.operation,
             direct_change: true,
             event_ordinal: event.event.event_ordinal,
-            row_version: event.row_version.clone(),
+            row_version: event.fence.row_version.clone(),
             delete_projection_image,
             digest,
         });
@@ -7073,9 +7066,10 @@ fn fold_projection_page(
             .copied()
             .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?;
         let capture_key = event
+            .fence
             .new_capture_key
             .as_ref()
-            .or(event.old_capture_key.as_ref())
+            .or(event.fence.old_capture_key.as_ref())
             .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?;
         let prior = folded
             .prior
@@ -7948,8 +7942,7 @@ fn persist_active_impacts(
                      FROM synchro.sync_bucket_edges edge
                      JOIN unnest($1::text[], $2::text[]) AS impact(table_name, record_id)
                        ON impact.table_name = edge.table_name
-                      AND impact.record_id = edge.record_id
-                     ORDER BY edge.table_name, edge.record_id, edge.bucket_id",
+                      AND impact.record_id = edge.record_id",
                 None,
                 &impact_keys,
             )
@@ -8203,18 +8196,30 @@ fn advance_slot(
     commit_lsn: u64,
     end_lsn: u64,
     worker_role_oid: pg_sys::Oid,
+    next_timestamp: Option<i64>,
 ) -> Result<(), PoisonFailure> {
-    acknowledge_slot(slot, end_lsn, worker_role_oid)
-        .map_err(|()| failure("transaction_commit_failed", commit_lsn))
+    acknowledge_slot(slot, end_lsn, worker_role_oid, |client| {
+        update_oldest_unmaterialized_commit(client, next_timestamp)?;
+        Ok(true)
+    })
+    .map_err(|()| failure("transaction_commit_failed", commit_lsn))
 }
 
-fn acknowledge_slot(slot: &str, target: u64, worker_role_oid: pg_sys::Oid) -> Result<(), ()> {
+fn acknowledge_slot(
+    slot: &str,
+    target: u64,
+    worker_role_oid: pg_sys::Oid,
+    prepare: impl FnOnce(&mut SpiClient<'_>) -> Result<bool, String> + UnwindSafe + RefUnwindSafe,
+) -> Result<(), ()> {
     let requested = format_lsn(target);
-    let (intent_id, previous) = run_worker_transaction(|| {
-        // A saved slot must never outlive its intent, even with asynchronous commits.
-        unsafe { pg_sys::ForceSyncCommit() };
+    let intent = run_worker_transaction(|| {
         Spi::connect_mut(|client| {
             activate_worker_role_in_transaction(client, worker_role_oid).map_err(|_| ())?;
+            if !prepare(client).map_err(|_| ())? {
+                return Ok(None);
+            }
+            // A saved slot must never outlive its intent, even with asynchronous commits.
+            unsafe { pg_sys::ForceSyncCommit() };
             let row = client
                 .update(
                     "INSERT INTO synchro.sync_slot_operations (
@@ -8242,9 +8247,12 @@ fn acknowledge_slot(slot: &str, target: u64, worker_role_oid: pg_sys::Oid) -> Re
                 .map_err(|_| ())?
                 .and_then(|lsn| parse_lsn(&lsn))
                 .ok_or(())?;
-            Ok::<_, ()>((id, previous))
+            Ok::<_, ()>(Some((id, previous)))
         })
     })?;
+    let Some((intent_id, previous)) = intent else {
+        return Ok(());
+    };
     run_replication_transaction(worker_role_oid, || {
         Spi::connect_mut(|client| {
             logical::confirm(slot, previous, target)?;
@@ -8355,24 +8363,16 @@ fn acknowledge_idle_progress(
 ) -> Result<(), PollFailure> {
     let heartbeat_limit_seconds = crate::MAX_WORKER_HEARTBEAT_AGE_SECONDS_GUC.get();
     let max_wal_lag_bytes = crate::MAX_WAL_LAG_BYTES_GUC.get();
-    let recorded = run_worker_transaction(|| {
-        Spi::connect_mut(|client| {
-            activate_worker_role_in_transaction(client, worker_role_oid)?;
-            record_idle_progress(
-                client,
-                target,
-                row_limited,
-                heartbeat_limit_seconds,
-                max_wal_lag_bytes,
-            )
-        })
+    acknowledge_slot(slot, target, worker_role_oid, |client| {
+        record_idle_progress(
+            client,
+            target,
+            row_limited,
+            heartbeat_limit_seconds,
+            max_wal_lag_bytes,
+        )
     })
-    .map_err(|_| PollFailure::Transient("idle_progress"))?;
-    if !recorded {
-        return Ok(());
-    }
-    acknowledge_slot(slot, target, worker_role_oid)
-        .map_err(|()| PollFailure::Transient("slot_advance"))
+    .map_err(|()| PollFailure::Transient("slot_advance"))
 }
 
 fn persist_poison(failure: PoisonFailure) -> Result<(), String> {
@@ -8429,32 +8429,39 @@ fn record_oldest_unmaterialized_commit(
     run_worker_transaction(|| {
         Spi::connect_mut(|client| {
             activate_worker_role_in_transaction(client, worker_role_oid)?;
-            client
-                .update(
-                    "UPDATE synchro.sync_wal_worker_state w
-                     SET oldest_unmaterialized_commit_timestamp = observed.commit_timestamp,
-                         wal_observed_at = now(),
-                         updated_at = now()
-                     FROM (
-                         SELECT CASE
-                                    WHEN $1::bigint IS NULL THEN NULL
-                                    ELSE '2000-01-01 00:00:00+00'::timestamptz
-                                         + ($1::bigint * interval '1 microsecond')
-                                END AS commit_timestamp
-                     ) observed
-                     WHERE w.worker_id = $2
-                       AND (
-                           w.wal_observed_at IS NULL
-                           OR w.oldest_unmaterialized_commit_timestamp
-                              IS DISTINCT FROM observed.commit_timestamp
-                       )",
-                    None,
-                    &[commit_timestamp.into(), WORKER_ID.into()],
-                )
-                .map_err(|_| "recording WAL lag observation failed".to_string())?;
-            Ok(())
+            update_oldest_unmaterialized_commit(client, commit_timestamp)
         })
     })
+}
+
+fn update_oldest_unmaterialized_commit(
+    client: &mut SpiClient<'_>,
+    commit_timestamp: Option<i64>,
+) -> Result<(), String> {
+    client
+        .update(
+            "UPDATE synchro.sync_wal_worker_state w
+             SET oldest_unmaterialized_commit_timestamp = observed.commit_timestamp,
+                 wal_observed_at = now(),
+                 updated_at = now()
+             FROM (
+                 SELECT CASE
+                            WHEN $1::bigint IS NULL THEN NULL
+                            ELSE '2000-01-01 00:00:00+00'::timestamptz
+                                 + ($1::bigint * interval '1 microsecond')
+                        END AS commit_timestamp
+             ) observed
+             WHERE w.worker_id = $2
+               AND (
+                   w.wal_observed_at IS NULL
+                   OR w.oldest_unmaterialized_commit_timestamp
+                      IS DISTINCT FROM observed.commit_timestamp
+               )",
+            None,
+            &[commit_timestamp.into(), WORKER_ID.into()],
+        )
+        .map_err(|_| "recording WAL lag observation failed".to_string())?;
+    Ok(())
 }
 
 fn infer_transaction_relation_id(transaction: &WalTransaction) -> Option<String> {

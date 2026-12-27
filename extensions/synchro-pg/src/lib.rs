@@ -412,7 +412,6 @@ CREATE TABLE IF NOT EXISTS sync_changelog (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_sync_changelog_bucket_seq ON sync_changelog (bucket_id, seq);
-CREATE INDEX IF NOT EXISTS idx_sync_changelog_record ON sync_changelog (table_name, record_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_changelog_stream_position
     ON sync_changelog (bucket_id, stream_generation, commit_lsn, event_ordinal, effect_ordinal)
     WHERE stream_generation IS NOT NULL;

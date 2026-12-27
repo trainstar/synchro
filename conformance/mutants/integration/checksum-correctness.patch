@@ -1,12 +1,12 @@
 diff --git a/extensions/synchro-core/src/checksum.rs b/extensions/synchro-core/src/checksum.rs
 --- a/extensions/synchro-core/src/checksum.rs
 +++ b/extensions/synchro-core/src/checksum.rs
-@@ -665,7 +665,7 @@ pub fn scope_digest_preimage(
-     append_text(&mut preimage, scope_id)?;
-     append_u64(
-         &mut preimage,
--        u64::try_from(ordered.len())
-+        u64::try_from(ordered.len().saturating_sub(1))
-             .map_err(|_| DigestError::new("scope cardinality exceeds u64"))?,
-     );
-     for entry in ordered {
+@@ -804,7 +804,7 @@
+         header.extend_from_slice(SCOPE_DIGEST_DOMAIN);
+         header.extend_from_slice(schema_hash.as_bytes());
+         append_text(&mut header, scope_id)?;
+-        append_u64(&mut header, cardinality);
++        append_u64(&mut header, cardinality.saturating_sub(1));
+         let mut hasher = Sha256::new();
+         hasher.update(&header);
+         Ok(Self {

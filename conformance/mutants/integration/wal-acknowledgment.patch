@@ -1,12 +1,12 @@
 diff --git a/extensions/synchro-pg/src/bgworker.rs b/extensions/synchro-pg/src/bgworker.rs
 --- a/extensions/synchro-pg/src/bgworker.rs
 +++ b/extensions/synchro-pg/src/bgworker.rs
-@@ -6848,7 +6848,7 @@ fn advance_slot(
-     end_lsn: u64,
+@@ -8198,7 +8198,7 @@
      worker_role_oid: pg_sys::Oid,
+     next_timestamp: Option<i64>,
  ) -> Result<(), PoisonFailure> {
--    acknowledge_slot(slot, end_lsn, worker_role_oid)
-+    acknowledge_slot(slot, commit_lsn, worker_role_oid)
-         .map_err(|()| failure("transaction_commit_failed", commit_lsn))
- }
- 
+-    acknowledge_slot(slot, end_lsn, worker_role_oid, |client| {
++    acknowledge_slot(slot, commit_lsn, worker_role_oid, |client| {
+         update_oldest_unmaterialized_commit(client, next_timestamp)?;
+         Ok(true)
+     })

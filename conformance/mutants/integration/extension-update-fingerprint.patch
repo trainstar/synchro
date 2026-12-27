@@ -1,24 +1,10 @@
-diff --git a/extensions/synchro-pg/sql/synchro_pg--0.3.1--0.3.2.sql b/extensions/synchro-pg/sql/synchro_pg--0.3.1--0.3.2.sql
---- a/extensions/synchro-pg/sql/synchro_pg--0.3.1--0.3.2.sql
-+++ b/extensions/synchro-pg/sql/synchro_pg--0.3.1--0.3.2.sql
-@@ -217,8 +217,3 @@ LANGUAGE c
- SECURITY DEFINER
- SET search_path = pg_catalog, synchro
- AS 'MODULE_PATHNAME', 'synchro_capture_fence_wrapper';
--
--UPDATE synchro.sync_extension_build
--SET installed_fingerprint = synchro.synchro_build_fingerprint(),
--    installed_at = pg_catalog.now()
--WHERE singleton;
-diff --git a/extensions/synchro-pg/sql/synchro_pg--0.3.2--0.4.0-rc.1.sql b/extensions/synchro-pg/sql/synchro_pg--0.3.2--0.4.0-rc.1.sql
---- a/extensions/synchro-pg/sql/synchro_pg--0.3.2--0.4.0-rc.1.sql
-+++ b/extensions/synchro-pg/sql/synchro_pg--0.3.2--0.4.0-rc.1.sql
-@@ -367,8 +367,3 @@ ALTER TABLE synchro.sync_wal_progress
-                    AND acknowledged_end_lsn <= processed_end_lsn));
+diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql
+--- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql
++++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql
+@@ -976,5 +976,5 @@
  
- GRANT SELECT ON synchro.sync_extension_build TO synchro_worker;
--
--UPDATE synchro.sync_extension_build
+ UPDATE synchro.sync_extension_build
 -SET installed_fingerprint = synchro.synchro_build_fingerprint(),
--    installed_at = pg_catalog.now()
--WHERE singleton;
++SET installed_fingerprint = pg_catalog.repeat('0', 64),
+     installed_at = pg_catalog.now()
+ WHERE singleton;

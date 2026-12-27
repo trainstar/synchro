@@ -1,10 +1,9 @@
 diff --git a/extensions/synchro-pg/src/bgworker.rs b/extensions/synchro-pg/src/bgworker.rs
-index 6ab84a7..39ec1a1 100644
 --- a/extensions/synchro-pg/src/bgworker.rs
 +++ b/extensions/synchro-pg/src/bgworker.rs
-@@ -3563,6 +3563,7 @@ fn materialize_transaction(
-             registry,
+@@ -4098,6 +4098,7 @@
              applicable,
+             &segment_dependencies[segment],
          )?;
 +        persisted.direct_impacts = persisted.direct_impacts.into_iter().skip(1).collect();
          // The first touch of a row in the transaction tells whether it existed

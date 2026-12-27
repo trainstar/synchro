@@ -3,6 +3,8 @@
 
 SELECT pg_catalog.pg_advisory_xact_lock(2002873458);
 
+DROP INDEX synchro.idx_sync_changelog_record;
+
 ALTER TABLE synchro.sync_clients
     ADD COLUMN connect_attempt_id UUID,
     ADD COLUMN connect_attempt_fingerprint BYTEA,
