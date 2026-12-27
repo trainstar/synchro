@@ -315,12 +315,17 @@ final class IntegrationTests: XCTestCase {
             "UPDATE orders SET deleted_at = ?, updated_at = ? WHERE id = ?",
             params: ["2026-01-04T00:00:00.000Z", "2026-01-04T00:00:00.000Z", orderID]
         )
-        try await syncAndWaitForScheduledRetry(clientA)
-        let expectedDeletedAt = try clientA.queryOne(
+        let localDeletedAt = try clientA.queryOne(
             "SELECT deleted_at FROM orders WHERE id = ?",
             params: [orderID]
         )?["deleted_at"] as? String
-        XCTAssertNotNil(expectedDeletedAt)
+        XCTAssertEqual(localDeletedAt, "2026-01-04T00:00:00.000Z")
+        try await waitForCondition {
+            try await self.syncAndWaitForScheduledRetry(clientA)
+            let pending = try clientA.pendingChangeCount()
+            let row = try clientA.queryOne("SELECT id FROM orders WHERE id = ?", params: [orderID])
+            return pending == 0 && row == nil
+        }
         try await waitForCondition {
             try await self.syncAndWaitForScheduledRetry(clientB)
             let row = try clientB.queryOne("SELECT id FROM orders WHERE id = ?", params: [orderID])
@@ -389,9 +394,11 @@ final class IntegrationTests: XCTestCase {
 
     func testConcurrentSyncNowCallersEachCompleteTheirOwnCycleAgainstExtension() async throws {
         let collector = TransportObservationCollector()
+        // Disable background live-event wakeups so the pull count reflects only explicit syncNow calls.
         let config = makeConfig(
             userID: UUID().uuidString.lowercased(),
             dbPath: tempDBPath(),
+            syncInterval: 0,
             transportObservationCollector: collector
         )
         let client = try SynchroClient(config: config)
