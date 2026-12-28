@@ -77,6 +77,7 @@
 	ci-source-quality \
 	ci-pull-request-server-smoke \
 	ci-candidate-server \
+	ci-candidate-server-runtime \
 	ci-candidate-swift \
 	ci-candidate-kotlin \
 	ci-candidate-rn-ios \
@@ -429,7 +430,8 @@ help:
 	@echo "  lint-rust             - Run all Rust fmt and clippy checks"
 	@echo "  test                  - Run the default local validation set"
 	@echo "  ci-source-quality     - Run the tests of the CI source-quality job"
-	@echo "  ci-candidate-server   - Run the tests of the CI candidate-server job (SOAK_ARTIFACT_DIR)"
+	@echo "  ci-candidate-server   - Run Rust mutation and candidate server runtime tests (SOAK_ARTIFACT_DIR)"
+	@echo "  ci-candidate-server-runtime - Run the tests of the CI candidate-server job (SOAK_ARTIFACT_DIR)"
 	@echo "  ci-candidate-swift    - Run the tests of the CI candidate-swift job (ADAPTER_TEST_URL, WARM_CONNECT_ENV_FILE)"
 	@echo "  ci-candidate-kotlin   - Run the tests of the CI candidate-kotlin job on KOTLIN_ANDROID_SERIAL (ADAPTER_TEST_URL)"
 	@echo "  ci-candidate-rn-ios   - Run the tests of the CI candidate-rn-ios job (ADAPTER_TEST_URL, WARM_CONNECT_ENV_FILE)"
@@ -1366,13 +1368,16 @@ ci-pull-request-server-smoke:
 				-run "^$${test_name}$$" -args --provision --install); \
 		done
 
-# The black-box suites read the stress seed and the update bundles from the environment.
-ci-candidate-server: export SOAK_SEED = 20260914
-ci-candidate-server: export SYNCHRO_CONFORMANCE_UPDATE_BASELINE_EXTENSION_ARTIFACT = $(CONFORMANCE_UPDATE_BASELINE_EXTENSION_ARTIFACT)
-ci-candidate-server: export SYNCHRO_CONFORMANCE_UPDATE_ORIGIN_EXTENSION_ARTIFACTS = $(CONFORMANCE_UPDATE_ORIGIN_EXTENSION_ARTIFACTS)
 ci-candidate-server:
-	$(MAKE) test-rust-pg
 	$(MAKE) test-rust-mutants
+	$(MAKE) ci-candidate-server-runtime
+
+# The black-box suites read the stress seed and the update bundles from the environment.
+ci-candidate-server-runtime: export SOAK_SEED = 20260914
+ci-candidate-server-runtime: export SYNCHRO_CONFORMANCE_UPDATE_BASELINE_EXTENSION_ARTIFACT = $(CONFORMANCE_UPDATE_BASELINE_EXTENSION_ARTIFACT)
+ci-candidate-server-runtime: export SYNCHRO_CONFORMANCE_UPDATE_ORIGIN_EXTENSION_ARTIFACTS = $(CONFORMANCE_UPDATE_ORIGIN_EXTENSION_ARTIFACTS)
+ci-candidate-server-runtime:
+	$(MAKE) test-rust-pg
 	@set -eu; \
 		mkdir -p "$(CURDIR)/.ignore/r2/tmp"; \
 		state="$$(mktemp -d "$(CURDIR)/.ignore/r2/tmp/candidate-server-adapter.XXXXXX")"; \

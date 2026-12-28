@@ -225,10 +225,10 @@ jobs:
               {"cell":"SUP-RN-ANDROID-MIN-001","api":"37.0","support_api":"37"},
           ]
           apple = [
-              {"cell":"SUP-IOS-MIN-001","ios":"17.0","support":"17","xcode":"27.1","runner":"xcode-27"},
-              {"cell":"SUP-IOS-CURRENT-001","ios":"27.1","support":"27.1","xcode":"27.1","runner":"xcode-27"},
               {"cell":"SUP-RN-IOS-CURRENT-001","ios":"27.1","support":"27.1","xcode":"27.1","runner":"xcode-27"},
               {"cell":"SUP-RN-IOS-MIN-001","ios":"27.1","support":"27.1","xcode":"27.1","runner":"xcode-27"},
+              {"cell":"SUP-IOS-MIN-001","ios":"17.0","support":"17","xcode":"27.1","runner":"xcode-27"},
+              {"cell":"SUP-IOS-CURRENT-001","ios":"27.1","support":"27.1","xcode":"27.1","runner":"xcode-27"},
           ]
           android = [c for c in android if c["cell"] in missing]
           apple = [c for c in apple if c["cell"] in missing]
@@ -918,6 +918,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.candidate.outputs.apple_matrix) }}
     env:
       RUST_TOOLCHAIN: '1.99.0'
