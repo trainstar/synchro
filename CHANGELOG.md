@@ -9,6 +9,36 @@ Before `0.4.0`, use the [GitHub Releases](https://github.com/trainstar/synchro/r
 
 ## [Unreleased]
 
+## [0.4.0-rc.5] - 2026-12-27
+
+This release candidate is for consumer validation of `0.4.0`.
+Use exact versions. See [Release Candidates](https://github.com/trainstar/synchro/blob/master/RELEASE.md#release-candidates-xyz-rcn) for registry behavior.
+
+### Added
+
+- Live server-sent event wakeups (`GET /sync/events`, `live_events_v1`) backed by PostgreSQL `LISTEN`/`NOTIFY` with per-principal subscriber bounds and routing concurrency controls (`SYNCHRO_MAX_ROUTING_CONCURRENCY`). ([#453](https://github.com/trainstar/synchro/pull/453), [#466](https://github.com/trainstar/synchro/pull/466))
+- Reactive client observation APIs: Swift `AsyncSequence` (`watchStream`, `statusStream`), Kotlin `Flow` (`watchFlow`, `statusFlow`), and the Expo config plugin for React Native dev builds. ([#456](https://github.com/trainstar/synchro/pull/456))
+- Connect idempotency (`connect_attempt_id` / fingerprint), capability discovery headers, and structured HTTP `426` schema/client compatibility responses. ([#451](https://github.com/trainstar/synchro/pull/451))
+- PostgreSQL 16 and 17 extension build compatibility alongside PostgreSQL 18, Docker Compose two-client Notes quickstart, Debian extension packaging, and CloudNativePG deployment reference. ([#455](https://github.com/trainstar/synchro/pull/455))
+- WAL spill decoding for large transactions, batched WAL worker drain, WAL retention readiness checks, and transactional slot operation intents. ([#452](https://github.com/trainstar/synchro/pull/452))
+- Client verified digest caching, ledger compaction, and suspending `enterForeground()` on Kotlin clients. ([#454](https://github.com/trainstar/synchro/pull/454), [#461](https://github.com/trainstar/synchro/pull/461))
+- Architecture comparison ([Why Synchro](https://trainstar.github.io/synchro/architecture/why-synchro/)) and paired offline-sync benchmarks ([Benchmarks](https://trainstar.github.io/synchro/verification/benchmarks/)) in the documentation site. ([#467](https://github.com/trainstar/synchro/pull/467))
+
+### Changed
+
+- Server performance: concurrent pushes without lock inversion, pinned MVCC read snapshots on pull, bounded PostgreSQL `tuplesort` streaming for rebuild staging, shared single-pass row digest framing, partial index on `synchro.sync_write_fences(mutation_id)`, and scalar subquery rewrite for pull scope totals. ([#452](https://github.com/trainstar/synchro/pull/452), [#459](https://github.com/trainstar/synchro/pull/459), [#462](https://github.com/trainstar/synchro/pull/462), [#463](https://github.com/trainstar/synchro/pull/463), [#466](https://github.com/trainstar/synchro/pull/466))
+- Adapter defaults: `synchrod-pg` enables gzip response compression, bounded admission and rate control, and defaults to `MaxActiveSync = 32`, `MaxActiveRebuilds = 4`, `MaxConcurrentPerPrincipal = 8`, `DefaultMaxRoutingConcurrency = 32`, and a `32` open / `16` idle database pool. ([#453](https://github.com/trainstar/synchro/pull/453), [#458](https://github.com/trainstar/synchro/pull/458), [#466](https://github.com/trainstar/synchro/pull/466))
+- Documentation guides and `README.md` rewritten for clarity and directness. ([#467](https://github.com/trainstar/synchro/pull/467))
+
+### Fixed
+
+- Server: closed rebuild authorization, rowless delete, TOAST fold, JSON null handling, compaction starvation, and single-scope edge enforcement defects. ([#448](https://github.com/trainstar/synchro/pull/448), [#452](https://github.com/trainstar/synchro/pull/452), [#458](https://github.com/trainstar/synchro/pull/458), [#460](https://github.com/trainstar/synchro/pull/460))
+- Clients: hardened Swift, Kotlin, and React Native blocked-mutation replacement guards, backoff recovery, schema-migration ledger compaction retention, and seed reconciliation. ([#450](https://github.com/trainstar/synchro/pull/450), [#454](https://github.com/trainstar/synchro/pull/454), [#463](https://github.com/trainstar/synchro/pull/463))
+
+### Security
+
+- Hardened PostgreSQL function fingerprinting, RLS conflict privacy, integrity fault handling, isolated Maven GPG signing in release workflows, and updated vulnerable React Native transitive dependencies. ([#445](https://github.com/trainstar/synchro/pull/445), [#452](https://github.com/trainstar/synchro/pull/452), [#460](https://github.com/trainstar/synchro/pull/460))
+
 ## [0.4.0-rc.4] - 2026-10-24
 
 This release candidate updates native toolchain support and corrects Swift 6 integration.
@@ -143,7 +173,8 @@ Clients:
 - Parser and rebuild diagnostics do not include submitted or record-owned values. ([#210](https://github.com/trainstar/synchro/issues/210))
 - The React Native lock file does not contain vulnerable `brace-expansion` versions. ([#279](https://github.com/trainstar/synchro/issues/279))
 
-[Unreleased]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.4...HEAD
+[Unreleased]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.5...HEAD
+[0.4.0-rc.5]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.4...v0.4.0-rc.5
 [0.4.0-rc.4]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.3...v0.4.0-rc.4
 [0.4.0-rc.3]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.2...v0.4.0-rc.3
 [0.4.0-rc.2]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.1...v0.4.0-rc.2
