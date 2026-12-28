@@ -146,7 +146,7 @@ func run(_ config: [String: Any]) async throws {
                     clientID: clientID,
                     platform: "macos",
                     appVersion: appVersion,
-                    syncInterval: 3_600,
+                    syncInterval: 0,
                     pushDebounce: 3_600
                 ))
             case "start": try await current().start()

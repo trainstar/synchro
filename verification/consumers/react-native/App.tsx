@@ -12,7 +12,7 @@ const client = new SynchroClient({
   // The application version, not the package version. The test adapter
   // gates clients below MIN_CLIENT_VERSION 1.0.0.
   appVersion: '1.0.0',
-  syncInterval: 3600,
+  syncInterval: 0,
   pushDebounce: 3600,
   maxRetryAttempts: 1,
 });

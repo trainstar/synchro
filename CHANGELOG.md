@@ -37,6 +37,7 @@ Use exact versions. See [Release Candidates](https://github.com/trainstar/synchr
 
 ### Security
 
+- Pull `delete` changes omit tombstone row payloads and checksums so soft-delete updates cannot disclose modified fields to former scope members. Clients remove soft-deleted rows locally on pull while PostgreSQL retains the soft-deleted source rows. ([#448](https://github.com/trainstar/synchro/pull/448))
 - Hardened PostgreSQL function fingerprinting, RLS conflict privacy, integrity fault handling, isolated Maven GPG signing in release workflows, and updated vulnerable React Native transitive dependencies. ([#445](https://github.com/trainstar/synchro/pull/445), [#452](https://github.com/trainstar/synchro/pull/452), [#460](https://github.com/trainstar/synchro/pull/460))
 
 ## [0.4.0-rc.4] - 2026-10-24
