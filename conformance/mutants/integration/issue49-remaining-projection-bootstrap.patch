@@ -6,6 +6,6 @@ diff --git a/extensions/synchro-pg/src/stream_reset.rs b/extensions/synchro-pg/s
      let affected_scopes = projection_bootstrap_affected_scopes(client, &reset, &registry)?;
  
 -    cover_projection_bootstrap_fences(client, &reset, barrier)?;
-     replace_live_projection(client, &reset)?;
+     replace_live_projection(client, &reset, &registry)?;
      activate_projection_registry(client, &reset, target_generation, barrier, &affected_scopes)?;
      // The rebuild immutability triggers accept a catching-up projection

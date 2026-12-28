@@ -3,6 +3,42 @@
 
 SELECT pg_catalog.pg_advisory_xact_lock(2002873458);
 
+DO $registry_check$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'synchro.sync_registry'::regclass
+          AND conname = 'sync_registry_replica_identity_check'
+          AND convalidated
+          AND pg_catalog.pg_get_expr(conbin, conrelid) = '(replica_identity = ''d''::"char")'
+    ) THEN
+        RAISE EXCEPTION 'unexpected registry replica identity constraint';
+    END IF;
+END
+$registry_check$;
+
+ALTER TABLE synchro.sync_registry
+    ADD COLUMN capture_filter JSONB,
+    DROP CONSTRAINT sync_registry_replica_identity_check,
+    ADD CONSTRAINT sync_registry_replica_identity_check CHECK (
+        (capture_filter IS NULL AND replica_identity = 'd')
+        OR (capture_filter IS NOT NULL AND registration_kind = 'synced'
+            AND jsonb_typeof(capture_filter) = 'object' AND replica_identity IN ('d', 'f'))
+    );
+
+CREATE TABLE synchro.sync_filter_exits (
+    fence_id UUID PRIMARY KEY REFERENCES synchro.sync_write_fences(fence_id),
+    relation_id UUID NOT NULL,
+    record_id TEXT NOT NULL,
+    is_current BOOLEAN NOT NULL
+);
+CREATE UNIQUE INDEX idx_sync_filter_exits_current
+    ON synchro.sync_filter_exits (relation_id, record_id) WHERE is_current;
+ALTER TABLE synchro.sync_filter_exits OWNER TO synchro_owner;
+REVOKE ALL ON synchro.sync_filter_exits FROM PUBLIC;
+GRANT SELECT ON synchro.sync_filter_exits TO synchro_worker;
+GRANT DELETE ON synchro.sync_stream_reset_row_versions TO synchro_worker;
+
 DROP INDEX synchro.idx_sync_changelog_record;
 
 CREATE INDEX IF NOT EXISTS idx_sync_write_fences_mutation_id
@@ -982,3 +1018,163 @@ UPDATE synchro.sync_extension_build
 SET installed_fingerprint = synchro.synchro_build_fingerprint(),
     installed_at = pg_catalog.now()
 WHERE singleton;
+
+CREATE FUNCTION synchro.synchro_register_table(
+    p_table_name TEXT, p_membership_function TEXT, p_composition TEXT, p_capture_filter JSONB,
+    p_updated_at_col TEXT DEFAULT 'updated_at', p_deleted_at_col TEXT DEFAULT 'deleted_at',
+    p_push_policy TEXT DEFAULT 'enabled', p_exclude_columns TEXT[] DEFAULT '{}',
+    p_sync_columns TEXT[] DEFAULT '{}', p_max_scope_fanout INTEGER DEFAULT 8,
+    p_affected_scopes TEXT[] DEFAULT '{}', p_pk_column TEXT DEFAULT 'id'
+) RETURNS void
+LANGUAGE c VOLATILE CALLED ON NULL INPUT SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS 'MODULE_PATHNAME', 'synchro_register_table_filtered_wrapper';
+
+CREATE FUNCTION synchro._require_capture_membership(included boolean)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+BEGIN
+    IF included IS NOT TRUE THEN
+        RAISE EXCEPTION 'capture membership required' USING ERRCODE = '42501';
+    END IF;
+    RETURN true;
+END;
+$$;
+
+CREATE FUNCTION synchro._record_capture_fence_filtered()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+DECLARE
+    v_fence_id UUID := gen_random_uuid();
+    v_row_version UUID := gen_random_uuid();
+    v_relation_id UUID := TG_ARGV[0]::uuid;
+    v_table_id UUID := TG_ARGV[2]::uuid;
+    v_key TEXT := TG_ARGV[3]::jsonb ->> 0;
+    v_ordinal BIGINT;
+    v_exit BOOLEAN := TG_NAME = 'synchro_capture_fence_update_in_out';
+    v_entry BOOLEAN := TG_NAME = 'synchro_capture_fence_update_out_in';
+    v_operation TEXT;
+    v_old TEXT;
+    v_new TEXT;
+    v_fields TEXT[];
+    v_deleted BOOLEAN := false;
+    v_old_deleted BOOLEAN := false;
+    v_needs_baseline BOOLEAN;
+    v_message JSONB;
+    v_payload BYTEA;
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(1936876389::bigint);
+    PERFORM pg_advisory_xact_lock_shared(
+        pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
+    );
+    SELECT NOT bool_or(g.state = 'active') AND bool_or(g.source_requirement > 0)
+    INTO v_needs_baseline
+    FROM synchro.sync_registry r
+    JOIN synchro.sync_registry_generations g ON g.generation = r.registry_generation
+    WHERE g.validated AND g.state IN ('active', 'pending')
+      AND r.relation_id = v_relation_id AND r.table_id = v_table_id
+      AND r.physical_relation_oid = TG_RELID AND r.physical_schema = TG_TABLE_SCHEMA
+      AND r.physical_relation = TG_TABLE_NAME AND r.capture_filter IS NOT NULL
+      AND r.registration_kind = TG_ARGV[1] AND r.pk_column = v_key
+      AND TG_ARGV[4] = CASE WHEN r.has_deleted_at THEN r.deleted_at_col ELSE '' END;
+    IF v_needs_baseline IS NULL OR NOT (
+        (TG_OP = 'INSERT' AND TG_NAME = 'synchro_capture_fence_insert_in') OR
+        (TG_OP = 'UPDATE' AND (v_exit OR v_entry OR TG_NAME = 'synchro_capture_fence_update_in_in')) OR
+        (TG_OP = 'DELETE' AND TG_NAME = 'synchro_capture_fence_delete_in')
+    ) THEN
+        RAISE EXCEPTION 'invalid filtered capture binding' USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        v_fields := synchro.synchro_capture_fence_fields(OLD, v_key, TG_ARGV[4]);
+        v_old := COALESCE(v_fields[1], to_jsonb(OLD) ->> v_key);
+        v_old_deleted := COALESCE(v_fields[2]::boolean,
+            TG_ARGV[4] <> '' AND (to_jsonb(OLD) -> TG_ARGV[4]) <> 'null'::jsonb, false);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        v_fields := synchro.synchro_capture_fence_fields(NEW, v_key, TG_ARGV[4]);
+        v_new := COALESCE(v_fields[1], to_jsonb(NEW) ->> v_key);
+        v_deleted := COALESCE(v_fields[2]::boolean,
+            TG_ARGV[4] <> '' AND (to_jsonb(NEW) -> TG_ARGV[4]) <> 'null'::jsonb, false);
+    END IF;
+    IF ((v_entry OR v_exit) AND (v_old_deleted OR v_deleted))
+       OR (TG_OP = 'INSERT' AND v_deleted)
+       OR (TG_OP = 'UPDATE' AND v_old_deleted AND NOT v_deleted) THEN
+        RAISE EXCEPTION 'invalid soft deletion transition' USING ERRCODE = '23514';
+    END IF;
+    v_operation := CASE WHEN v_exit THEN 'delete' WHEN v_entry THEN 'insert' ELSE lower(TG_OP) END;
+    IF v_exit THEN v_new := NULL; END IF;
+    IF v_entry THEN v_old := NULL; END IF;
+    v_ordinal := set_config('synchro.dml_ordinal',
+        (COALESCE(NULLIF(current_setting('synchro.dml_ordinal', true), '')::bigint, 0) + 1)::text, true)::bigint;
+    INSERT INTO synchro.sync_write_fences (
+        fence_id, transaction_xid, dml_ordinal, relation_id, registration_kind, table_id,
+        physical_schema, physical_relation, physical_relation_oid, operation,
+        old_record_id, new_record_id, row_version, mutation_id, user_id, client_id
+    ) VALUES (
+        v_fence_id, pg_current_xact_id(), v_ordinal, v_relation_id, 'synced', v_table_id,
+        TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_RELID, v_operation, v_old, v_new, v_row_version,
+        NULLIF(current_setting('synchro.mutation_id', true), ''),
+        NULLIF(current_setting('synchro.user_id', true), ''),
+        NULLIF(current_setting('synchro.client_id', true), '')
+    );
+    IF v_exit THEN
+        DELETE FROM synchro.sync_row_versions
+        WHERE relation_id = v_relation_id AND record_id = v_old AND NOT deleted;
+        IF NOT FOUND AND (NOT v_needs_baseline OR EXISTS (
+            SELECT 1 FROM synchro.sync_row_versions
+            WHERE relation_id = v_relation_id AND record_id = v_old
+        )) THEN
+            RAISE EXCEPTION 'filter exit has no live version' USING ERRCODE = '23514';
+        END IF;
+        INSERT INTO synchro.sync_filter_exits (fence_id, relation_id, record_id, is_current)
+        VALUES (v_fence_id, v_relation_id, v_old, true);
+    ELSE
+        IF v_operation = 'insert' THEN
+            UPDATE synchro.sync_filter_exits SET is_current = false
+            WHERE relation_id = v_relation_id AND record_id = v_new AND is_current;
+        END IF;
+        INSERT INTO synchro.sync_row_versions (relation_id, record_id, row_version, fence_id, deleted)
+        VALUES (v_relation_id, COALESCE(v_new, v_old), v_row_version, v_fence_id,
+                v_deleted OR v_operation = 'delete')
+        ON CONFLICT (relation_id, record_id) DO UPDATE SET
+            row_version = EXCLUDED.row_version, fence_id = EXCLUDED.fence_id,
+            reset_id = NULL, deleted = EXCLUDED.deleted, updated_at = now()
+        WHERE NOT (sync_row_versions.deleted AND NOT EXCLUDED.deleted);
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'registered row identity is deleted' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    v_message := jsonb_build_object(
+        'fence_id', v_fence_id, 'dml_ordinal', v_ordinal, 'registration_kind', 'synced',
+        'relation_id', v_relation_id, 'physical_schema', TG_TABLE_SCHEMA,
+        'physical_relation', TG_TABLE_NAME, 'physical_relation_oid', TG_RELID::bigint,
+        'operation', v_operation, 'row_version', v_row_version, 'table_id', v_table_id,
+        'old_record_id', v_old, 'new_record_id', v_new
+    );
+    IF v_exit THEN v_message := v_message || '{"filter_exit":true}'::jsonb; END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit' USING ERRCODE = '22001';
+    END IF;
+    PERFORM pg_logical_emit_message(true, 'synchro_fence', v_payload);
+    RETURN NULL;
+END;
+$$;
+
+CREATE FUNCTION synchro.synchro_capture_fence_filtered() RETURNS trigger
+LANGUAGE c SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS 'MODULE_PATHNAME', 'synchro_capture_fence_filtered_wrapper';
+ALTER FUNCTION synchro.synchro_register_table(text, text, text, jsonb, text, text, text, text[], text[], integer, text[], text) OWNER TO synchro_owner;
+REVOKE EXECUTE ON FUNCTION synchro.synchro_register_table(text, text, text, jsonb, text, text, text, text[], text[], integer, text[], text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.synchro_register_table(text, text, text, jsonb, text, text, text, text[], text[], integer, text[], text) TO synchro_operator, synchro_owner;
+ALTER FUNCTION synchro.synchro_capture_fence_filtered() OWNER TO synchro_owner;
+REVOKE EXECUTE ON FUNCTION synchro.synchro_capture_fence_filtered() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION synchro.synchro_capture_fence_filtered() TO synchro_operator, synchro_owner;
+ALTER FUNCTION synchro._record_capture_fence_filtered() OWNER TO synchro_owner;
+REVOKE EXECUTE ON FUNCTION synchro._record_capture_fence_filtered() FROM PUBLIC;
+ALTER FUNCTION synchro._require_capture_membership(boolean) OWNER TO synchro_owner;
+REVOKE EXECUTE ON FUNCTION synchro._require_capture_membership(boolean) FROM PUBLIC;

@@ -181,6 +181,7 @@ fn watch_catalog() -> bool {
                 cache::PUBLICATIONREL,
                 cache::PUBLICATIONNAMESPACE,
                 cache::TYPEOID,
+                cache::COLLOID,
                 cache::RELOID,
                 cache::ATTNUM,
             ] {

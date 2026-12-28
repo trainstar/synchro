@@ -367,7 +367,7 @@ fn registration_functions_have_required_security_and_grants() {
                    'synchro_backfill_bucket_edges'
                )
          )
-         SELECT count(*) = 4
+         SELECT count(*) = 5
                 AND bool_and(prosecdef)
                 AND bool_and(owned_by_synchro_owner)
                 AND bool_and(
@@ -531,6 +531,8 @@ fn worker_has_projection_bootstrap_table_privileges() {
                  ('synchro.sync_stream_reset_row_versions', 'SELECT'),
                  ('synchro.sync_stream_reset_row_versions', 'INSERT'),
                  ('synchro.sync_stream_reset_row_versions', 'UPDATE'),
+                 ('synchro.sync_stream_reset_row_versions', 'DELETE'),
+                 ('synchro.sync_filter_exits', 'SELECT'),
                  ('synchro.sync_stream_reset_captured_rows', 'SELECT'),
                  ('synchro.sync_stream_reset_captured_rows', 'INSERT'),
                  ('synchro.sync_stream_reset_captured_rows', 'UPDATE'),

@@ -190,13 +190,13 @@ pub(crate) fn build_schema_manifest_for_generation(
     generation: i64,
 ) -> Vec<TableSchema> {
     manifest_tables(
-        crate::registry::load_registry_generation_from_client(client, generation).unwrap_or_else(
+        &crate::registry::load_registry_generation_from_client(client, generation).unwrap_or_else(
             |error| pgrx::error!("loading registry for schema manifest: {}", error),
         ),
     )
 }
 
-fn manifest_tables(registrations: Vec<crate::registry::TableRegistration>) -> Vec<TableSchema> {
+fn manifest_tables(registrations: &[crate::registry::TableRegistration]) -> Vec<TableSchema> {
     let mut tables = Vec::new();
 
     for registration in registrations {
@@ -492,18 +492,16 @@ pub(crate) fn evaluate_source_requirement(
     // The live catalog can differ from the stored parent. The pending target
     // must still match the live catalog before validation records it.
     let parent_tables = manifest_tables(
-        crate::registry::load_registry_generation_entries(client, parent_generation, true, false)?
+        &crate::registry::load_registry_generation_entries(client, parent_generation, true, false)?
             .registrations,
     );
-    let tables = manifest_tables(
-        crate::registry::load_registry_generation_entries(
-            client,
-            registry_generation,
-            false,
-            true,
-        )?
-        .registrations,
-    );
+    let target = crate::registry::load_registry_generation_entries(
+        client,
+        registry_generation,
+        false,
+        true,
+    )?;
+    let tables = manifest_tables(&target.registrations);
     let client_class =
         (parent_tables != tables).then(|| classify_tables(&parent_tables, &tables, false));
     let rows = client.select(
@@ -595,7 +593,15 @@ pub(crate) fn evaluate_source_requirement(
             .get_by_name::<i64, &str>("physical_relation_oid")?
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or_else(|| pgrx::error!("source requirement relation has an invalid OID"));
+        let filter = target
+            .registrations
+            .iter()
+            .find(|r| r.relation_id == relation_id)
+            .unwrap_or_else(|| pgrx::error!("source requirement registration is missing"))
+            .capture_filter
+            .as_ref();
         let source = SourceRelation {
+            filter,
             schema: &schema,
             relation: &relation,
             oid: relation_oid,
@@ -1131,6 +1137,7 @@ fn relation_has_retained_projection(
 
 /// The registered physical relation that a source requirement reads.
 struct SourceRelation<'a> {
+    filter: Option<&'a crate::capture_filter::CaptureFilter>,
     schema: &'a str,
     relation: &'a str,
     oid: u32,
@@ -1163,11 +1170,18 @@ fn source_relation_exists(
     predicate: &str,
 ) -> Result<bool, spi::Error> {
     let qualified = crate::registry::qualified_relation_name(source.schema, source.relation);
+    let scan = match source.filter {
+        Some(filter) => format!(
+            "{qualified} source WHERE ({predicate}) AND {}",
+            filter.sql("source")
+        ),
+        None => format!("{qualified} WHERE {predicate}"),
+    };
     let result = client
         .select(
             &format!(
                 "SELECT pg_catalog.to_regclass($1::text)::oid::bigint AS resolved_relation_oid,
-                        EXISTS (SELECT 1 FROM {qualified} WHERE {predicate} LIMIT 1) AS present"
+                        EXISTS (SELECT 1 FROM {scan} LIMIT 1) AS present"
             ),
             None,
             &[qualified.as_str().into()],

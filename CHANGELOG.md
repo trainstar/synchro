@@ -9,13 +9,14 @@ Before `0.4.0`, use the [GitHub Releases](https://github.com/trainstar/synchro/r
 
 ## [Unreleased]
 
-## [0.4.0-rc.5] - 2026-12-27
+## [0.4.0-rc.5] - 2026-12-28
 
 This release candidate is for consumer validation of `0.4.0`.
 Use exact versions. See [Release Candidates](https://github.com/trainstar/synchro/blob/master/RELEASE.md#release-candidates-xyz-rcn) for registry behavior.
 
 ### Added
 
+- The new `synchro_register_table` overload accepts a typed JSONB predicate (`p_capture_filter`) for native PostgreSQL publication row filtering, bootstrap, and hydration. Filter exits are reversible, and pushes fail closed at the capture boundary. Unfiltered tables retain their existing fast path.
 - Live server-sent event wakeups (`GET /sync/events`, `live_events_v1`) backed by PostgreSQL `LISTEN`/`NOTIFY` with per-principal subscriber bounds and routing concurrency controls (`SYNCHRO_MAX_ROUTING_CONCURRENCY`). ([#453](https://github.com/trainstar/synchro/pull/453), [#466](https://github.com/trainstar/synchro/pull/466))
 - Reactive client observation APIs: Swift `AsyncSequence` (`watchStream`, `statusStream`), Kotlin `Flow` (`watchFlow`, `statusFlow`), and the Expo config plugin for React Native dev builds. ([#456](https://github.com/trainstar/synchro/pull/456))
 - Connect idempotency (`connect_attempt_id` / fingerprint), capability discovery headers, and structured HTTP `426` schema/client compatibility responses. ([#451](https://github.com/trainstar/synchro/pull/451))

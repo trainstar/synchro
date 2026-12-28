@@ -27,6 +27,8 @@ This compares two self-hosted setups. A hosted service can take on operations fo
 
 Register the tables and columns you want to sync, define [who receives each row](/synchro/architecture/scope-modeling/), and grant the permissions your SQL policies need. In the [tutorial](/synchro/getting-started/server-setup/), the membership function sends Alice’s notes to `user:alice`. The RLS policy checks `owner_id` against `synchro.user_id` on push. Someone who guesses a note ID still has to pass the write policy.
 
+For tables that mix synced and unsynced rows, [row-filtered capture](/synchro/architecture/scope-modeling/#row-filtered-table-capture) uses PostgreSQL’s native publication row filters. Writes entirely outside the filter produce no logical replication messages for Synchro.
+
 On the device, the edit is an ordinary parameterized statement.
 
 ```sql

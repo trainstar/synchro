@@ -11,6 +11,6 @@ diff --git a/extensions/synchro-pg/src/registry.rs b/extensions/synchro-pg/src/r
 +    // Mutant: the registry accepts a deferrable primary key.
 +    let _ = first.is_immediate;
 +
-     if first.replica_identity != "d" {
+     if !matches!(first.replica_identity.as_str(), "d" | "f") {
          pgrx::error!("registered relation requires REPLICA IDENTITY DEFAULT");
      }

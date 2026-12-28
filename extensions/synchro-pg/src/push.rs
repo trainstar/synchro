@@ -20,6 +20,49 @@ use crate::pull::{pg_quote_ident, synced_row_projection_sql};
 use crate::registry::{qualified_relation_name, FieldRegistration, PushPolicy, TableRegistration};
 use crate::spi_helpers::is_lower_uuid;
 
+// Backend-local state cannot be forged by changing a session setting.
+// Keep the guard through constraint flush, including writes by nested triggers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilteredPush {
+    Inactive,
+    // An unfiltered standalone mutation has only the DML exception block.
+    RejectInDml,
+    CheckAtUnitEnd,
+    Rejected,
+}
+
+thread_local! {
+    static FILTERED_PUSH: std::cell::Cell<FilteredPush> = const {
+        std::cell::Cell::new(FilteredPush::Inactive)
+    };
+}
+
+pub(crate) fn note_filter_transition() {
+    match FILTERED_PUSH.get() {
+        FilteredPush::Inactive => (),
+        FilteredPush::RejectInDml => {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+                "push cannot change capture membership"
+            );
+        }
+        FilteredPush::CheckAtUnitEnd | FilteredPush::Rejected => {
+            FILTERED_PUSH.set(FilteredPush::Rejected)
+        }
+    }
+}
+
+fn filtered_push_unit<T>(mode: FilteredPush, body: impl FnOnce() -> T) -> T {
+    if FILTERED_PUSH.get() != FilteredPush::Inactive {
+        pgrx::error!("recursive filtered push")
+    }
+    FILTERED_PUSH.set(mode);
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(body))
+        .finally(|| FILTERED_PUSH.set(FilteredPush::Inactive))
+        .execute()
+}
+
 const FINGERPRINT_ALGORITHM: &str = "sha256";
 const FINGERPRINT_VERSION: i64 = 1;
 const BATCH_FINGERPRINT_DOMAIN: &str = "synchro:v3:push-batch-fingerprint:v1";
@@ -472,8 +515,15 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
             .unwrap_or_else(|_| pgrx::error!("claiming push batch ledger failed"));
 
         let server_time = canonical_server_time();
+        let filtered = registry.values().any(|r| r.capture_filter.is_some());
         let evaluated = if request.atomic == Some(true) {
-            evaluate_atomic_group(client, p_user_id, &request, &evaluation_context)
+            if filtered {
+                filtered_push_unit(FilteredPush::CheckAtUnitEnd, || {
+                    evaluate_atomic_group(client, p_user_id, &request, &evaluation_context)
+                })
+            } else {
+                evaluate_atomic_group(client, p_user_id, &request, &evaluation_context)
+            }
         } else {
             let mut evaluated = Vec::with_capacity(request.mutations.len());
             let mut accepted_mutation_ids: Vec<String> = Vec::new();
@@ -483,14 +533,32 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
                     continue;
                 }
 
-                let evaluation = evaluate_mutation(
-                    client,
-                    p_user_id,
-                    &request.client_id,
-                    mutation,
-                    &evaluation_context,
-                    &accepted_mutation_ids,
-                );
+                let mut evaluate = || {
+                    evaluate_mutation(
+                        client,
+                        p_user_id,
+                        &request.client_id,
+                        mutation,
+                        &evaluation_context,
+                        &accepted_mutation_ids,
+                    )
+                };
+                let evaluation = if !filtered {
+                    evaluate()
+                } else if registry
+                    .get(&mutation.table)
+                    .is_some_and(|r| r.capture_filter.is_some())
+                {
+                    filtered_push_unit(FilteredPush::CheckAtUnitEnd, || {
+                        run_in_subtransaction(|| {
+                            let result = evaluate();
+                            let commit = result.accepted;
+                            (result, commit)
+                        })
+                    })
+                } else {
+                    filtered_push_unit(FilteredPush::RejectInDml, evaluate)
+                };
                 if evaluation.accepted {
                     accepted_mutation_ids.push(mutation.mutation_id.clone());
                 }
@@ -1520,9 +1588,12 @@ fn evaluate_mutation(
         accepted_mutation_ids,
     );
 
-    if existing
-        .as_ref()
-        .is_some_and(RowState::hidden_by_row_security)
+    if (table_reg.capture_filter.is_some()
+        && existing.is_none()
+        && mutation.op != Operation::Insert)
+        || existing
+            .as_ref()
+            .is_some_and(RowState::hidden_by_row_security)
     {
         return policy_evaluation(
             mutation,
@@ -1985,6 +2056,14 @@ fn accepted_evaluation(
     record_id: &str,
     row_identity: Option<Vec<u8>>,
 ) -> EvaluatedMutation {
+    if FILTERED_PUSH.get() == FilteredPush::Rejected {
+        let (pk, value) = mutation_primary_key(mutation);
+        return policy_evaluation(
+            mutation,
+            outcome_schema,
+            registered_target(table_reg, &pk, &value, row_identity),
+        );
+    }
     let fence = load_current_fence_version(client, mutation, table_reg, record_id)
         .unwrap_or_else(|| pgrx::error!("accepted push source write has no version fence"));
     accepted_outcome(
@@ -2015,6 +2094,59 @@ fn accepted_outcome(
     row_identity: Option<Vec<u8>>,
     fence: UnitEndFence,
 ) -> EvaluatedMutation {
+    if let Some(filter) = &table_reg.capture_filter {
+        let row = client
+            .select(
+                &format!(
+                    "SELECT v.row_version::text=$3 AND v.fence_id=f.fence_id
+                    AND f.coverage='pending' AND f.row_version=v.row_version
+                    AND f.relation_id=v.relation_id AND f.transaction_xid=pg_current_xact_id()
+                    AND COALESCE(f.new_record_id,f.old_record_id)=v.record_id AS verified,
+                    CASE WHEN $4 THEN t.{pk} IS NOT NULL AND {predicate} IS TRUE
+                                      AND v.deleted=({deleted})
+                         ELSE t.{pk} IS NULL AND v.deleted END AS authorized
+             FROM synchro.sync_row_versions v
+             JOIN synchro.sync_write_fences f ON f.fence_id=v.fence_id
+             LEFT JOIN {table} t ON t.{pk}=$2::{ty}
+             WHERE v.relation_id=$1::uuid AND v.record_id=$2",
+                    table = qualified_relation_name(
+                        &table_reg.physical_schema,
+                        &table_reg.physical_relation
+                    ),
+                    pk = pg_quote_ident(&table_reg.pk_column),
+                    ty = table_reg.pk_type,
+                    predicate = filter.sql("t"),
+                    deleted = if table_reg.has_deleted_at {
+                        format!(
+                            "t.{} IS NOT NULL",
+                            pg_quote_ident(&table_reg.deleted_at_col)
+                        )
+                    } else {
+                        "false".into()
+                    }
+                ),
+                None,
+                &[
+                    table_reg.relation_id.as_str().into(),
+                    record_id.into(),
+                    fence.version.as_str().into(),
+                    fence.row_present.into(),
+                ],
+            )
+            .unwrap_or_else(|_| pgrx::error!("verifying filtered push failed"))
+            .first();
+        if row.get_by_name::<bool, _>("verified").ok().flatten() != Some(true) {
+            pgrx::error!("filtered push version does not match its fence")
+        }
+        if row.get_by_name::<bool, _>("authorized").ok().flatten() != Some(true) {
+            let (pk, value) = mutation_primary_key(mutation);
+            return policy_evaluation(
+                mutation,
+                outcome_schema,
+                registered_target(table_reg, &pk, &value, row_identity),
+            );
+        }
+    }
     let mut object = base_outcome(
         mutation,
         &outcome_schema,
@@ -2151,10 +2283,30 @@ fn evaluate_atomic_group(
                 .unwrap_or_else(|| pgrx::error!("atomic group has no last mutation")) = failure;
             return (evaluated, false);
         }
-        let evaluated = evaluated
-            .iter()
-            .map(|evaluation| group_end_evaluation(client, evaluation, context))
-            .collect();
+        if FILTERED_PUSH.get() == FilteredPush::Rejected {
+            let last = evaluated.last_mut().expect("nonempty atomic push");
+            let (table, _) = group_evaluation_record(client, last, context);
+            *last = policy_evaluation(
+                &last.mutation,
+                last.outcome_schema.clone(),
+                registered_target(
+                    table,
+                    &last.primary_key_field_id,
+                    &last.primary_key_value,
+                    last.row_identity.clone(),
+                ),
+            );
+            return (evaluated, false);
+        }
+        for index in 0..evaluated.len() {
+            let result = group_end_evaluation(client, &evaluated[index], context);
+            let applied = result.accepted;
+            evaluated[index] = result;
+            if !applied {
+                evaluated.truncate(index + 1);
+                return (evaluated, false);
+            }
+        }
         (evaluated, true)
     });
     let Some(failure) = evaluated.last().filter(|evaluation| !evaluation.accepted) else {
@@ -2318,9 +2470,10 @@ fn reread_group_conflict(
         "",
         &[],
     );
-    if existing
-        .as_ref()
-        .is_some_and(RowState::hidden_by_row_security)
+    if (table_reg.capture_filter.is_some() && existing.is_none())
+        || existing
+            .as_ref()
+            .is_some_and(RowState::hidden_by_row_security)
     {
         return policy_evaluation(
             &failure.mutation,
@@ -2560,12 +2713,20 @@ fn load_existing_record(
         pk = pg_quote_ident(&table_reg.pk_column),
         pk_type = table_reg.pk_type,
     );
-    let sql = format!(
-        "SELECT {deleted_at} AS deleted_at, ({projection})::text AS data
-         {source_rows}",
-        deleted_at = deleted_at_expr,
-        projection = synced_row_projection_sql(table_reg, "t"),
-    );
+    let projection = synced_row_projection_sql(table_reg, "t");
+    let sql = if let Some(filter) = &table_reg.capture_filter {
+        let included = filter.sql("t");
+        format!(
+            "SELECT CASE WHEN {included} IS TRUE THEN {deleted_at_expr} END AS deleted_at,
+                        CASE WHEN {included} IS TRUE THEN ({projection})::text END AS data
+                 {source_rows}"
+        )
+    } else {
+        format!(
+            "SELECT {deleted_at_expr} AS deleted_at, ({projection})::text AS data
+         {source_rows}"
+        )
+    };
     let registered = pg_sys::Oid::from(table_reg.physical_relation_oid);
     if matches!(statement, SourceStatement::Update(_)) {
         // SAFETY: LockRelationOid only takes a lock. The source DML takes the same lock later.
@@ -2642,6 +2803,14 @@ fn load_existing_record(
             })
     };
     let mut source = load_source(false);
+    if table_reg.capture_filter.is_some() && matches!(source, Some((_, None))) {
+        return Some(RowState {
+            data: None,
+            row_version: None,
+            deleted: false,
+            deleted_in_current_tx: false,
+        });
+    }
     let (version, deleted_in_current_tx) = if accepted_mutation_ids.is_empty() {
         let versions = client
             .select(
@@ -2881,9 +3050,14 @@ fn load_current_server_row_json(
     record_id: &str,
     table_reg: &TableRegistration,
 ) -> Option<serde_json::Value> {
+    let restriction = table_reg
+        .capture_filter
+        .as_ref()
+        .map(|f| format!(" AND {}", f.sql("t")))
+        .unwrap_or_default();
     let sql = format!(
         "SELECT ({projection})::text AS data
-         FROM {table} t WHERE {pk} = $1::{pk_type}",
+         FROM {table} t WHERE {pk} = $1::{pk_type}{restriction}",
         projection = synced_row_projection_sql(table_reg, "t"),
         table = qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         pk = pg_quote_ident(&table_reg.pk_column),
@@ -3108,6 +3282,25 @@ fn push_column_value_expr(
     }
 }
 
+// A false RETURNING value is a policy failure even when an INSERT
+// collision would normally be reread. The private assertion raises 42501
+// inside the existing DML exception block, rolling back trigger effects.
+fn filtered_dml(
+    table: &TableRegistration,
+) -> (&'static str, String, std::borrow::Cow<'static, str>) {
+    match &table.capture_filter {
+        None => ("", String::new(), "true".into()),
+        Some(filter) => {
+            let predicate = filter.sql("target");
+            (
+                " AS target",
+                format!(" AND {predicate}"),
+                format!("synchro._require_capture_membership({predicate} IS TRUE)").into(),
+            )
+        }
+    }
+}
+
 fn push_insert(
     client: &mut SpiClient<'_>,
     mutation_id: &str,
@@ -3135,10 +3328,11 @@ fn push_insert(
         )
         .collect::<Vec<_>>()
         .join(", ");
+    let (alias, _, applied) = filtered_dml(table_reg);
     let sql = format!(
-        "INSERT INTO {} ({col_list})
+        "INSERT INTO {}{alias} ({col_list})
          SELECT {select_list} FROM jsonb_populate_record(NULL::{table}, {payload_expr}) r
-         ON CONFLICT ({pk}) DO NOTHING RETURNING true AS applied",
+         ON CONFLICT ({pk}) DO NOTHING RETURNING {applied} AS applied",
         qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         col_list = col_list,
         select_list = select_list,
@@ -3190,10 +3384,11 @@ fn push_update(
             pg_quote_ident(&table_reg.updated_at_col)
         ));
     }
+    let (_, restriction, applied) = filtered_dml(table_reg);
     let sql = format!(
         "UPDATE {} AS target SET {assignments}
          FROM jsonb_populate_record(NULL::{table}, {payload_expr}) r
-         WHERE target.{pk} = $2::{pk_type} RETURNING true AS applied",
+         WHERE target.{pk} = $2::{pk_type}{restriction} RETURNING {applied} AS applied",
         qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         assignments = assignments.join(", "),
         table = qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
@@ -3223,9 +3418,10 @@ fn push_soft_delete(
     } else {
         String::new()
     };
+    let (alias, restriction, applied) = filtered_dml(table_reg);
     let sql = format!(
-        "UPDATE {table} SET {deleted_at} = now(){updated_at}
-         WHERE {pk} = $2::{pk_type} RETURNING true AS applied",
+        "UPDATE {table}{alias} SET {deleted_at} = now(){updated_at}
+         WHERE {pk} = $2::{pk_type}{restriction} RETURNING {applied} AS applied",
         table = qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         deleted_at = pg_quote_ident(&table_reg.deleted_at_col),
         updated_at = updated_at,
@@ -3249,8 +3445,9 @@ fn push_hard_delete(
     table_reg: &TableRegistration,
     mutation_is_push_unit: bool,
 ) -> DmlOutcome {
+    let (alias, restriction, _) = filtered_dml(table_reg);
     let sql = format!(
-        "DELETE FROM {} WHERE {} = $2::{} RETURNING true AS applied",
+        "DELETE FROM {}{alias} WHERE {} = $2::{}{restriction} RETURNING true AS applied",
         qualified_relation_name(&table_reg.physical_schema, &table_reg.physical_relation),
         pg_quote_ident(&table_reg.pk_column),
         table_reg.pk_type,

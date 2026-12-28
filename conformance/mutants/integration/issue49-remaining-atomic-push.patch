@@ -1,27 +1,41 @@
 diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.rs
 --- a/extensions/synchro-pg/src/push.rs
 +++ b/extensions/synchro-pg/src/push.rs
-@@ -483,16 +483,27 @@ fn synchro_push_contract(p_user_id: &str, p_request: pgrx::JsonB) -> String {
-                     continue;
-                 }
- 
--                let evaluation = evaluate_mutation(
--                    client,
--                    p_user_id,
--                    &request.client_id,
--                    mutation,
--                    &evaluation_context,
--                    &accepted_mutation_ids,
--                );
+@@ -543,21 +543,32 @@
+                         &accepted_mutation_ids,
+                     )
+                 };
+-                let evaluation = if !filtered {
+-                    evaluate()
+-                } else if registry
+-                    .get(&mutation.table)
+-                    .is_some_and(|r| r.capture_filter.is_some())
+-                {
+-                    filtered_push_unit(FilteredPush::CheckAtUnitEnd, || {
+-                        run_in_subtransaction(|| {
+-                            let result = evaluate();
+-                            let commit = result.accepted;
+-                            (result, commit)
 +                let evaluation = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-+                    evaluate_mutation(
-+                        client,
-+                        p_user_id,
-+                        &request.client_id,
-+                        mutation,
-+                        &evaluation_context,
-+                        &accepted_mutation_ids,
-+                    )
++                    if !filtered {
++                        evaluate()
++                    } else if registry
++                        .get(&mutation.table)
++                        .is_some_and(|r| r.capture_filter.is_some())
++                    {
++                        filtered_push_unit(FilteredPush::CheckAtUnitEnd, || {
++                            run_in_subtransaction(|| {
++                                let result = evaluate();
++                                let commit = result.accepted;
++                                (result, commit)
++                            })
+                         })
+-                    })
+-                } else {
+-                    filtered_push_unit(FilteredPush::RejectInDml, evaluate)
++                    } else {
++                        filtered_push_unit(FilteredPush::RejectInDml, evaluate)
++                    }
 +                })) {
 +                    Ok(evaluation) => evaluation,
 +                    Err(_) => {
@@ -31,9 +45,6 @@ diff --git a/extensions/synchro-pg/src/push.rs b/extensions/synchro-pg/src/push.
 +                            false,
 +                        )
 +                    }
-+                };
+                 };
                  if evaluation.accepted {
                      accepted_mutation_ids.push(mutation.mutation_id.clone());
-                 }
-                 evaluated.push(evaluation);
-             }

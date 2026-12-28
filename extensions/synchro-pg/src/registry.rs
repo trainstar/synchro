@@ -1,3 +1,4 @@
+use crate::capture_filter::{self, CaptureFilter};
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,7 @@ pub struct TableRegistration {
     pub physical_relation: String,
     pub physical_relation_oid: u32,
     pub replica_identity: String,
+    pub(crate) capture_filter: Option<CaptureFilter>,
     pub composition: CompositionClass,
     pub membership_function: RegisteredFunction,
     pub membership_function_fingerprint: Vec<u8>,
@@ -499,6 +501,74 @@ fn synchro_register_table(
     p_max_scope_fanout: default!(i32, "8"),
     p_affected_scopes: default!(Vec<String>, "'{}'"),
 ) {
+    register_table(
+        p_table_name,
+        p_membership_function,
+        p_composition,
+        p_pk_column,
+        p_updated_at_col,
+        p_deleted_at_col,
+        p_push_policy,
+        p_exclude_columns,
+        p_sync_columns,
+        p_max_scope_fanout,
+        p_affected_scopes,
+        None,
+    )
+}
+
+// The explicit SQL declaration preserves the original overload and lets us
+// check the JSONB size before deserializing the predicate.
+#[pg_extern(sql = false)]
+#[allow(clippy::too_many_arguments)]
+fn synchro_register_table_filtered(
+    p_table_name: Option<&str>,
+    p_membership_function: Option<&str>,
+    p_composition: Option<&str>,
+    p_capture_filter: Option<pgrx::AnyElement>,
+    p_updated_at_col: Option<&str>,
+    p_deleted_at_col: Option<&str>,
+    p_push_policy: Option<&str>,
+    p_exclude_columns: Option<Vec<String>>,
+    p_sync_columns: Option<Vec<String>>,
+    p_max_scope_fanout: Option<i32>,
+    p_affected_scopes: Option<Vec<String>>,
+    p_pk_column: Option<&str>,
+) {
+    fn required<T>(value: Option<T>) -> T {
+        value.unwrap_or_else(|| pgrx::error!("filtered registration arguments must not be null"))
+    }
+    register_table(
+        required(p_table_name),
+        required(p_membership_function),
+        required(p_composition),
+        required(p_pk_column),
+        required(p_updated_at_col),
+        required(p_deleted_at_col),
+        required(p_push_policy),
+        required(p_exclude_columns),
+        required(p_sync_columns),
+        required(p_max_scope_fanout),
+        required(p_affected_scopes),
+        Some(capture_filter::input(required(p_capture_filter))),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_table(
+    p_table_name: &str,
+    p_membership_function: &str,
+    p_composition: &str,
+    p_pk_column: &str,
+    p_updated_at_col: &str,
+    p_deleted_at_col: &str,
+    p_push_policy: &str,
+    p_exclude_columns: Vec<String>,
+    p_sync_columns: Vec<String>,
+    p_max_scope_fanout: i32,
+    p_affected_scopes: Vec<String>,
+    predicate: Option<capture_filter::Predicate>,
+) {
     let actor = unsafe { pg_sys::GetOuterUserId() };
     let policy = PushPolicy::parse(p_push_policy).unwrap_or_else(|| {
         pgrx::error!(
@@ -531,6 +601,36 @@ fn synchro_register_table(
         let affected_scopes = validate_declared_affected_scopes(client, &p_affected_scopes)?;
         let base = latest_complete_generation(client)?;
         let physical = resolve_physical_relation(client, p_table_name)?;
+        if predicate.is_some() {
+            validate_actor_owns_relation(client, actor, physical.oid)?;
+            // SAFETY: Lock the resolved OID, then check the name and metadata again.
+            unsafe {
+                pg_sys::LockRelationOid(physical.oid.into(), pg_sys::ShareRowExclusiveLock as i32)
+            };
+            let locked = resolve_physical_relation(client, p_table_name)?;
+            if locked.oid != physical.oid
+                || locked.replica_identity != physical.replica_identity
+                || locked.schema != physical.schema
+                || locked.relation != physical.relation
+            {
+                pgrx::error!("registration relation changed while acquiring lock")
+            }
+        }
+        let capture_filter = predicate
+            .map(|p| {
+                CaptureFilter::bind(
+                    client,
+                    physical.oid,
+                    p_pk_column,
+                    Some(p_deleted_at_col),
+                    &physical.replica_identity,
+                    p,
+                )
+            })
+            .transpose()?;
+        if capture_filter.is_none() && physical.replica_identity != "d" {
+            pgrx::error!("registered relation requires REPLICA IDENTITY DEFAULT");
+        }
         let logical_table_name = physical.relation.clone();
         let primary_key = load_and_validate_primary_key(client, physical.oid, p_pk_column)?;
         validate_push_policy_key(&policy, &primary_key);
@@ -569,6 +669,9 @@ fn synchro_register_table(
             active_registration_for_logical_name(client, base.generation, &logical_table_name)?;
         if let Some(registration) = existing.as_ref() {
             validate_persisted_registration_metadata(client, registration)?;
+            if registration.capture_filter != capture_filter {
+                pgrx::error!("capture filter cannot change in place")
+            }
         }
         reject_physical_registration_collision(
             client,
@@ -586,6 +689,9 @@ fn synchro_register_table(
                 && registration.pk_type == primary_key.sql_type
                 && registration.pk_portable_type == primary_key.portable_type
         });
+        if capture_filter.is_some() && existing.is_some() && retained.is_none() {
+            pgrx::error!("filtered registration identity cannot change in place")
+        }
         let prepared_generation = if retained.is_none() {
             Some(create_next_generation(client, &base)?)
         } else {
@@ -622,6 +728,7 @@ fn synchro_register_table(
             physical_relation: physical.relation.clone(),
             physical_relation_oid: physical.oid,
             replica_identity: physical.replica_identity.clone(),
+            capture_filter,
             composition,
             membership_function,
             membership_function_fingerprint,
@@ -706,14 +813,15 @@ fn synchro_register_table(
                  exclude_columns,
                  has_updated_at,
                  has_deleted_at,
-                 membership_function_fingerprint
+                 membership_function_fingerprint, capture_filter
              ) VALUES (
                 $1, $2::uuid, 'synced', $3::uuid, $4::uuid, $5, $6, $7, $8::oid,
                  $9::\"char\", $10, $11::oid, $12::name, $13::name, $14, $15,
                   $16, $17, $18::text[], $19, $20, $21, $22::text[], $23::text[], $24, $25,
-                   $26
+                   $26, $27
               )
               ON CONFLICT (registry_generation, relation_id) DO UPDATE SET
+                  capture_filter = EXCLUDED.capture_filter,
                   registration_kind = EXCLUDED.registration_kind,
                   table_id = EXCLUDED.table_id,
                   primary_key_field_id = EXCLUDED.primary_key_field_id,
@@ -769,6 +877,11 @@ fn synchro_register_table(
                 registration.has_updated_at.into(),
                 registration.has_deleted_at.into(),
                 registration.membership_function_fingerprint.clone().into(),
+                registration
+                    .capture_filter
+                    .as_ref()
+                    .map(CaptureFilter::stored)
+                    .into(),
             ],
         )?;
         insert_field_registrations(
@@ -788,7 +901,11 @@ fn synchro_register_table(
         with_registration_actor_ddl(
             actor,
             std::panic::AssertUnwindSafe(|| {
-                ensure_publication_membership(client, &physical)?;
+                ensure_publication_membership(
+                    client,
+                    &physical,
+                    registration.capture_filter.as_ref(),
+                )?;
                 install_capture_triggers(client, &registration)
             }),
         )?;
@@ -836,6 +953,9 @@ fn synchro_register_capture_dependency(
         acquire_source_write_gate(client)?;
         let base = latest_complete_generation(client)?;
         let physical = resolve_physical_relation(client, p_relation_name)?;
+        if physical.replica_identity != "d" {
+            pgrx::error!("registered relation requires REPLICA IDENTITY DEFAULT")
+        }
         let primary_key = load_and_validate_primary_key(client, physical.oid, &capture_key_column)?;
         let capture_fields = build_capture_field_registrations(
             client,
@@ -862,7 +982,7 @@ fn synchro_register_capture_dependency(
                         physical_schema::text AS physical_schema,
                         physical_relation::text AS physical_relation,
                         physical_relation_oid::bigint AS physical_relation_oid,
-                        replica_identity::text AS replica_identity,
+                        replica_identity::text AS replica_identity, capture_filter,
                         composition,
                         membership_function_oid::bigint AS membership_function_oid,
                         membership_function_schema::text AS membership_function_schema,
@@ -888,7 +1008,7 @@ fn synchro_register_capture_dependency(
             )?
             .next()
             .map(|row| {
-                let mut registration = registration_from_row(&row)?;
+                let mut registration = registration_from_row(client, &row)?;
                 registration.fields =
                     load_field_registrations(client, base.generation, &registration.relation_id)?;
                 registration.capture_fields = load_capture_field_registrations(
@@ -937,6 +1057,7 @@ fn synchro_register_capture_dependency(
             physical_schema: physical.schema.clone(),
             physical_relation: physical.relation.clone(),
             physical_relation_oid: physical.oid,
+            capture_filter: None,
             replica_identity: physical.replica_identity.clone(),
             composition: CompositionClass::SingleScope,
             membership_function: RegisteredFunction {
@@ -1018,7 +1139,11 @@ fn synchro_register_capture_dependency(
         with_registration_actor_ddl(
             actor,
             std::panic::AssertUnwindSafe(|| {
-                ensure_publication_membership(client, &physical)?;
+                ensure_publication_membership(
+                    client,
+                    &physical,
+                    registration.capture_filter.as_ref(),
+                )?;
                 install_capture_triggers(client, &registration)
             }),
         )?;
@@ -1056,6 +1181,9 @@ fn synchro_unregister_table(p_table_name: &str) {
         let existing = active_registration_for_unregister(client, base.generation, p_table_name)?
             .unwrap_or_else(|| pgrx::error!("table {:?} is not registered", p_table_name));
         validate_actor_owns_relation(client, actor, existing.physical_relation_oid)?;
+        if let Some(filter) = &existing.capture_filter {
+            validate_filtered_controls(client, &existing, filter)?;
+        }
         validate_actor_owns_registered_membership_function(
             client,
             actor,
@@ -2980,7 +3108,7 @@ fn primary_key_from_rows(
     if !first.is_immediate {
         pgrx::error!("registered relation primary key must not be deferrable");
     }
-    if first.replica_identity != "d" {
+    if !matches!(first.replica_identity.as_str(), "d" | "f") {
         pgrx::error!("registered relation requires REPLICA IDENTITY DEFAULT");
     }
     if first.key_attnum <= 0 {
@@ -3183,7 +3311,7 @@ fn create_next_generation(
             physical_schema,
             physical_relation,
              physical_relation_oid,
-             replica_identity,
+             replica_identity, capture_filter,
              composition,
              membership_function_oid,
              membership_function_schema,
@@ -3214,7 +3342,7 @@ fn create_next_generation(
             physical_schema,
             physical_relation,
              physical_relation_oid,
-             replica_identity,
+             replica_identity, capture_filter,
              composition,
              membership_function_oid,
              membership_function_schema,
@@ -3385,7 +3513,7 @@ pub(crate) fn active_registration_for_logical_name(
                 physical_schema::text AS physical_schema,
                 physical_relation::text AS physical_relation,
                 physical_relation_oid::bigint AS physical_relation_oid,
-                replica_identity::text AS replica_identity,
+                replica_identity::text AS replica_identity, capture_filter,
                 composition,
                 membership_function_oid::bigint AS membership_function_oid,
                 membership_function_schema::text AS membership_function_schema,
@@ -3413,7 +3541,7 @@ pub(crate) fn active_registration_for_logical_name(
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
-    let mut registration = registration_from_row(&row)?;
+    let mut registration = registration_from_row(client, &row)?;
     registration.fields = load_field_registrations(client, generation, &registration.relation_id)?;
     registration.capture_fields =
         load_capture_field_registrations(client, generation, &registration.relation_id)?;
@@ -3455,7 +3583,7 @@ fn active_registration_for_unregister(
                 physical_schema::text AS physical_schema,
                 physical_relation::text AS physical_relation,
                 physical_relation_oid::bigint AS physical_relation_oid,
-                replica_identity::text AS replica_identity,
+                replica_identity::text AS replica_identity, capture_filter,
                 composition,
                 membership_function_oid::bigint AS membership_function_oid,
                 membership_function_schema::text AS membership_function_schema,
@@ -3488,7 +3616,7 @@ fn active_registration_for_unregister(
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
-    let mut registration = registration_from_row(&row)?;
+    let mut registration = registration_from_row(client, &row)?;
     registration.fields = load_field_registrations(client, generation, &registration.relation_id)?;
     registration.capture_fields =
         load_capture_field_registrations(client, generation, &registration.relation_id)?;
@@ -4049,7 +4177,11 @@ pub(crate) fn configured_publication_name() -> String {
 fn ensure_publication_membership(
     client: &mut SpiClient<'_>,
     relation: &PhysicalRelation,
+    filter: Option<&CaptureFilter>,
 ) -> Result<(), spi::Error> {
+    let clause = filter
+        .map(|f| format!(" WHERE ({})", f.sql("")))
+        .unwrap_or_default();
     let publication = configured_publication_name();
     let publication_rows = client.select(
         "SELECT puballtables FROM pg_catalog.pg_publication WHERE pubname = $1",
@@ -4065,7 +4197,7 @@ fn ensure_publication_membership(
         }
     } else {
         let create_sql = format!(
-            "CREATE PUBLICATION {} FOR TABLE {} WITH (publish_via_partition_root = true)",
+            "CREATE PUBLICATION {} FOR TABLE {}{clause} WITH (publish_via_partition_root = true)",
             crate::pull::pg_quote_ident(&publication),
             qualified_relation_name(&relation.schema, &relation.relation),
         );
@@ -4076,7 +4208,7 @@ fn ensure_publication_membership(
     match publication_membership(client, &publication, relation.oid)? {
         PublicationMembership::Absent => {
             let add_sql = format!(
-                "ALTER PUBLICATION {} ADD TABLE {}",
+                "ALTER PUBLICATION {} ADD TABLE {}{clause}",
                 crate::pull::pg_quote_ident(&publication),
                 qualified_relation_name(&relation.schema, &relation.relation),
             );
@@ -4084,6 +4216,7 @@ fn ensure_publication_membership(
             Ok(())
         }
         PublicationMembership::Exact => Ok(()),
+        PublicationMembership::Filtered if filter.is_some() => Ok(()),
         PublicationMembership::Filtered => {
             pgrx::error!("configured publication member must not use a column list or a row filter")
         }
@@ -4296,7 +4429,7 @@ pub(crate) fn remove_retired_capture_configuration(
                 source.physical_schema::text AS physical_schema,
                 source.physical_relation::text AS physical_relation,
                 source.physical_relation_oid::bigint AS physical_relation_oid,
-                source.pk_column,
+                source.pk_column, source.capture_filter IS NOT NULL AS filtered, source.table_name,
                 relation.relowner::bigint AS relation_owner
          FROM synchro.sync_registry source
          LEFT JOIN pg_catalog.pg_class relation
@@ -4341,6 +4474,43 @@ pub(crate) fn remove_retired_capture_configuration(
             .map(checked_oid)
             .map(pg_sys::Oid::from)
             .unwrap_or_else(|| pgrx::error!("retired registration relation no longer exists"));
+        if row.get_by_name::<bool, _>("filtered")? == Some(true) {
+            let table_name = row
+                .get_by_name::<String, _>("table_name")?
+                .unwrap_or_default();
+            let table =
+                active_registration_for_logical_name(client, source_generation, &table_name)?
+                    .unwrap_or_else(|| pgrx::error!("retired filtered registration is missing"));
+            let filter = table
+                .capture_filter
+                .as_ref()
+                .unwrap_or_else(|| pgrx::error!("missing retired filter"));
+            validate_filtered_controls(client, &table, filter)?;
+            with_registration_actor_ddl(
+                owner,
+                std::panic::AssertUnwindSafe(|| {
+                    let name =
+                        qualified_relation_name(&table.physical_schema, &table.physical_relation);
+                    client.update(
+                        &format!(
+                            "ALTER PUBLICATION {} DROP TABLE {name}",
+                            crate::pull::pg_quote_ident(&configured_publication_name())
+                        ),
+                        None,
+                        &[],
+                    )?;
+                    for spec in filtered_triggers(&table, filter) {
+                        client.update(
+                            &format!("DROP TRIGGER {} ON {name}", spec.name),
+                            None,
+                            &[],
+                        )?;
+                    }
+                    Ok::<_, spi::Error>(())
+                }),
+            )?;
+            continue;
+        }
         with_registration_actor_ddl(
             owner,
             std::panic::AssertUnwindSafe(|| remove_capture_configuration(client, &registration)),
@@ -4497,6 +4667,9 @@ fn install_capture_triggers(
     client: &mut SpiClient<'_>,
     registration: &TableRegistration,
 ) -> Result<(), spi::Error> {
+    if let Some(filter) = &registration.capture_filter {
+        return install_filtered_triggers(client, registration, filter);
+    }
     if capture_triggers_match(client, registration)? {
         return Ok(());
     }
@@ -4858,6 +5031,7 @@ fn load_catalog_for_registrations(
           WHERE registry.registry_generation = $1
             AND registry.physical_relation_oid = ANY($3::oid[])
             AND NOT trigger.tgisinternal
+           AND trigger.tgqual IS NULL AND trigger.tgattr = ''::int2vector
            AND namespace.nspname = 'synchro'
            AND trigger.tgname = ANY($2)
          ORDER BY trigger.tgrelid, trigger.tgname",
@@ -4971,6 +5145,12 @@ fn load_catalog_for_registrations(
             });
     }
 
+    for registration in registrations {
+        if let Some(filter) = &registration.capture_filter {
+            validate_filtered_controls(client, registration, filter)?;
+            publication_relations.insert(registration.physical_relation_oid);
+        }
+    }
     Ok(GenerationCatalog {
         relations,
         columns,
@@ -5002,7 +5182,7 @@ fn validate_generation_entries(
                 physical_schema::text AS physical_schema,
                 physical_relation::text AS physical_relation,
                 physical_relation_oid::bigint AS physical_relation_oid,
-                replica_identity::text AS replica_identity,
+                replica_identity::text AS replica_identity, capture_filter,
                 composition,
                  membership_function_oid::bigint AS membership_function_oid,
                  membership_function_schema::text AS membership_function_schema,
@@ -5030,7 +5210,7 @@ fn validate_generation_entries(
     let mut capture_fields = load_capture_field_registrations_for_generation(client, generation)?;
     let mut registrations = Vec::new();
     for row in rows {
-        let mut registration = registration_from_row(&row)?;
+        let mut registration = registration_from_row(client, &row)?;
         registration.fields = fields.remove(&registration.relation_id).unwrap_or_default();
         registration.capture_fields = capture_fields
             .remove(&registration.relation_id)
@@ -5223,7 +5403,7 @@ pub(crate) fn load_registry_generation_entries(
                 physical_schema::text AS physical_schema,
                 physical_relation::text AS physical_relation,
                 physical_relation_oid::bigint AS physical_relation_oid,
-                replica_identity::text AS replica_identity,
+                replica_identity::text AS replica_identity, capture_filter,
                 composition,
                  membership_function_oid::bigint AS membership_function_oid,
                  membership_function_schema::text AS membership_function_schema,
@@ -5251,7 +5431,7 @@ pub(crate) fn load_registry_generation_entries(
     let mut capture_fields = load_capture_field_registrations_for_generation(client, generation)?;
     let mut registrations = Vec::new();
     for row in rows {
-        let mut registration = registration_from_row(&row)?;
+        let mut registration = registration_from_row(client, &row)?;
         registration.fields = fields.remove(&registration.relation_id).unwrap_or_default();
         registration.capture_fields = capture_fields
             .remove(&registration.relation_id)
@@ -5351,7 +5531,9 @@ fn validate_persisted_registration_metadata_from_catalog(
     {
         pgrx::error!("registry primary key field identity is invalid");
     }
-    if registration.replica_identity != "d" {
+    if registration.replica_identity != "d"
+        && !(registration.capture_filter.is_some() && registration.replica_identity == "f")
+    {
         pgrx::error!("registry replica identity is invalid");
     }
     if !matches!(
@@ -5847,6 +6029,7 @@ fn same_registration_content(left: &TableRegistration, right: &TableRegistration
         && left.physical_schema == right.physical_schema
         && left.physical_relation == right.physical_relation
         && left.physical_relation_oid == right.physical_relation_oid
+        && left.capture_filter == right.capture_filter
         && left.replica_identity == right.replica_identity
         && left.composition == right.composition
         && left.membership_function == right.membership_function
@@ -5886,7 +6069,10 @@ fn same_capture_field_content(
     left == right
 }
 
-fn registration_from_row(row: &SpiHeapTupleData<'_>) -> Result<TableRegistration, spi::Error> {
+fn registration_from_row(
+    client: &SpiClient<'_>,
+    row: &SpiHeapTupleData<'_>,
+) -> Result<TableRegistration, spi::Error> {
     let registry_generation = row
         .get_by_name::<i64, &str>("registry_generation")?
         .unwrap_or_else(|| pgrx::error!("registry entry has no generation"));
@@ -6005,7 +6191,21 @@ fn registration_from_row(row: &SpiHeapTupleData<'_>) -> Result<TableRegistration
         .get_by_name::<bool, &str>("has_deleted_at")?
         .unwrap_or_else(|| pgrx::error!("registry entry has no deleted_at state"));
 
+    let capture_filter = row
+        .get_by_name::<pgrx::JsonB, _>("capture_filter")?
+        .map(|stored| {
+            CaptureFilter::load(
+                client,
+                checked_oid(physical_relation_oid),
+                &pk_column,
+                has_deleted_at.then_some(deleted_at_col.as_str()),
+                &replica_identity,
+                stored,
+            )
+        })
+        .transpose()?;
     Ok(TableRegistration {
+        capture_filter,
         registry_generation,
         relation_id,
         registration_kind,
@@ -6163,6 +6363,9 @@ fn validate_capture_triggers_from_catalog(
     registration: &TableRegistration,
     catalog: &GenerationCatalog,
 ) -> Result<(), spi::Error> {
+    if registration.capture_filter.is_some() {
+        return Ok(());
+    }
     let triggers = catalog
         .triggers
         .get(&registration.physical_relation_oid)
@@ -6747,4 +6950,253 @@ fn ensure_required_sync_column(
     Err(format!(
         "table {table_name} {label} column {column_name} must be part of the synced column set"
     ))
+}
+
+const FILTERED_FENCE: &str = "synchro_capture_fence_filtered";
+
+struct FilteredTrigger {
+    name: &'static str,
+    function: &'static str,
+    kind: i32,
+    qualification: Option<String>,
+    arguments: Vec<String>,
+}
+
+fn filtered_triggers(r: &TableRegistration, filter: &CaptureFilter) -> Vec<FilteredTrigger> {
+    let pk = crate::pull::pg_quote_ident(&r.pk_column);
+    let old = filter.sql("old");
+    let new = filter.sql("new");
+    let args = vec![
+        r.relation_id.clone(),
+        "synced".into(),
+        r.table_id.clone(),
+        serde_json::to_string(&r.capture_key_columns).expect("key columns"),
+        if r.has_deleted_at {
+            r.deleted_at_col.clone()
+        } else {
+            String::new()
+        },
+    ];
+    let fence = |name, kind, when| FilteredTrigger {
+        name,
+        function: FILTERED_FENCE,
+        kind,
+        qualification: Some(when),
+        arguments: args.clone(),
+    };
+    vec![
+        FilteredTrigger {
+            name: PRIMARY_KEY_GUARD_TRIGGER,
+            function: PRIMARY_KEY_GUARD_TRIGGER,
+            kind: 17,
+            qualification: Some(format!("old.{pk} IS DISTINCT FROM new.{pk}")),
+            arguments: vec![r.pk_column.clone()],
+        },
+        FilteredTrigger {
+            name: CAPTURE_TRUNCATE_TRIGGER,
+            function: CAPTURE_TRUNCATE_TRIGGER,
+            kind: 34,
+            qualification: None,
+            arguments: vec![r.relation_id.clone()],
+        },
+        fence(
+            "synchro_capture_fence_insert_in",
+            5,
+            format!("{new} IS TRUE"),
+        ),
+        fence(
+            "synchro_capture_fence_update_in_in",
+            17,
+            format!("{old} IS TRUE AND {new} IS TRUE"),
+        ),
+        fence(
+            "synchro_capture_fence_update_in_out",
+            17,
+            format!("{old} IS TRUE AND {new} IS NOT TRUE"),
+        ),
+        fence(
+            "synchro_capture_fence_update_out_in",
+            17,
+            format!("{old} IS NOT TRUE AND {new} IS TRUE"),
+        ),
+        fence(
+            "synchro_capture_fence_delete_in",
+            9,
+            format!("{old} IS TRUE"),
+        ),
+    ]
+}
+
+fn filtered_triggers_match(
+    client: &SpiClient<'_>,
+    r: &TableRegistration,
+    specs: &[FilteredTrigger],
+) -> Result<Option<bool>, spi::Error> {
+    let names = specs
+        .iter()
+        .map(|s| s.name.to_owned())
+        .chain([CAPTURE_FENCE_TRIGGER.to_owned()])
+        .collect::<Vec<_>>();
+    let rows = client.select(
+        "SELECT tgname::text, tgtype::int, tgargs, tgnargs::int, tgqual::text,
+                tgenabled = 'O' AND tgattr = ''::int2vector AND tgconstraint = 0
+                AND NOT tgisinternal AND NOT tgdeferrable AND NOT tginitdeferred
+                AND p.pronargs=0 AND p.prorettype='pg_catalog.trigger'::regtype AS valid,
+                p.proname::text, n.nspname::text
+         FROM pg_catalog.pg_trigger t
+         JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE tgrelid = $1::oid AND (tgname = ANY($2) OR
+             (n.nspname = 'synchro' AND p.proname IN ('synchro_capture_fence',
+              'synchro_capture_fence_filtered','synchro_primary_key_guard','synchro_capture_truncate_guard')))",
+        None,
+        &[i64::from(r.physical_relation_oid).into(), names.into()],
+    )?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if rows.len() != specs.len() {
+        return Ok(Some(false));
+    }
+    let relation = qualified_relation_name(&r.physical_schema, &r.physical_relation);
+    for row in rows {
+        let name = row.get_by_name::<String, _>("tgname")?.unwrap_or_default();
+        let Some(spec) = specs.iter().find(|s| s.name == name) else {
+            return Ok(Some(false));
+        };
+        let args = spec
+            .arguments
+            .iter()
+            .flat_map(|s| s.bytes().chain([0]))
+            .collect::<Vec<_>>();
+        let qual = row.get_by_name::<String, _>("tgqual")?;
+        let matches = match (&spec.qualification, qual) {
+            (None, None) => true,
+            (Some(expected), Some(actual)) => {
+                capture_filter::matches_catalog(&relation, expected, true, &actual)
+            }
+            _ => false,
+        };
+        if !matches
+            || row.get_by_name::<bool, _>("valid")? != Some(true)
+            || row.get_by_name::<String, _>("nspname")?.as_deref() != Some("synchro")
+            || row.get_by_name::<String, _>("proname")?.as_deref() != Some(spec.function)
+            || row.get_by_name::<i32, _>("tgtype")? != Some(spec.kind)
+            || row.get_by_name::<i32, _>("tgnargs")? != Some(spec.arguments.len() as i32)
+            || row.get_by_name::<Vec<u8>, _>("tgargs")? != Some(args)
+        {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
+}
+
+fn install_filtered_triggers(
+    client: &mut SpiClient<'_>,
+    r: &TableRegistration,
+    filter: &CaptureFilter,
+) -> Result<(), spi::Error> {
+    let specs = filtered_triggers(r, filter);
+    if let Some(valid) = filtered_triggers_match(client, r, &specs)? {
+        if !valid {
+            pgrx::error!("registered relation has incompatible capture triggers")
+        }
+        return Ok(());
+    }
+    let relation = qualified_relation_name(&r.physical_schema, &r.physical_relation);
+    for spec in specs {
+        let (event, level) = match spec.kind {
+            5 => ("AFTER INSERT", "ROW"),
+            17 => ("AFTER UPDATE", "ROW"),
+            9 => ("AFTER DELETE", "ROW"),
+            34 => ("BEFORE TRUNCATE", "STATEMENT"),
+            _ => unreachable!(),
+        };
+        let when = spec
+            .qualification
+            .map(|q| format!("WHEN ({q})"))
+            .unwrap_or_default();
+        let args = spec
+            .arguments
+            .iter()
+            .map(|s| capture_filter::literal(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        client.update(
+            &format!(
+                "CREATE TRIGGER {} {event} ON {relation} FOR EACH {level} {when}
+                 EXECUTE FUNCTION synchro.{}({args})",
+                spec.name, spec.function
+            ),
+            None,
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn filtered_publication_matches(
+    client: &SpiClient<'_>,
+    r: &TableRegistration,
+    filter: &CaptureFilter,
+) -> Result<bool, spi::Error> {
+    let rows = client.select(
+        "SELECT m.prqual::text FROM pg_catalog.pg_publication p
+            JOIN pg_catalog.pg_publication_rel m ON m.prpubid=p.oid
+            WHERE p.pubname=$1 AND m.prrelid=$2::oid AND m.prattrs IS NULL
+            AND NOT p.puballtables AND p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication_namespace WHERE pnpubid=p.oid)
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_publication_rel member
+                WHERE member.prpubid = p.oid AND (member.prattrs IS NOT NULL OR NOT EXISTS (
+                    SELECT 1 FROM synchro.sync_registry r
+                    JOIN synchro.sync_registry_generations g ON g.generation = r.registry_generation
+                    WHERE g.state IN ('active', 'pending') AND r.physical_relation_oid = member.prrelid
+                ))
+            )",
+        None,
+        &[
+            configured_publication_name().into(),
+            i64::from(r.physical_relation_oid).into(),
+        ],
+    )?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(false);
+    };
+    let relation = qualified_relation_name(&r.physical_schema, &r.physical_relation);
+    Ok(row
+        .get_by_name::<String, _>("prqual")?
+        .is_some_and(|q| capture_filter::matches_catalog(&relation, &filter.sql(""), false, &q)))
+}
+
+fn validate_filtered_controls(
+    client: &SpiClient<'_>,
+    r: &TableRegistration,
+    filter: &CaptureFilter,
+) -> Result<(), spi::Error> {
+    if !filtered_publication_matches(client, r, filter)? {
+        pgrx::error!("filtered publication membership mismatch")
+    }
+    if filtered_triggers_match(client, r, &filtered_triggers(r, filter))? != Some(true) {
+        pgrx::error!("filtered capture trigger mismatch")
+    }
+    Ok(())
+}
+
+pub(crate) fn filtered_health(
+    client: &SpiClient<'_>,
+    generation: i64,
+) -> Result<(bool, bool), spi::Error> {
+    let registrations =
+        load_registry_generation_entries(client, generation, true, false)?.registrations;
+    let mut publication = true;
+    let mut triggers = true;
+    for r in &registrations {
+        if let Some(filter) = &r.capture_filter {
+            publication &= filtered_publication_matches(client, r, filter)?;
+            triggers &=
+                filtered_triggers_match(client, r, &filtered_triggers(r, filter))? == Some(true);
+        }
+    }
+    Ok((publication, triggers))
 }

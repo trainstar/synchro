@@ -183,7 +183,7 @@ SELECT
            OR relation.relname::text <> registry.physical_relation::text
            OR relation.relkind NOT IN ('r', 'p')
            OR relation.relreplident <> registry.replica_identity
-           OR registry.replica_identity <> 'd'
+           OR (registry.capture_filter IS NULL AND registry.replica_identity <> 'd')
            OR NOT EXISTS (
                SELECT 1
                FROM pg_catalog.pg_index primary_index
@@ -288,7 +288,11 @@ SELECT
             JOIN pg_catalog.pg_publication_rel member
               ON member.prpubid = publication.oid
             WHERE member.prattrs IS NOT NULL
-               OR member.prqual IS NOT NULL
+               OR (member.prqual IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM active_registry a JOIN synchro.sync_registry r
+                     ON r.registry_generation = a.generation
+                   WHERE r.physical_relation_oid = member.prrelid AND r.capture_filter IS NOT NULL
+               ))
         )
         AND NOT EXISTS (
             SELECT 1
@@ -315,12 +319,14 @@ SELECT
               )
         )
     ) AS publication_valid,
+    (SELECT max(r.registry_generation) FROM active_registry a JOIN synchro.sync_registry r
+       ON r.registry_generation = a.generation WHERE r.capture_filter IS NOT NULL) AS filtered_generation,
     NOT EXISTS (
         SELECT 1
         FROM active_registry
         JOIN synchro.sync_registry registry
           ON registry.registry_generation = active_registry.generation
-        WHERE (
+        WHERE registry.capture_filter IS NULL AND ((
             SELECT count(*)
             FROM pg_catalog.pg_trigger trigger
             JOIN pg_catalog.pg_proc function ON function.oid = trigger.tgfoid
@@ -341,7 +347,7 @@ SELECT
             WHERE trigger.tgrelid = registry.physical_relation_oid
               AND NOT trigger.tgisinternal
               AND trigger.tgname = 'synchro_primary_key_guard'
-              AND trigger.tgenabled = 'O'
+              AND trigger.tgenabled = 'O' AND trigger.tgqual IS NULL AND trigger.tgattr = ''::int2vector
               AND trigger.tgtype::integer = 19
               AND trigger.tgnargs = 1
               AND trigger.tgargs = pg_catalog.convert_to(registry.pk_column, 'UTF8')
@@ -357,7 +363,7 @@ SELECT
             WHERE trigger.tgrelid = registry.physical_relation_oid
               AND NOT trigger.tgisinternal
               AND trigger.tgname = 'synchro_capture_fence'
-              AND trigger.tgenabled = 'O'
+              AND trigger.tgenabled = 'O' AND trigger.tgqual IS NULL AND trigger.tgattr = ''::int2vector
               AND trigger.tgtype::integer = 29
               AND trigger.tgnargs = 5
               AND trigger.tgargs = pg_catalog.convert_to(registry.relation_id::text, 'UTF8')
@@ -399,14 +405,14 @@ SELECT
             WHERE trigger.tgrelid = registry.physical_relation_oid
               AND NOT trigger.tgisinternal
               AND trigger.tgname = 'synchro_capture_truncate_guard'
-              AND trigger.tgenabled = 'O'
+              AND trigger.tgenabled = 'O' AND trigger.tgqual IS NULL AND trigger.tgattr = ''::int2vector
               AND trigger.tgtype::integer = 34
               AND trigger.tgnargs = 1
               AND trigger.tgargs = pg_catalog.convert_to(registry.relation_id::text, 'UTF8')
                                    || pg_catalog.decode('00', 'hex')
               AND namespace.nspname = 'synchro'
               AND function.proname = 'synchro_capture_truncate_guard'
-        ) <> 1
+        ) <> 1)
     ) AS capture_triggers_valid,
     EXISTS (
         SELECT 1
@@ -968,14 +974,27 @@ fn load_raw_readiness(
         _ => return Err("poison readiness state is incomplete".to_string()),
     };
 
+    let (publication, triggers) = match optional_value::<i64>(&row, "filtered_generation")? {
+        None => (true, true),
+        Some(generation) => PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+            crate::push::run_in_subtransaction(|| {
+                (
+                    crate::registry::filtered_health(client, generation).unwrap_or((false, false)),
+                    true,
+                )
+            })
+        }))
+        .catch_others(|_| (false, false))
+        .execute(),
+    };
     Ok(RawReadiness {
         database_matches: required_bool(&row, "database_matches")?,
         extension_matches: required_bool(&row, "extension_matches")?,
         registry_generation_valid: required_bool(&row, "registry_generation_valid")?,
         schema_generation_consistent: required_bool(&row, "schema_generation_consistent")?,
         relation_identity_valid: required_bool(&row, "relation_identity_valid")?,
-        publication_valid: required_bool(&row, "publication_valid")?,
-        capture_triggers_valid: required_bool(&row, "capture_triggers_valid")?,
+        publication_valid: publication && required_bool(&row, "publication_valid")?,
+        capture_triggers_valid: triggers && required_bool(&row, "capture_triggers_valid")?,
         replication_slot_valid: required_bool(&row, "replication_slot_valid")?,
         worker_state_valid: required_bool(&row, "worker_state_valid")?,
         poison_clear: required_bool(&row, "poison_clear")?,

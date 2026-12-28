@@ -1575,6 +1575,11 @@ pub(crate) fn hydrate_records(
         "NULL::text".into()
     };
 
+    let restriction = table_reg
+        .capture_filter
+        .as_ref()
+        .map(|filter| format!(" AND {}", filter.sql("t")))
+        .unwrap_or_default();
     // Build hydration query.
     let query = format!(
         "SELECT {key_text} AS id, \
@@ -1585,7 +1590,7 @@ pub(crate) fn hydrate_records(
          FROM {table} t \
          LEFT JOIN sync_row_versions v \
            ON v.relation_id = $2::uuid AND v.record_id = {key_text} \
-         WHERE {key_text} = ANY($1)",
+         WHERE {key_text} = ANY($1){restriction}",
         key_text =
             crate::registry::key_output_sql(&format!("t.{}", pg_quote_ident(&table_reg.pk_column))),
         projection = synced_row_projection_sql(table_reg, "t"),

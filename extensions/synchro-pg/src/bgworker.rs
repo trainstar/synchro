@@ -84,6 +84,8 @@ struct RegistryActivation {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FenceMessage {
+    #[serde(default, deserialize_with = "deserialize_filter_exit")]
+    filter_exit: bool,
     fence_id: String,
     dml_ordinal: u64,
     registration_kind: String,
@@ -98,6 +100,14 @@ struct FenceMessage {
     old_capture_key: Option<serde_json::Value>,
     new_capture_key: Option<serde_json::Value>,
     row_version: String,
+}
+
+fn deserialize_filter_exit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if bool::deserialize(d)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("invalid filter exit"))
+    }
 }
 
 struct ApplicableEvent<'a> {
@@ -3894,6 +3904,9 @@ fn materialize_transaction(
         .map_err(|_| failure("validation_failed", transaction.commit_lsn))?;
 
     if existing_transaction(client, &stream_generation, transaction)? {
+        let messages = parse_fence_messages(transaction)?;
+        verify_exit_messages(client, messages.iter().filter(|m| m.filter_exit))
+            .map_err(|_| failure("fence_correlation_failed", transaction.commit_lsn))?;
         reconcile_replay_counts(client, &stream_generation, transaction)?;
         repair_same_position_poison(client, &stream_generation, transaction.commit_lsn)?;
         return Ok(MaterializedTransaction {
@@ -4904,7 +4917,9 @@ fn parse_fence_messages(transaction: &WalTransaction) -> Result<Vec<FenceMessage
             }
             _ => false,
         };
-        if fence.dml_ordinal != expected_ordinal
+        if (fence.filter_exit
+            && (fence.registration_kind != "synced" || fence.operation != "delete"))
+            || fence.dml_ordinal != expected_ordinal
             || !shape_valid
             || !ids.insert(fence.fence_id.clone())
         {
@@ -5167,6 +5182,9 @@ fn correlate_event_rows<'a>(
                     .then_some(registration.table_id.as_str())
             || !(fence_names_relation(fence, &event.relation)
                 || partition_fences.contains(&(fence.physical_relation_oid, event.relation.oid)))
+            || (fence.filter_exit
+                && (registration.capture_filter.is_none()
+                    || event.operation != ChangeOperation::Delete))
             || fence.operation != operation_name
             || fence.old_record_id != old_record_id
             || fence.new_record_id != new_record_id
@@ -5242,6 +5260,48 @@ fn pair_fences_by_row_identity(
         .map(|identity| unpaired.get_mut(identity)?.pop())
         .collect::<Option<Vec<_>>>()?;
     unpaired.values().all(Vec::is_empty).then_some(pairs)
+}
+
+// A message cannot authorize a reversible deletion. Check both presence
+// and absence against durable, immutable fence identities, even on replay.
+fn verify_filter_exit_witnesses(
+    client: &SpiClient<'_>,
+    events: &[ApplicableEvent<'_>],
+) -> Result<(), String> {
+    let filtered = events
+        .iter()
+        .filter(|e| e.registration.capture_filter.is_some())
+        .map(|e| e.fence);
+    verify_exit_messages(client, filtered)
+}
+
+fn verify_exit_messages<'a>(
+    client: &SpiClient<'_>,
+    fences: impl Iterator<Item = &'a FenceMessage>,
+) -> Result<(), String> {
+    let (ids, exits): (Vec<_>, Vec<_>) =
+        fences.map(|f| (f.fence_id.as_str(), f.filter_exit)).unzip();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let invalid = || "filter exit correlation failed".to_string();
+    let params = [ids.into(), exits.into()];
+    let valid = client.select(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM unnest($1::uuid[], $2::boolean[]) i(fence_id, is_exit)
+             LEFT JOIN synchro.sync_filter_exits x USING(fence_id)
+             LEFT JOIN synchro.sync_write_fences f USING(fence_id)
+             WHERE (x.fence_id IS NOT NULL) <> i.is_exit
+                OR (i.is_exit AND (f.registration_kind <> 'synced' OR f.operation <> 'delete'
+                    OR x.relation_id <> f.relation_id OR x.record_id IS DISTINCT FROM f.old_record_id))
+         ) AS valid",
+        None,
+        &params,
+    ).map_err(|_| invalid())?.first().get_one::<bool>().map_err(|_| invalid())?;
+    if valid != Some(true) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // The candidate only observes durable evidence. Active coverage belongs to
@@ -5324,6 +5384,7 @@ fn reconcile_fences(target: FenceTarget<'_>, rows: &[ApplicableEvent<'_>]) -> Re
     };
     for (chunk, batch) in rows.chunks(JSONB_BATCH_SIZE).enumerate() {
         Spi::connect_mut(|client| {
+            verify_filter_exit_witnesses(client, batch)?;
             let arrays = column_arrays!(
                 batch,
                 |v| fences = v.fence.fence_id.as_str(),
@@ -6425,13 +6486,25 @@ fn write_synced_current_batches<'conn>(
             }
             ProjectionTarget::Candidate { bootstrap_id, .. } => {
                 params.push(bootstrap_id.into());
+                let remove_edges = if writes.filtered_delete {
+                    "WITH removed_edges AS (
+                        DELETE FROM synchro.sync_stream_reset_membership_edges edge
+                        USING unnest($1::uuid[], $2::text[]) AS input(relation_id, record_id)
+                        WHERE edge.reset_id = $3::uuid AND edge.relation_id = input.relation_id
+                          AND edge.record_id = input.record_id
+                     ) "
+                } else {
+                    ""
+                };
                 client.update(
-                    "DELETE FROM synchro.sync_stream_reset_captured_rows captured
+                    &format!(
+                        "{remove_edges}DELETE FROM synchro.sync_stream_reset_captured_rows captured
                  USING unnest($1::uuid[], $2::text[]) AS input(relation_id, record_id)
                  WHERE captured.reset_id = $3::uuid
                    AND captured.relation_id = input.relation_id
                    AND captured.record_id = input.record_id
-                 RETURNING captured.record_id",
+                 RETURNING captured.record_id"
+                    ),
                     None,
                     &params,
                 )
@@ -6717,6 +6790,21 @@ fn persist_events_and_projections(
                     &mut CurrentPlans::default(),
                 )?;
             }
+            if let ProjectionTarget::Candidate { bootstrap_id, .. } = target {
+                if !page.exits.is_empty() {
+                    client
+                        .update(
+                            "DELETE FROM synchro.sync_stream_reset_row_versions v
+                         USING synchro.sync_filter_exits x
+                         WHERE x.fence_id = ANY($1::uuid[]) AND v.reset_id = $2::uuid
+                           AND v.relation_id = x.relation_id AND v.record_id = x.record_id
+                           AND NOT v.deleted",
+                            None,
+                            &[page.exits.into(), bootstrap_id.into()],
+                        )
+                        .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
+                }
+            }
             Ok(page.persisted)
         })?;
         persisted.direct_impacts.extend(batch.direct_impacts);
@@ -6730,11 +6818,13 @@ fn persist_events_and_projections(
 
 #[derive(Default)]
 struct CurrentWrites {
+    filtered_delete: bool,
     upserts: Vec<Rc<SyncedProjection>>,
     deletes: Vec<(String, String)>,
 }
 
 struct ProjectionPage {
+    exits: Vec<String>,
     persisted: PersistedEvents,
     current: HashMap<u64, CurrentWrites>,
 }
@@ -7139,6 +7229,7 @@ fn fold_projection_page(
         if let Some(projection) = row {
             writes.upserts.push(projection);
         } else if initially_present_synced.contains(&key) {
+            writes.filtered_delete |= registry[key.0].capture_filter.is_some();
             writes
                 .deletes
                 .push((registry[key.0].relation_id.clone(), key.1));
@@ -7158,7 +7249,19 @@ fn fold_projection_page(
 
     write_synced_projection_batches(client, target, transaction, &synced_projections)?;
     write_capture_projection_batches(client, target, transaction, &capture_projections)?;
-    let versions = candidate_versions.into_values().collect::<Vec<_>>();
+    // The fold has already selected the last event per key. Stage live
+    // versions before captured rows, but remove exit versions after their
+    // dependent rows and membership edges.
+    let mut exits = Vec::new();
+    let versions = candidate_versions
+        .into_values()
+        .filter(|e| {
+            if e.fence.filter_exit {
+                exits.push(e.fence.fence_id.clone());
+            }
+            !e.fence.filter_exit
+        })
+        .collect::<Vec<_>>();
     write_candidate_row_version_batches(client, target, transaction, &versions)?;
     write_capture_current_batches(
         client,
@@ -7180,6 +7283,7 @@ fn fold_projection_page(
         })
         .collect();
     Ok(ProjectionPage {
+        exits,
         current,
         persisted: PersistedEvents {
             direct_impacts: impacts,
@@ -9028,6 +9132,7 @@ mod tests {
             physical_relation: "docs".to_string(),
             physical_relation_oid: 1,
             replica_identity: "f".to_string(),
+            capture_filter: None,
             composition: synchro_core::contract::CompositionClass::SingleScope,
             membership_function: crate::registry::RegisteredFunction {
                 oid: 1,
