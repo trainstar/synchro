@@ -3,92 +3,49 @@ title: Architecture Overview
 description: Synchro’s extension-based server architecture and the boundaries between the extension, host layer, and native clients.
 ---
 
-Synchro uses an extension-based server architecture.
+Follow one note from a phone to PostgreSQL and back to another phone. Each step has a durable home, so a lost HTTP connection doesn’t lose the edit.
 
-The authoritative server-side sync contract runs inside PostgreSQL. Host layers stay thin and replaceable. Native clients own local SQLite, queueing, scheduling, and safe apply.
-
-The current release architecture is:
-
-- `extensions/synchro-core` owns shared deterministic sync semantics
-- `extensions/synchro-pg` owns PostgreSQL-near execution, scope materialization, and synced CRUD application
-- `api/go` is one host layer for transport, auth integration, and HTTP translation
-- native clients own local SQLite, queueing, scheduling, and safe apply
-- React Native is a bridge over the native clients, not an independent sync engine
+1. **Edit locally.** Swift or Kotlin writes the note and queues its mutation in one SQLite transaction. React Native calls the same native engines. They schedule sync and apply incoming rows without queuing them as new edits.
+2. **Push.** The Go adapter authenticates the request and passes the canonical user ID to PostgreSQL. The extension checks the write, applies it under the configured policies, and records the outcome for retries.
+3. **Capture.** The extension reads the write-ahead log (WAL), updates projections, and records which scopes changed. Writes made directly in PostgreSQL enter the same capture path.
+4. **Pull.** A live notification can wake the second client. It pulls from its per-scope cursors, verifies the results, and applies them to SQLite. When incremental sync can’t continue, the client explicitly rebuilds the affected scope.
 
 ## Why this shape
 
-This architecture exists to keep:
+PostgreSQL already has the rows, roles, and transaction boundaries. Keeping the sync rules there reduces round trips and lets you replace the HTTP layer without moving durable state. See [Why Synchro](/synchro/architecture/why-synchro/) for the costs of this design.
 
-- the server-side sync contract in the database layer
-- the host layer thin and replaceable
-- sync semantics close to the data
-- native SDK behavior consistent
-- the hot path low in round trips
+| Package | Responsibility |
+| --- | --- |
+| `extensions/synchro-core` | Deterministic sync rules shared by server code |
+| `extensions/synchro-pg` | PostgreSQL execution, change capture, scope materialization, and synced CRUD |
+| `api/go` | HTTP translation, authentication, and live notifications |
+| Swift and Kotlin SDKs | SQLite, durable queues, scheduling, and safe local apply |
+| React Native | Bridge to the native SDKs |
 
 ## Core design choices
 
-- deterministic server-defined scopes
-- server-defined synced column sets for registered PostgreSQL tables
-- extension-side change capture and materialization
-- per-scope cursors and explicit rebuild
-- full synced CRUD for synced tables
-- the exact protocol version 3 portable type vocabulary in manifests and wire values; clients reject aliases, alternate casing, and physical database type names
-- SQL migration based configuration, with structured defaults and custom SQL escape hatches
+Define registered tables, synced columns, and deterministic scope rules in SQL migrations. Start with the structured defaults and use custom SQL functions when membership depends on application data. Push-enabled tables support inserts, updates, and deletes.
+
+Protocol version 3 uses an exact portable type vocabulary for both manifests and wire values. Clients reject aliases, alternate casing, and physical database type names.
 
 ## Architecture guides
 
-The core architectural guidance is split into dedicated pages:
-
-- [Scope modeling](/synchro/architecture/scope-modeling/)
-- [Portable seeds](/synchro/architecture/portable-seeds/)
-- [Auth integration](/synchro/architecture/auth-integration/)
+Start with rows and readers, then decide what to bundle and how to authenticate requests.
 
 ## Scope model at a glance
 
-The most important selective-sync rule is still:
+**Membership** selects the scopes that contain a row. **Assignment** selects the scopes a user receives. Connect and pull combine the default identity scope (`user:{user_id}`), shared scopes, explicit grants, and assignment function results. Naming a custom scope alone grants no access.
 
-- optimize for low row-change fanout, not low total scope count
-
-Recommended baseline:
-
-- private data can use the default identity scope `user:{user_id}`
-- shared data lives in shared scopes such as `templates_public`
-- one local SQLite table may be fed by both shared and private scopes
-
-Row membership and client assignment are different operations.
-A membership function selects the scopes that contain a row.
-Connect and pull assign the authenticated user's identity scope, registered shared scopes, explicit user grants, and the results of the registered assignment function.
-A custom scope name does not assign itself to a client.
-
-This page is only the mental model. Detailed operational guidance, grouping rules, and anti-patterns live in [Scope modeling](/synchro/architecture/scope-modeling/).
+One SQLite table can combine private templates with a shared `templates_public` catalog. A catalog edit then changes one shared scope regardless of the number of readers. [Scope modeling](/synchro/architecture/scope-modeling/) shows how to limit this fanout.
 
 ## Portable seeds at a glance
 
-Portable seeds let you bundle:
-
-- the canonical synced-table schema
-- optional server-declared portable scopes
-- continuation metadata so clients can sync forward after login
-
-They are generated by trusted tooling and do not accept JWT input.
-
-Detailed rules live in [Portable seeds](/synchro/architecture/portable-seeds/).
+Bundle a SQLite database with the canonical schema, optional portable shared scopes, and receipts for continuing sync after login. [Portable seeds](/synchro/architecture/portable-seeds/) explains how the trusted exporter builds it without a JWT.
 
 ## Auth integration at a glance
 
-The reference Go host layer supports:
-
-- trusted upstream auth
-- direct JWT validation
-
-Use trusted upstream auth when the product API already authenticates requests and resolves canonical user identities.
-
-Detailed wiring guidance lives in [Auth integration](/synchro/architecture/auth-integration/).
+Already authenticate requests in your API? Pass the canonical identity through a trusted resolver. Otherwise, the Go adapter can validate JWTs directly. [Auth integration](/synchro/architecture/auth-integration/) covers both paths.
 
 ## Specification
 
-The detailed architectural contract is published in:
-
-- [Principles](/synchro/spec/00-principles/)
-- [State Machines](/synchro/spec/03-state-machines/)
-- [Invariants](/synchro/spec/04-invariants/)
+Read the [principles](/synchro/spec/00-principles/) for the design constraints, [state machines](/synchro/spec/03-state-machines/) for transitions, and [invariants](/synchro/spec/04-invariants/) for the guarantees each transition must preserve.

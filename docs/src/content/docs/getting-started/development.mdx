@@ -3,14 +3,11 @@ title: Local development
 description: Prepare disposable PostgreSQL fixtures and run the supported contributor checks.
 ---
 
-Use this guide to develop Synchro itself.
-For application integration, start with [First synchronization](/synchro/getting-started/quickstart/).
+Working on an app? Start with [First synchronization](/synchro/getting-started/quickstart/). To change Synchro itself, branch from `master` and target your pull request there. Run Make commands from the repository root.
 
-Run Make commands from the repository root.
-Create ordinary work branches from `dev` and target their pull requests at `dev`.
-`master` is the stable default branch, not the target for unfinished development.
-The integration setup creates test tables, grants, registrations, and seed data.
-Never point it at a production database or a database with application data.
+:::danger[Use an empty, disposable database]
+Integration setup creates tables, grants, registrations, and seed data. Keep production and application databases out of these checks.
+:::
 
 ## Tools
 
@@ -20,23 +17,13 @@ Never point it at a production database or a database with application data.
 | Swift and iOS | macOS, Xcode, Swift 6, an installed iOS simulator |
 | Kotlin and Android | JDK 17, Android SDK, platform tools, the required emulator image |
 | React Native | Node 22.20.0, Corepack/Yarn 4.11.0, the platform tools above, CocoaPods for iOS |
-| Documentation | Node 22.12 or later in the supported Node 22 line, npm, Python 3 |
+| Documentation | Node 22.23.4 or later, npm 9.6.5 or later, Python 3 |
 
-Configure pgrx for the PostgreSQL installation you will use.
-`PGRX_PG_CONFIG` must name that installation's executable `pg_config`.
-The default comes from the `pg18` entry in `~/.pgrx/config.toml`.
-The pgrx configuration and actual binaries must refer to the same PostgreSQL installation.
+**PostgreSQL.** Configure pgrx and set `PGRX_PG_CONFIG` to the executable `pg_config` for that installation. The default comes from the `pg18` entry in `~/.pgrx/config.toml`. Check that it matches the binaries you run.
 
-Android targets use `ANDROID_HOME` for the SDK and `ANDROID_JAVA_HOME` for JDK 17.
-Set both to your installed tool locations.
-Install the SDK platform and build-tools versions declared in the Android Gradle projects.
-Start the emulator required by the selected test target.
+**Android.** Point `ANDROID_HOME` at the SDK and `ANDROID_JAVA_HOME` at JDK 17. Install the platform and build tools declared in the Gradle projects, then start the emulator for your target. The CI runner verifies the size and SHA-256 of `$ANDROID_HOME/.synchro-cache/16428233/emulator.zip` before each installation. Remove that cached archive if verification reports damage.
 
-The CI emulator runner caches its pinned archive at `$ANDROID_HOME/.synchro-cache/16428233/emulator.zip`.
-It verifies the archive size and SHA-256 before each installation.
-Remove that cache file if validation reports damaged bytes.
-
-Install the React Native workspace dependencies before bridge checks:
+**React Native.** Install the workspace dependencies before running bridge checks.
 
 ```sh
 cd clients/react-native
@@ -47,7 +34,7 @@ cd ../..
 
 ## Checks without a running server
 
-Choose the checks relevant to your change:
+Pick the targets for your change and installed platforms. The complete Candidate workflow covers additional environments.
 
 ```sh
 make test-rust-core
@@ -57,12 +44,9 @@ make test-rn-unit
 make docs-build
 ```
 
-Run only platform targets supported by your installed toolchain.
-These commands do not replace the complete Candidate workflow.
-
 ## Prepare integration artifacts
 
-Build fresh immutable artifacts in a clean checkout:
+Start from a clean checkout so each immutable artifact matches the source you’re testing.
 
 ```sh
 make conformance-adapter-artifact
@@ -71,29 +55,19 @@ make conformance-pg18-extension-test-artifact
 make conformance-update-baseline-extension-artifact
 ```
 
-The extension update tests need the bundles from `make conformance-update-baseline-extension-artifact`.
-Set `SYNCHRO_CONFORMANCE_UPDATE_BASELINE_EXTENSION_ARTIFACT` to the baseline bundle.
-Set `SYNCHRO_CONFORMANCE_UPDATE_ORIGIN_EXTENSION_ARTIFACTS` to the directory of later released origins.
-`extensions/synchro-pg/update-origins.json` pins each later released origin by version and archive digest.
-The artifact targets refuse to replace existing output directories.
-After implementation changes, use a fresh worktree and rebuild the artifacts rather than accidentally testing stale output.
-The update baseline and origin bundles are pinned published release assets.
-The other artifacts are local test inputs, not a published release.
+Artifact targets refuse to overwrite existing directories. After implementation changes, rebuild in a fresh worktree so the results reflect the new code.
+
+For extension updates, `make conformance-update-baseline-extension-artifact` retrieves pinned published assets. Set `SYNCHRO_CONFORMANCE_UPDATE_BASELINE_EXTENSION_ARTIFACT` to the baseline bundle and `SYNCHRO_CONFORMANCE_UPDATE_ORIGIN_EXTENSION_ARTIFACTS` to the directory of later origins. `extensions/synchro-pg/update-origins.json` pins their versions and archive digests. The other targets build local test inputs.
 
 ## Start a disposable database
 
-In the first terminal, run:
+**Terminal 1.** Keep the provisioner running. It creates an isolated instance, role credentials, and a private connection file under `.ignore/r2/tmp/local-postgres` by default.
 
 ```sh
 make local-postgres-run
 ```
 
-Keep this process running.
-It creates an isolated PostgreSQL instance, role credentials, and a private connection file.
-The default state directory is `.ignore/r2/tmp/local-postgres`.
-Wait until its `attach.env` and `postgres.url` files exist.
-
-In a second terminal at the repository root, load that fixture:
+**Terminal 2.** Wait for `attach.env` and `postgres.url`, then load both from the repository root.
 
 ```sh
 export SYNCHRO_ATTACH_DIR="$PWD/.ignore/r2/tmp/local-postgres"
@@ -105,12 +79,11 @@ export ADAPTER_TEST_URL="$(cat "$SYNCHRO_ATTACH_DIR/postgres.url")"
 export SYNCHRO_TEST_JWT_SECRET="$(cat "$SYNCHRO_CONFORMANCE_JWT_SECRET_FILE")"
 ```
 
-Do not print or commit these values.
-The connection file authorizes test setup in this disposable instance.
+The connection file authorizes test setup. Never print or commit these values.
 
 ## Run integration checks
 
-The native and bridge Make targets prepare and start their adapter as needed:
+The native and bridge targets start their own adapter. Run them sequentially if they share a fixture, simulator, emulator, or package output.
 
 ```sh
 make test-swift
@@ -119,25 +92,17 @@ make test-rn-e2e-ios
 make test-rn-e2e-android
 ```
 
-Run these sequentially when they share the fixture, simulator, emulator, or package output.
-Use [conformance guidance](https://github.com/trainstar/synchro/blob/dev/conformance/README.md) for focused selectors and server-side suites.
-
-For manual requests, start the foreground adapter instead:
+For focused selectors and server suites, see [conformance guidance](https://github.com/trainstar/synchro/blob/master/conformance/README.md). To send requests manually, start the foreground adapter.
 
 ```sh
 make synchrod-pg-test-serve
 ```
 
-It prepares the disposable integration schema before listening on port 8091.
-Add `CLIENT_DATASET=1` to also prepare the synthetic training dataset in `conformance/dataset` and its authored seed.
-That dataset registers the shared `catalog` scope, so every user in that database receives it.
-Do not run another adapter owner on that port.
-The helper rejects an occupied port rather than terminating its owner.
+The helper prepares the integration schema before listening on port 8091. Leave that port free. The helper rejects an occupied port and leaves its owner running. Add `CLIENT_DATASET=1` for the synthetic training data and authored seed in `conformance/dataset`. This registers `catalog` as a shared scope for every user in the database.
 
 ## Run a CI job locally
 
-Each test job in `.github/workflows/ci.yml` calls one `make ci-<job>` target.
-Run the same target to run the same test commands as CI:
+Mirror the tool and device setup in `.github/workflows/ci.yml` before running the matching Make target. The workflow also manages database startup, shutdown, and artifact uploads.
 
 ```sh
 make ci-source-quality
@@ -149,17 +114,9 @@ make test-rn-e2e-android-build
 make ci-candidate-rn-android
 ```
 
-The workflow file keeps only tool setup, device setup, database start and stop, and artifact upload.
-Install the tools and boot the device that the job sets up before you run its target.
-The server candidate target creates its API-test fixture after the Rust targets.
-It stops that fixture before the independent black-box and integration mutation targets.
-Do not start a separate fixture for the server candidate target.
-Failed API fixture logs remain under `.ignore/r2/tmp/candidate-server-adapter.*`.
+**Server.** Let `make ci-candidate-server` manage its own fixture. It fetches pinned update baselines on every run, creates the API fixture after the Rust targets, and stops it before the independent black-box and integration mutation checks. Failed fixture logs remain under `.ignore/r2/tmp/candidate-server-adapter.*`.
 
-The native candidate targets need a disposable database.
-They read its URL from `ADAPTER_TEST_URL` and its `attach.env` file from `WARM_CONNECT_ENV_FILE`.
-
-For a native candidate database on this machine, start it as CI does:
+**Native clients.** Supply the disposable database URL in `ADAPTER_TEST_URL` and its `attach.env` path in `WARM_CONNECT_ENV_FILE`. For a local background fixture, use the CI startup sequence.
 
 ```sh
 make local-postgres-start
@@ -167,23 +124,14 @@ export ADAPTER_TEST_URL="$(cat .ignore/r2/tmp/local-postgres/postgres.url)"
 export WARM_CONNECT_ENV_FILE="$PWD/.ignore/r2/tmp/local-postgres/attach.env"
 ```
 
-For a database on another machine, set `ADAPTER_TEST_URL` to its URL.
-Set `WARM_CONNECT_ENV_FILE` to a local copy of its `attach.env` file.
-After the run, stop the fixture with `make synchrod-pg-test-stop` and `make local-postgres-stop`.
-
-`make ci-candidate-server` fetches the pinned update baseline bundles again on each run.
+For a remote fixture, use its URL and a local copy of its `attach.env`. After a local background run, stop the adapter with `make synchrod-pg-test-stop`, then run `make local-postgres-stop`.
 
 ## Stop and clean up
 
-Stop the adapter before the database:
+For the two-terminal setup, stop the adapter first.
 
 ```sh
 make synchrod-pg-test-stop
 ```
 
-Then press Control-C in the first terminal.
-The provisioner closes its database and removes its generated credentials.
-Do not terminate unrelated port owners or delete another process's state directory.
-
-Local logs, credentials, build output, and test reports must remain outside tracked source.
-Use [RELEASE.md](https://github.com/trainstar/synchro/blob/master/RELEASE.md) for release operations.
+Press Control-C in terminal 1. The provisioner closes its database and removes generated credentials. Leave unrelated processes and their state directories alone. Keep logs, credentials, build output, and reports out of tracked source. See [RELEASE.md](https://github.com/trainstar/synchro/blob/master/RELEASE.md) for release operations.

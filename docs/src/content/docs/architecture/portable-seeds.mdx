@@ -3,44 +3,23 @@ title: Portable Seeds
 description: How Synchro generates and consumes bundled SQLite seed databases.
 ---
 
-Synchro supports generating a client-compatible SQLite seed directly from PostgreSQL.
-
-The generator lives at:
-
-- `api/go/cmd/synchro-seed`
+Ship the template catalog with your app and let people browse it before their first network request. A portable seed is a ready-to-open SQLite file. After login the client can pick up changes since export.
 
 ## What the generator does
 
-The portable seed generator is trusted tooling. It connects directly to PostgreSQL and builds a SQLite database that native clients can open immediately.
+The trusted exporter in `api/go/cmd/synchro-seed` connects directly to PostgreSQL. Protocol version 3 keeps the entire export in one `SERIALIZABLE READ ONLY DEFERRABLE` transaction. Every page comes from WAL-materialized projections at the same durable stream boundary.
 
-Protocol version 3 generation rules:
-
-- the entire export uses one `SERIALIZABLE READ ONLY DEFERRABLE` PostgreSQL transaction
-- the export reads WAL-materialized projections at one durable stream boundary, never independent live pages
-- the SQLite schema comes from one verified immutable schema manifest
-- only explicitly server-declared portable shared scopes are exported
-- every seeded row includes its opaque server version and verified SHA-256 row digest
-- every portable scope includes verified cardinality, scope digest, provenance, and an opaque portable seed receipt
-- publication occurs atomically only after row, scope, metadata, and SQLite integrity verification
-- the finalized database requires no WAL or shared-memory sidecar file
-
-If no portable scopes are configured, the generator falls back to a schema-only seed.
+- One verified immutable manifest defines the SQLite schema. Without any portable scopes, the file contains just the schema and required metadata.
+- Only shared scopes explicitly marked portable can contribute rows. Each row carries its opaque server version and verified SHA-256 digest. Each scope carries verified cardinality, digest, provenance, and an opaque receipt.
+- The exporter verifies rows, scopes, metadata, and SQLite integrity before publishing the file atomically. You can distribute it without WAL or shared-memory sidecars.
 
 ## What it does not do
 
-The portable seed generator does not:
-
-- accept a JWT
-- export auth-scoped user data
-- create a separate client sync mode
-
-Clients still log in normally, connect normally, and reconcile with the server on first use.
+The exporter accepts no JWT and leaves private user data out of the bundle. Clients still sign in, connect, and reconcile through the normal protocol.
 
 ## Generate a seed
 
-Run this example in Bash on the tutorial server, from its repository checkout.
-It requires Go 1.25 and the database created by [Server setup](/synchro/getting-started/server-setup/).
-Create a separate export login. Neither the adapter nor the application owner needs seed-export authority.
+Run these Bash commands from the checkout on the [tutorial server](/synchro/getting-started/server-setup/) with Go 1.25. Give export privileges to a separate login. Keep them off the adapter and application owner.
 
 ```sh
 sudo -u postgres createuser --host /var/run/postgresql --port 55432 \
@@ -63,24 +42,13 @@ make build-seed
 )
 ```
 
-The generator reads `DATABASE_URL` when `--database-url` is absent.
-The subshell discards its password after generation.
-For deployment, use a dedicated login with `synchro_seed` membership.
-Obtain its credential from your secret manager. Do not put database
-credentials in a seed artifact, application bundle, source file, or command
-history. The export accepts no user JWT.
+Without `--database-url`, the generator reads `DATABASE_URL`. The subshell discards the password on exit. In deployment, get credentials for a dedicated `synchro_seed` member from your secret manager. Keep credentials out of seeds, app bundles, source files, and command history.
 
 ## Configure a client seed
 
-Set `seedDatabasePath` before the first open. The SDK validates and atomically
-copies the seed only when the destination database does not exist. Later opens
-keep the existing local database and do not overwrite pending intent.
+Set `seedDatabasePath` before the first open. If the destination doesn’t exist, the SDK validates the seed and copies it atomically. Later opens preserve the existing database and pending edits. Add the following settings to the [client initialization examples](/synchro/clients/consumption/), using the same variables.
 
-The following snippets show only the `seedDatabasePath` addition. Apply it to
-the complete client initialization in [Client consumption](/synchro/clients/consumption/).
-The variables in each snippet come from that prior initialization.
-
-For Swift, pass an absolute bundled-file path:
+In Swift, use the absolute path to the bundled file.
 
 ```swift
 let config = SynchroConfig(
@@ -93,8 +61,7 @@ let config = SynchroConfig(
 )
 ```
 
-For Kotlin, copy the bundled asset to an application-private file before
-creating `SynchroClient`, then pass that file's absolute path:
+In Kotlin, copy the asset to an app-private file and pass its absolute path when creating `SynchroClient`.
 
 ```kotlin
 val config = SynchroConfig(
@@ -107,7 +74,7 @@ val config = SynchroConfig(
 )
 ```
 
-For React Native, pass an asset name or an absolute seed path:
+React Native accepts an asset name or an absolute path.
 
 ```ts
 const client = new SynchroClient({
@@ -126,34 +93,23 @@ fallback. Do not call `initialize()` until the seed asset is present.
 
 ## Client behavior after login
 
-When clients open a portable seed:
+The SDK keeps the schema and uses each verified seeded version as the compare-and-swap base for offline updates and deletes. A receipt can’t serve as a runtime cursor. Authenticated `connect` checks the receipt, assignment, schema, generations, boundary, cardinality, and checksum.
 
-- they keep the seeded schema
-- they keep the seeded portable rows
-- they use each verified seeded row version as the compare-and-swap base for offline update or delete capture
-- they treat each embedded continuation value as a portable seed receipt, not a runtime cursor
-- authenticated `connect` verifies the receipt, current assignment, schema, generations, boundary, cardinality, and checksum
-- only successful validation converts the receipt into a user-bound and client-bound incremental cursor
-- an unassigned seeded scope loses seed provenance and only unchanged zero-provenance cache rows; pending authored intent and its application-visible local row state remain for normal authorization and explicit outcome
-- an assigned stale or unverifiable scope loses only continuation state, reconciles eligible pending intent under push-first ordering, and then rebuilds
-- auth-scoped user data arrives through normal sync after login
+| Result | What happens locally |
+| --- | --- |
+| Assigned and valid | Keep the rows. The server converts the receipt to an incremental cursor bound to this user and client. |
+| Assigned but stale or unverifiable | Drop only continuation state, reconcile eligible pending writes first, then rebuild. |
+| Unassigned | Remove seed provenance. Delete only unchanged cache rows with no remaining provenance. Keep pending edits and their visible local rows for normal authorization and an explicit server outcome. |
 
-This is a warm-start path, not a second protocol.
+Private user data arrives through normal sync after login.
 
 ## When to use portable seeds
 
-Portable seeds are useful when you want:
-
-- faster first app start
-- installer-time or bundle-time content available immediately
-- less initial schema work on device
-- shared portable data available before the first round trip completes
+Bundle a schema to reduce setup work at first launch. Include portable reference data when the installer needs it immediately or a large first download would keep someone waiting.
 
 ## Relationship to scope modeling
 
-Portable seeds contain the same shared runtime scopes clients keep syncing later.
-
-Do not invent seed-only scope copies for bundling. If a dataset belongs in a shared runtime scope, that is the scope the seed should export.
+Export the same shared scopes clients will sync after login. Separate seed-only copies would give the client a different history to continue from.
 
 ## Read next
 

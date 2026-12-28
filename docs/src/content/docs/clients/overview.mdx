@@ -3,44 +3,24 @@ title: Client SDKs
 description: Native-first client engines for Swift and Kotlin, with React Native as a bridge over them.
 ---
 
-Synchro's client story is native-first.
-
-Swift and Kotlin are real sync engines, not thin wrappers over a generic client. React Native exposes the same product surface through a bridge over those native engines.
-
-Synchro currently ships three client surfaces:
-
-- Swift for Apple platforms
-- Kotlin for Android
-- React Native as a bridge over the native SDKs
+Choose [Swift](/synchro/clients/consumption/#swift) for iOS, [Kotlin](/synchro/clients/consumption/#kotlin) for Android, or [React Native](/synchro/clients/consumption/#react-native) for a shared JavaScript app. All three let you query and edit a local SQLite database while offline.
 
 ## Native SDK responsibilities
 
-The native SDKs own:
-
-- local SQLite access
-- local mutation capture
-- durable queueing
-- background and foreground sync scheduling
-- applying server state without echo loops
-
-They do not define server sync semantics. They execute the server contract locally and productize the offline runtime for the app.
+Swift and Kotlin capture mutations alongside local edits, keep them in a durable queue, and schedule foreground and background sync. PostgreSQL decides which writes to accept. The SDK applies the server’s answer without queuing a second edit for the same change.
 
 ## Retained mutation inspection
 
-`inspectRetainedMutationRecords()` returns every retained queue record, which
-includes local terminal states such as `exceeds_push_limit`. Each value is a
-`RetainedMutationInspection`, which is one of these records:
+Use `inspectRetainedMutationRecords()` to investigate an edit that hasn’t reached another device. It includes every retained queue record, even local terminal outcomes like `exceeds_push_limit`. Filter by status to see unresolved work.
 
-- A current record holds a `PendingMutationInspection` with its table ID,
-  primary-key binding, authored schema, and authored field values.
-- A legacy record holds a `LegacyMutationInspection`. It comes from a queue
-  that existed before the mutation ledger. It has only the stored fields. The
-  binding fields and authored values are absent.
+Each `RetainedMutationInspection` has one of two forms.
 
-The SDK does not fill the absent legacy fields with placeholder values. A
-record with only some bindings fails inspection. The Kotlin ledger requires
-every binding, so Kotlin returns only current records. To select the unresolved
-queue, filter the records by status.
+| Form | Available data |
+| --- | --- |
+| Current (`PendingMutationInspection`) | Table ID, primary-key binding, authored schema, and authored field values |
+| Legacy (`LegacyMutationInspection`) | Only the fields stored before the mutation ledger. Bindings and authored values are absent. |
+
+Partial bindings fail inspection. The SDK never invents missing values. Kotlin’s queue requires complete bindings, so its retained mutations are always current.
 
 ```swift
 for record in try client.inspectRetainedMutationRecords() {
@@ -60,24 +40,13 @@ client.inspectRetainedMutationRecords().forEach { record ->
 }
 ```
 
-`inspectRejectedMutationRecords()` returns every retained terminal outcome as a
-`RetainedRejectionInspection`:
+For terminal rejections, call `inspectRejectedMutationRecords()`. Each `RetainedRejectionInspection` holds either a `RejectedMutationInspection` with both the exact mutation and rejection JSON, or a `LegacyRejectionInspection` with only the fields stored before the ledger. One JSON value without the other fails inspection.
 
-- A current record holds a `RejectedMutationInspection` with the exact mutation
-  JSON and rejection JSON.
-- A legacy record holds a `LegacyRejectionInspection`. It comes from a rejection
-  table that existed before the mutation ledger. It has only the stored fields.
-  The mutation JSON and rejection JSON are absent.
-
-A rejected record with only one of the two JSON values fails inspection.
-
-React Native returns the same records. A record has `representation: "current"`
-with the current fields, or `representation: "legacy"` with the stored fields only.
+React Native exposes the same distinction through `representation: "current"` or `representation: "legacy"`.
 
 ### Deprecated inspection methods
 
-These methods keep their published signatures and behavior. Existing code
-compiles without a change. Use the record methods above for new code.
+Existing callers can keep these signatures. Use the replacements for new code, especially when opening databases created by older versions.
 
 | Deprecated method | Result | Legacy record | Replacement |
 |---|---|---|---|
@@ -85,73 +54,30 @@ compiles without a change. Use the record methods above for new code.
 | `inspectRetainedMutations()` | current records, including local terminal states | fails with an invalid-response error | `inspectRetainedMutationRecords()` |
 | `inspectRejectedMutations()` | current rejected records | fails with an invalid-response error | `inspectRejectedMutationRecords()` |
 
-The failure on a legacy record is the published behavior. The deprecated
-methods do not drop a legacy record, and they do not fill its absent fields.
-Swift can hold a legacy import from a pre-ledger queue. Kotlin can hold only a
-legacy rejection. React Native forwards the native result.
+A legacy record raises an error in these older APIs. They never silently omit a record or fill in missing fields. Swift can import a pre-ledger queue. Kotlin can retain legacy rejections only. React Native forwards the native result.
 
 ## React Native boundary
 
-React Native exposes the same product surface as the native SDKs, but it must remain a bridge.
-
-SQL calls cross the bridge as SQL strings plus native typed bind arrays. Query results come back as native row objects. The bridge does not serialize SQL params or SQL rows through JSON, so positional `null` bind values are preserved on iOS and Android.
-
-It does not own:
-
-- queue semantics
-- rebuild semantics
-- conflict semantics
-- server protocol interpretation
+SQL crosses the bridge as a string and a typed bind array. Results return as native row objects. Avoiding JSON serialization preserves positional `null` binds on both platforms. The underlying SDK handles queueing, rebuilds, conflicts, and protocol interpretation.
 
 ## Installation notes
 
-- Swift is released through Swift Package Manager from the repo root `Package.swift`
-- Kotlin is released from `clients/kotlin/synchro`
-- React Native is released from `clients/react-native`
-- [Client consumption](/synchro/clients/consumption/) has copyable local and
-  published installation declarations, writable database requirements, and a
-  first-sync flow.
+Use the root `Package.swift` for Swift Package Manager. Kotlin builds from `clients/kotlin/synchro` and React Native from `clients/react-native`. [Client consumption](/synchro/clients/consumption/) walks through local and published packages, writable paths, and first sync.
 
 ## Client guides
 
-- [Client consumption](/synchro/clients/consumption/)
-- [Application SQL limits](/synchro/clients/application-sql/)
-- [Portable seeds](/synchro/architecture/portable-seeds/)
-- [Client contract](/synchro/spec/02-client-contract/)
+Check [application SQL limits](/synchro/clients/application-sql/) before sharing statements across platforms. For initial data and lifecycle guarantees see [portable seeds](/synchro/architecture/portable-seeds/) and the [client contract](/synchro/spec/02-client-contract/).
 
 ## Seeded database support
 
-The native SDKs support copying a preinitialized SQLite database into place before first open.
+Bundle a SQLite file built with `api/go/cmd/synchro-seed` to reduce first-launch work and traffic. The SDK copies the file before the first open. It contains the schema and any explicitly portable shared scopes. Without those scopes you get the schema alone.
 
-Use this for:
-
-- warm-starting the synced-table schema
-- bundling portable reference data or other installer-time content you want available immediately
-- reducing first-start schema work and initial traffic
-
-Generate the seed artifact with:
-
-- `api/go/cmd/synchro-seed`
-
-Current seed rules:
-
-- the generator may include schema plus explicitly server-declared portable scopes
-- if no portable scopes are declared, the generator produces schema-only output
-- the SDKs keep rows for assigned valid portable scopes; unassigned scopes lose seed provenance and only unchanged cache rows while pending authored intent and application-visible local row state remain for explicit server outcome
-- first authenticated connect validates each seed receipt before issuing a user-bound and client-bound runtime cursor; stale assigned scopes lose only continuation state and rebuild after push-first intent reconciliation
-- auth-scoped user data still arrives through normal sync after login
+At authenticated connect, a valid receipt for an assigned scope becomes a cursor bound to the user and client. A stale assigned scope loses continuation state and rebuilds after pending writes reconcile. An unassigned scope loses seed provenance and only unchanged cache rows with no remaining provenance. The client preserves pending edits and their visible rows for an explicit server outcome. Private data arrives through normal sync after login.
 
 ## React Native on iOS
 
-The current iOS integration requires both Synchro and GRDB in the application
-Podfile. See [Client consumption](/synchro/clients/consumption/#react-native-ios-podfile-requirements)
-for the exact published and local declarations.
+Include both Synchro and GRDB in your app’s Podfile. See the [published and local declarations](/synchro/clients/consumption/#react-native-ios-podfile-requirements).
 
 ## Specification
 
-The SDK contract is defined in:
-
-- [Client consumption](/synchro/clients/consumption/)
-- [Client Contract](/synchro/spec/02-client-contract/)
-- [State Machines](/synchro/spec/03-state-machines/)
-- [Schema Evolution](/synchro/spec/05-schema-evolution/)
+Pair the [setup examples](/synchro/clients/consumption/) with the [client contract](/synchro/spec/02-client-contract/), [state machines](/synchro/spec/03-state-machines/), and [schema evolution rules](/synchro/spec/05-schema-evolution/).

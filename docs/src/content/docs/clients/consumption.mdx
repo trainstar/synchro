@@ -1,41 +1,27 @@
 ---
-title: Client Consumption
+title: Install a client
 description: Install a Synchro client, open a durable local database, and complete the first sync.
 ---
 
-This guide starts after [Server setup](/synchro/getting-started/server-setup/).
-It uses that guide's `synchro_quickstart` database, `alice` identity,
-`user:alice` scope, and `notes` table.
+Start with the `alice` token and `synchro_quickstart` database from [server setup](/synchro/getting-started/server-setup/). Choose [Swift](#swift), [Kotlin](#kotlin), or [React Native](#react-native). Each walkthrough reads Alice’s note from `user:alice`, pauses sync, edits the note locally, and reconnects.
 
 ## Choose an artifact source
 
-Use local artifacts before Synchro `0.4.0-rc.5` is published. Use the published commands
-only after the matching release artifact is available. Both paths use Synchro
-`0.4.0-rc.5` and the same client APIs.
-
-Build local artifacts from this repository:
+Until Synchro `0.4.0-rc.5` ships, stage the packages from this checkout. Use these artifacts instead of linking raw source directories into an app. The published declarations below use the same APIs and become available with the matching release.
 
 ```sh
 make local-consumer-artifacts
 ```
 
-This creates:
-
-- Apple package files in `dist/local-consumer/apple/Synchro`
-- a Kotlin Maven repository in `dist/local-consumer/maven`
-- `dist/local-consumer/npm/trainstar-synchro-react-native-0.4.0-rc.5.tgz`
-
-Do not link raw source directories into another application. The staged
-artifacts are the supported pre-release path.
-
-| Surface | Local artifact | Published artifact after release |
+| Surface | Staged under `dist/local-consumer/` | Published after release |
 | --- | --- | --- |
-| Swift | local package path | Git tag `v0.4.0-rc.5` |
-| CocoaPods | local pod path | Git tag `v0.4.0-rc.5` |
-| Kotlin | local Maven repository | Maven Central `fit.trainstar:synchro:0.4.0-rc.5` |
-| React Native | local `.tgz` | npm `@trainstar/synchro-react-native@0.4.0-rc.5` |
+| Swift Package Manager and CocoaPods | `apple/Synchro` | Git tag `v0.4.0-rc.5` |
+| Kotlin | `maven` | Maven Central `fit.trainstar:synchro:0.4.0-rc.5` |
+| React Native | `npm/trainstar-synchro-react-native-0.4.0-rc.5.tgz` | npm `@trainstar/synchro-react-native@0.4.0-rc.5` |
 
 ## Prerequisites
+
+Each installation needs a private writable database file, a stable client ID, and a callback returning Alice’s access token. The example `appVersion` of `0.3.0` matches the tutorial adapter’s minimum app version. Keep JWTs out of source control.
 
 - Swift clients require Swift 6 and iOS 17 or later.
 - Kotlin clients require Android API 24 or later and JDK 17. Follow the [Android toolchain upgrade](#android-toolchain-upgrade).
@@ -43,30 +29,20 @@ artifacts are the supported pre-release path.
 - React Native 0.88.0 requires React 19.3.0 and Node `^22.13.0 || ^24.3.0 || >=26.0.0`.
 - React Native 0.82.1 iOS applications require the [fmt backport](/synchro/reference/support-policy/#react-native-0821-fmt-backport) with Xcode 27.
 - Applications built with Xcode 27 must adopt the [UIKit scene lifecycle](https://developer.apple.com/documentation/uikit/transitioning-to-the-uikit-scene-based-life-cycle).
-- The repository React Native development toolchain is pinned to Node `22.20.0`
-  in `clients/react-native/.nvmrc`. This pin is for repository development.
-  It does not raise the published package floor.
-- Each client needs a writable private database path, a stable client ID, and
-  an authentication callback that returns an access token for `alice`.
 
-The tutorial adapter uses `http://127.0.0.1:8091`. Use that address only for
-the local development adapter. Android emulators must use
-`http://10.0.2.2:8091` instead. A physical device must use a reachable HTTPS
-endpoint, not a host loopback address.
+Use Node `22.20.0` for repository React Native development (`clients/react-native/.nvmrc`). That pin leaves the published package minimum unchanged.
+
+Use `http://127.0.0.1:8091` for the local tutorial and `http://10.0.2.2:8091` from an Android emulator. Physical devices need a reachable HTTPS endpoint. Reserve cleartext traffic for local development.
 
 ## Swift
 
 ### Swift 6 callback upgrade
 
-The Apple SDK and React Native iOS bridge compile in Swift 6 language mode.
-Native change, query, status, sync-event, and conflict callbacks require `@Sendable` closures.
+The Apple SDK and React Native iOS bridge use Swift 6 language mode. For native change, query, status, sync-event, and conflict callbacks, pass `@Sendable` closures. Capture immutable Sendable values or synchronized Sendable owners and update actor-isolated state on its owning actor. Retain subscriptions until observation ends, then call `cancel()`.
 
-Capture immutable Sendable values or synchronized Sendable owners in these callbacks.
-Use the owning actor to change actor-isolated state.
-Keep each callback subscription until observation ends, then call `cancel()`.
-Call `close()` when the client is no longer required.
+### Add the Swift package
 
-Add the package to `Package.swift` after Synchro `v0.4.0-rc.5` is published:
+After Synchro `v0.4.0-rc.5` ships, pin the exact release in `Package.swift`.
 
 ```swift
 dependencies: [
@@ -83,14 +59,13 @@ targets: [
 ]
 ```
 
-For local development, replace the remote dependency with:
+For a local build, replace only the remote package declaration with the staged path.
 
 ```swift
 .package(path: "/absolute/path/to/synchro/dist/local-consumer/apple/Synchro")
 ```
 
-Open a client from a writable Application Support path. The function performs
-the first sync before it returns:
+This helper opens a writable database in Application Support and returns the running client after the offline round trip. To verify a second client, stop after the first query and inspect the incoming body before making another edit.
 
 ```swift
 import Foundation
@@ -161,12 +136,12 @@ func openNotesClient(
 
 ### Swift AsyncSequence observation
 
-Use `watchStream` and `statusStream` to consume reactive query snapshots and sync status updates concurrently with Swift structured concurrency (`.bufferingNewest(1)`):
+Observe the notes and sync status in separate tasks. Both streams use `.bufferingNewest(1)`, so a slow consumer sees the latest snapshot.
 
 ```swift
 let notesTask = Task {
     for await rows in client.watchStream(
-        "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
+        "SELECT id, body FROM notes ORDER BY updated_at DESC",
         tables: ["notes"]
     ) {
         // Render updated note rows.
@@ -180,37 +155,25 @@ let statusTask = Task {
 }
 ```
 
-The application obtains `accessToken` from its identity provider. Do not put a
-JWT in source code. Pass `http://127.0.0.1:8091` as `serverURL` only for the
-local tutorial adapter. When the application exits, call
-`try await client.close()`.
+Get `accessToken` from your identity provider outside the tutorial. Call `try await client.close()` when finished.
 
 ## Android toolchain upgrade
 
-RC4 uses Kotlin 2.4.21 with language and API mode 2.4, AGP 9.4.1, and Gradle 9.8.2.
-The published native library contains Kotlin 2.4 metadata.
-Use this compiler setup for native and React Native Android applications.
-An older Kotlin compiler cannot be assumed to read that metadata.
-The runtime floor remains Android API 24.
-Keep JVM 1.8 bytecode and core library desugaring for that floor.
+Use Kotlin 2.4.21 (language and API mode 2.4), AGP 9.4.1, and Gradle 9.8.2 for native and React Native Android hosts. Older compilers may fail to read the library’s Kotlin 2.4 metadata. Keep JVM 1.8 bytecode and core library desugaring for Android API 24.
 
 1. Install JDK 17 and Android API 37.
 2. Set application `compileSdk` and `targetSdk` to 37.
 3. Select AGP 9.4.1 and Kotlin compiler 2.4.21 in the root build configuration.
-4. Set the Gradle wrapper properties to these exact values:
+4. Pin the Gradle wrapper distribution and checksum together.
 
 ```properties
 distributionUrl=https\://services.gradle.org/distributions/gradle-9.8.2-bin.zip
 distributionSha256Sum=21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607
 ```
 
-Native Android hosts use AGP's built-in Kotlin integration.
-The root buildscript selects `org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21` on its classpath.
-Do not also apply `org.jetbrains.kotlin.android` to a built-in Kotlin Android module.
-The [native consumer configuration](https://github.com/trainstar/synchro/blob/master/verification/consumers/kotlin/build.gradle.kts) shows this setup.
+**Native Android.** Use AGP’s built-in Kotlin integration. Put `org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21` on the root buildscript classpath. Don’t apply `org.jetbrains.kotlin.android` to that module. See the [native consumer configuration](https://github.com/trainstar/synchro/blob/master/verification/consumers/kotlin/build.gradle.kts).
 
-React Native hosts use the current upstream template's external Kotlin integration.
-Set these properties in `android/gradle.properties`:
+**React Native.** Keep the upstream template’s external Kotlin plugin and disable the built-in integration in `android/gradle.properties`.
 
 ```properties
 android.builtInKotlin=false
@@ -219,32 +182,24 @@ android.newDsl=false
 
 Set `kotlinVersion = "2.4.21"`, `compileSdkVersion = 37`, and `targetSdkVersion = 37` in `android/build.gradle`.
 Select `com.android.tools.build:gradle:9.4.1` and `org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21` in its buildscript dependencies.
-Keep the application's external Kotlin plugin application.
 
 For RN 0.82.1, enable `buildFeatures { resValues = true }` in the application `android` block.
 Replace `getDefaultProguardFile("proguard-android.txt")` with `getDefaultProguardFile("proguard-android-optimize.txt")` in that application.
 The current RN 0.88.0 template already contains those application settings.
 
-After each fresh package installation, apply the delivered RNGP correction before the Android build:
+Apply the bundled Gradle plugin correction after each fresh install, before building Android.
 
 ```sh
 node node_modules/@trainstar/synchro-react-native/tooling-patches/apply.cjs rngp
 ```
 
-The command accepts RN 0.82.1 with RNGP 0.82.1, or RN 0.88.0 with RNGP 0.88.0.
-It verifies exact source hashes and rejects any other pair.
-The package's broader peer-dependency range does not expand this toolchain-correction boundary.
-The support matrix remains RN 0.82.1 and the current 0.88.x track.
-Each new version needs its actual plugin sources and consumer validation before this correction can accept it.
-Do not change package versions or bypass hash checks to apply another version's patch.
+The correction accepts only matching RN and React Native Gradle Plugin (RNGP) pairs at 0.82.1 or 0.88.0. It checks installed source hashes. The wider package peer range and 0.88.x support track don’t extend those checks to other releases. Each new pair needs its own plugin sources and consumer validation. Never bypass the hashes or change versions to force a patch.
 
-The RNGP command changes installed plugin sources only.
-It does not make the required application build-file changes above.
-The [consumer preparation](https://github.com/trainstar/synchro/blob/master/verification/consumers/react-native/test-consumer.sh) contains the complete tested host setup.
+The command changes installed plugin sources only. Keep the app build-file changes above. See the [tested consumer setup](https://github.com/trainstar/synchro/blob/master/verification/consumers/react-native/test-consumer.sh).
 
 ## Kotlin
 
-Add the published artifact after Synchro `0.4.0-rc.5` is available:
+Once Synchro `0.4.0-rc.5` ships, resolve the library from Maven Central.
 
 ```kotlin
 repositories {
@@ -256,7 +211,7 @@ dependencies {
 }
 ```
 
-For local development, add the staged repository before `mavenCentral()`:
+For local builds, keep the same dependency and search the staged repository before `mavenCentral()`.
 
 ```kotlin
 repositories {
@@ -265,8 +220,7 @@ repositories {
 }
 ```
 
-Open a client from the application database directory. This suspend function
-verifies that the first pull contains the server-created note:
+Use a file in the application database directory. This suspend function checks that the first pull includes the note, edits it offline, and syncs again.
 
 ```kotlin
 import android.content.Context
@@ -323,26 +277,20 @@ suspend fun openNotesClient(
 }
 ```
 
-Get `accessToken` from the application identity provider. Call `client.close()`
-when the client is no longer needed. Pass `http://10.0.2.2:8091` only for the
-local Android emulator tutorial adapter. Use an HTTPS URL in production.
+Use your identity provider for `accessToken` and call `client.close()` when finished. Use HTTPS outside the local emulator tutorial.
 
-The Kotlin client delivers `onStatusChange`, `onConflict`, `onSyncEvent`, and
-`initialSyncCompleted` callbacks synchronously from sync work. A callback must
-return before the application calls `start`, `stop`, `retry`, `resetSchema`,
-`syncNow`, or `close`. A synchronous call from a callback throws
-`IllegalStateException` before it cancels work, waits, or closes the database.
-To stop or close from a callback, launch the call on another coroutine and let
-the callback return.
+:::caution[Return from callbacks before changing sync state]
+Kotlin calls `onStatusChange`, `onConflict`, `onSyncEvent`, and `initialSyncCompleted` synchronously during sync. Calling `start`, `stop`, `retry`, `resetSchema`, `syncNow`, or `close` synchronously inside one throws `IllegalStateException` before cancellation, waiting, or database close. Launch the action on another coroutine and let the callback return.
+:::
 
 ### Kotlin Flow observation
 
-`kotlinx-coroutines-core` is exposed as an `api` dependency of `fit.trainstar:synchro`. Launch independent collectors for `watchFlow` and `statusFlow` to observe local SQLite queries and sync status concurrently as cold, conflated Kotlin `Flow`s:
+The library exposes `kotlinx-coroutines-core` as an `api` dependency. Collect `watchFlow` and `statusFlow` independently. Both are cold, conflated flows.
 
 ```kotlin
 scope.launch {
     client.watchFlow(
-        sql = "SELECT id, title, body FROM notes ORDER BY updated_at DESC",
+        sql = "SELECT id, body FROM notes ORDER BY updated_at DESC",
         tables = listOf("notes"),
     ).collect { rows ->
         // Render updated note rows.
@@ -358,19 +306,19 @@ scope.launch {
 
 ## React Native
 
-Install the published package after Synchro `0.4.0-rc.5` is available:
+Once Synchro `0.4.0-rc.5` ships, install the matching npm package.
 
 ```sh
 npm install @trainstar/synchro-react-native@0.4.0-rc.5
 ```
 
-For local development, install the staged package:
+Until then, install the staged tarball.
 
 ```sh
 npm install /absolute/path/to/synchro/dist/local-consumer/npm/trainstar-synchro-react-native-0.4.0-rc.5.tgz
 ```
 
-Pin the CLI toolchain and apply its delivered correction after each fresh npm installation:
+Pin the CLI packages together and apply the bundled correction after each fresh npm install.
 
 ```sh
 npm install --save-dev --save-exact \
@@ -380,14 +328,9 @@ npm install --save-dev --save-exact \
 node node_modules/@trainstar/synchro-react-native/tooling-patches/apply.cjs cli
 ```
 
-Run this command before Codegen, bundle, or native build commands.
-The correction preserves literal source-directory names and temporary-directory
-prefixes while retaining the CLI's authored cache suffix patterns. It verifies
-the installed source identities.
-See [tooling correction requirements](/synchro/reference/support-policy/#react-native-tooling-corrections) for provenance and trace-tooling setup.
+Run the CLI correction before Codegen, bundling, or native builds. It verifies installed sources and treats source paths and temporary-directory prefixes literally while preserving the CLI’s cache suffix patterns. See [tooling corrections](/synchro/reference/support-policy/#react-native-tooling-corrections) for provenance and trace tooling.
 
-Library projects that run `bob build` must also run this command after each
-fresh installation and before they build:
+If you build a library with `bob build`, apply the Bob correction after every fresh installation and before building.
 
 ```sh
 node node_modules/@trainstar/synchro-react-native/tooling-patches/apply.cjs bob
@@ -399,9 +342,7 @@ the project before removal.
 
 ### Expo development builds
 
-Synchro includes a native SQLite and sync engine module, so **Expo development builds** (`npx expo prebuild` / `eas build --profile development`) are supported and **Expo Go is not supported**.
-
-Add the `@trainstar/synchro-react-native` config plugin in `app.json` or `app.config.js`:
+Use an Expo development build (`npx expo prebuild` or `eas build --profile development`). Expo Go lacks the native SQLite and sync module. For a published package, add the plugin to `app.json` or `app.config.js`.
 
 ```json
 {
@@ -413,54 +354,38 @@ Add the `@trainstar/synchro-react-native` config plugin in `app.json` or `app.co
 }
 ```
 
-Then run `npx expo prebuild` to configure the iOS Podfile automatically (Android autolinks directly via Gradle).
+For a local iOS build, use the plugin entry `["@trainstar/synchro-react-native", {"localSynchroPodPath": "/absolute/path/to/synchro/dist/local-consumer/apple/Synchro"}]` so the plugin can use the staged pod. Run `npx expo prebuild` to configure the iOS Podfile. Android autolinks through Gradle.
 
 ### React Native iOS Podfile requirements
 
-The React Native bridge requires both Synchro and GRDB. Use these exact Git
-dependencies for a published Synchro `0.4.0-rc.5` integration:
+The bridge requires Synchro and GRDB. For the published Synchro `0.4.0-rc.5` package, pin both sources in the app’s Podfile.
 
-```ruby
+```text title="Podfile"
 pod 'Synchro', :git => 'https://github.com/trainstar/synchro.git', :tag => 'v0.4.0-rc.5'
 pod 'GRDB.swift', :git => 'https://github.com/groue/GRDB.swift.git', :tag => 'v7.8.0'
 ```
 
-For a local pre-release integration, replace only Synchro with the staged path:
+For a local build, point Synchro at the staged pod and keep GRDB pinned.
 
-```ruby
+```text title="Podfile"
 pod 'Synchro', :path => '/absolute/path/to/synchro/dist/local-consumer/apple/Synchro'
 pod 'GRDB.swift', :git => 'https://github.com/groue/GRDB.swift.git', :tag => 'v7.8.0'
 ```
 
-The bridge pod declares its Synchro dependency. The application Podfile still
-must provide the native Synchro and GRDB sources shown above.
-
-After you add the Podfile declarations, install the pods:
+The bridge declares its dependency on Synchro. The app still supplies both pod sources. With those in place, install the pods.
 
 ```sh
 cd ios
 pod install
 ```
 
-Use the [React Native README](https://github.com/trainstar/synchro/tree/master/clients/react-native#usage)
-for the complete JavaScript example. It uses the public `initialize()`,
-`start()`, `syncNow()`, `queryOne()`, `execute()`, and `close()` methods.
-
-On Android, configure cleartext traffic only for the local emulator adapter.
-Use `http://10.0.2.2:8091` for that development case. Production Android and
-iOS clients must use HTTPS.
+Follow the [React Native walkthrough](https://github.com/trainstar/synchro/tree/master/clients/react-native#usage) for `initialize()`, `start()`, `syncNow()`, `queryOne()`, `stop()`, `execute()`, and `close()`. Allow cleartext only for the local Android emulator. Use HTTPS on both production platforms.
 
 ## Confirm the second client
 
-Open a second client with a different stable client ID, such as
-`quickstart-swift-b`, `quickstart-kotlin-b`, or `quickstart-rn-b`. Authenticate
-as `alice`, use a distinct database file, call `start()` and `syncNow()`, then
-query the same note ID. Its `body` must be `Edited offline`.
+Sign in as `alice` with a new database file and a distinct stable ID such as `quickstart-swift-b`, `quickstart-kotlin-b`, or `quickstart-rn-b`. Call `start()` and `syncNow()`. Query the same ID **before running the edit**. Its body should already be `Edited offline`.
 
-The update is an ordinary local SQLite write. The client captures durable
-intent, seals and retries requests as needed, and applies the authoritative
-server result without an echo mutation. Do not edit local queue, cursor,
-checksum, version, or provenance tables.
+The SDK captures the local write, seals and retries requests, and applies the server result without echoing a new mutation. Leave the queue, cursor, checksum, version, and provenance tables to the SDK.
 
 ## Read next
 

@@ -31,6 +31,7 @@ export default defineConfig({
 				{
 					label: 'Architecture',
 					items: [
+						{ label: 'Why Synchro', slug: 'architecture/why-synchro' },
 						{ label: 'Overview', slug: 'architecture/overview' },
 						{ label: 'Scope Modeling', slug: 'architecture/scope-modeling' },
 						{ label: 'Portable Seeds', slug: 'architecture/portable-seeds' },
@@ -72,6 +73,7 @@ export default defineConfig({
 					label: 'Testing Evidence',
 					items: [
 						{ label: 'Overview', slug: 'verification/overview' },
+						{ label: 'Benchmarks', slug: 'verification/benchmarks' },
 					],
 				},
 				{

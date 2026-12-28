@@ -7,28 +7,43 @@
 [![Release](https://img.shields.io/github/v/release/trainstar/synchro)](https://github.com/trainstar/synchro/releases/latest)
 [![CI](https://github.com/trainstar/synchro/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/trainstar/synchro/actions/workflows/ci.yml?query=branch%3Amaster)
 
-Synchro synchronizes PostgreSQL data with local SQLite databases in native applications.
-Applications can read and write local data offline, then synchronize through an authenticated HTTP adapter.
+**Offline-first SQLite for apps backed by PostgreSQL.** Write to a local table in Swift, Kotlin, or React Native. When the device reconnects, Synchro pushes the edit to PostgreSQL and brings other devices up to date.
 
-PostgreSQL owns server synchronization through the Synchro extension.
-Swift and Kotlin own local storage, change capture, durable queues, and synchronization.
-React Native wraps those native clients.
-The Go adapter handles HTTP and authentication without a separate synchronization service.
+[Quickstart](https://trainstar.github.io/synchro/getting-started/quickstart/) · [Why Synchro](https://trainstar.github.io/synchro/architecture/why-synchro/) · [Benchmarks](https://trainstar.github.io/synchro/verification/benchmarks/)
+
+- **One database to operate.** The `synchro_pg` extension keeps sync state alongside your tables. Run a stateless Go HTTP adapter in front. Self-host under the [MIT license](LICENSE) with no vendor account, per-user fees, synced-row tiers, or second sync database.
+- **No custom write API for synced CRUD.** Configure table membership and PostgreSQL row-level security (RLS). The extension applies writes in ACID transactions, deduplicates retries, detects stale versions with compare-and-swap, and prevents stale edits from reviving deleted rows. Group related changes in an [atomic write transaction](https://trainstar.github.io/synchro/clients/application-sql/#atomic-write-transactions) to commit them together.
+- **Local reads and writes work offline.** The native SDKs commit each edit and its queued mutation together in SQLite. React Native uses those same engines.
 
 ## Get started
 
-Follow the [first-sync tutorial](https://trainstar.github.io/synchro/getting-started/quickstart/).
-It connects a client, changes a note offline, and verifies the change on the server and another client.
+With Git and Docker Compose, run the two-client Notes demo from the repository root.
 
-- [Set up PostgreSQL and the adapter](https://trainstar.github.io/synchro/getting-started/server-setup/)
-- [Install and initialize a client](https://trainstar.github.io/synchro/clients/consumption/)
-- [Configure authentication](https://trainstar.github.io/synchro/architecture/auth-integration/)
+```sh
+docker compose up -d --build
+docker compose --profile demo run --rm demo
+```
 
-These guides describe the Synchro `0.4.0-rc.5` source and package interfaces.
-Before that version is published, use the documented local-consumer installation.
-Do not substitute an older published package into the current tutorial.
+Watch one client go offline while the other edits the same note. Both finish with the online edit. Run `docker compose down -v` to remove the demo stack **and its disposable database volume**.
+
+To try your own app, follow the [first-sync tutorial](https://trainstar.github.io/synchro/getting-started/quickstart/). [Set up PostgreSQL and the adapter](https://trainstar.github.io/synchro/getting-started/server-setup/), [install a client](https://trainstar.github.io/synchro/clients/consumption/), and [connect your authentication system](https://trainstar.github.io/synchro/architecture/auth-integration/). These guides cover Synchro `0.4.0-rc.5`. Use the matching local builds until publication. Older packages can differ.
+
+## How it compares
+
+In three alternating pairs on one machine, the Synchro adapter used **17.86 MiB** at 50,000 rows. PowerSync 1.32.4 used **369 MiB** (20.7× as much). Including PostgreSQL, sampled peak memory through that test was 253.72 vs 501.50 MiB (about 2×). The benchmark needed 0 lines of custom write API code for Synchro and 175 for PowerSync.
+
+| Median time | Synchro | PowerSync 1.32.4 |
+| --- | ---: | ---: |
+| First 1,000 rows, end to end | 63.70 ms | 92.89 ms |
+| One live change to SQLite, p50 | 39.47 ms | 10.14 ms |
+| Service probe passes after restart | 194.81 ms | 1,666.13 ms |
+| SQLite catches up after restart | 212.26 ms | 39,706.76 ms |
+
+Synchro finished the small initial sync 1.46× faster and converged 187× faster after service restart. PowerSync delivered live changes sooner, handled larger initial loads and batched writes faster, and sent fewer bytes per row. See the [full results and measurement limits](https://trainstar.github.io/synchro/verification/benchmarks/) before sizing a deployment.
 
 ## Supported environments
+
+You need PostgreSQL with permission to install and preload the extension. It builds for versions 16 through 18. The release support matrix is narrower. There is no browser or WebAssembly client.
 
 | Component | Supported environment |
 | --- | --- |
@@ -56,25 +71,16 @@ See the [support policy](https://trainstar.github.io/synchro/reference/support-p
 | Review the changes in each release | [CHANGELOG.md](CHANGELOG.md) |
 | Prepare or recover a release | [RELEASE.md](RELEASE.md) |
 
-Scopes are server-defined. Clients cannot supply arbitrary replication predicates.
-The server assigns scopes to each user from the default user scope, shared scopes, explicit grants, and an optional assignment function that reads application data.
-An atomic write transaction makes the server apply all of its synced mutations or none of them.
-Synchro does not provide a browser synchronization client or support server databases other than PostgreSQL.
+The server assigns private and shared scopes from identity, grants, and application data. Clients cannot supply arbitrary replication predicates.
 
 ## Development and contributions
 
-The `Makefile` is the supported build, lint, and test entry point.
-Use the [local validation instructions](https://trainstar.github.io/synchro/getting-started/development/) before running integration tests.
-Tests require disposable fixtures, not an application database.
-The [client overview](clients/README.md) identifies the native and bridge packages.
+Run checks through the Makefile. Follow [local development](https://trainstar.github.io/synchro/getting-started/development/) to set up disposable test fixtures and see the [client overview](clients/README.md) for package locations. Keep application data out of integration tests.
 
-Report reproducible problems through [GitHub Issues](https://github.com/trainstar/synchro/issues).
-Include the version, platform, reproduction steps, and expected result.
-Do not include credentials or private application data.
-Keep pull requests focused and run the applicable Make checks.
-Add a `CHANGELOG.md` entry under `Unreleased` for each change that applications or operators can observe.
-Target pull requests at `master`, which is the protected trunk branch.
+Report reproducible problems through [GitHub Issues](https://github.com/trainstar/synchro/issues). Include the version, platform, steps, and expected result. Omit credentials and private data.
+
+Target focused pull requests at the protected `master` branch. Run the applicable Make checks and add an entry under `Unreleased` in `CHANGELOG.md` for changes visible to applications or operators.
 
 ## License
 
-Synchro uses the [MIT License](LICENSE).
+[MIT](LICENSE)
