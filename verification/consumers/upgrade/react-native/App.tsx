@@ -124,7 +124,7 @@ async function run(config: PhaseConfig, observations: unknown[]) {
             authProvider: async () => config.token,
             clientID: step.client_id ?? '',
             appVersion: config.app_version,
-            syncInterval: 3600,
+            syncInterval: 0,
             pushDebounce: 3600,
           });
           await client.initialize();

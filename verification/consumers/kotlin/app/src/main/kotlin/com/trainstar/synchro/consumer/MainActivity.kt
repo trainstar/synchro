@@ -51,6 +51,9 @@ class MainActivity : Activity() {
         check(config.getInt("schema_version") == 1)
         val phase = config.getString("phase")
         check(phase == "initial" || phase == "resume")
+        if (File(filesDir, "$phase-result.json").isFile) {
+            return
+        }
         val client = SynchroClient(
             SynchroConfig(
                 dbPath = "consumer.db",
@@ -60,7 +63,7 @@ class MainActivity : Activity() {
                 // The application version, not the package version. The test
                 // adapter gates clients below MIN_CLIENT_VERSION 1.0.0.
                 appVersion = "1.0.0",
-                syncInterval = 3_600.0,
+                syncInterval = 0.0,
                 pushDebounce = 3_600.0,
                 maxRetryAttempts = 1,
             ),

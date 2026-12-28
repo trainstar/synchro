@@ -165,7 +165,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 // The application version, not the package version. The test
                 // adapter gates clients below MIN_CLIENT_VERSION 1.0.0.
                 appVersion: "1.0.0",
-                syncInterval: 3_600,
+                syncInterval: 0,
                 pushDebounce: 3_600,
                 maxRetryAttempts: 1
             )

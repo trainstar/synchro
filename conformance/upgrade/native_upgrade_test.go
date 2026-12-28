@@ -334,7 +334,10 @@ func (d dataset) offlineClientRows() map[string][]row {
 	}
 }
 
-// After push and pull the client holds each canonical server row.
+// After push and pull the client holds each live canonical server row.
+// Pull delete changes omit tombstone row payloads for confidentiality, so
+// soft-deleted rows (d.l2 and d.l5) are removed locally while PostgreSQL
+// retains them as soft-deleted tombstones (verified by finalServerRows).
 func (d dataset) finalClientRows() map[string][]row {
 	rows := d.offlineClientRows()
 	for index, value := range rows["customers"] {
@@ -347,6 +350,14 @@ func (d dataset) finalClientRows() map[string][]row {
 			rows["orders"][index] = order(d.o3, d.c2, d.userID, "pending", "102.99", "after upgrade")
 		}
 	}
+	liveItems := make([]row, 0, len(rows["line_items"]))
+	for _, value := range rows["line_items"] {
+		if value["id"] == d.l2 || value["id"] == d.l5 {
+			continue
+		}
+		liveItems = append(liveItems, value)
+	}
+	rows["line_items"] = liveItems
 	return rows
 }
 

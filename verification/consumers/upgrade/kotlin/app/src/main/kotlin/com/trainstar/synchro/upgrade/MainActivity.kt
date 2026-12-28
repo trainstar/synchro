@@ -80,7 +80,7 @@ class MainActivity : Activity() {
                             authProvider = { config.getString("token") },
                             clientID = step.getString("client_id"),
                             appVersion = config.getString("app_version"),
-                            syncInterval = 3_600.0,
+                            syncInterval = 0.0,
                             pushDebounce = 3_600.0,
                         ),
                         this,
