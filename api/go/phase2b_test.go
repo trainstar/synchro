@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -152,6 +153,44 @@ func TestStrictJWTValidationAndStartupChecks(t *testing.T) {
 		}()
 		_ = Routes(Config{DB: db, JWTSecret: secret, MinClientVersion: "not-a-semver"})
 	}()
+}
+
+func TestDefaultAdmissionConcurrentDevices(t *testing.T) {
+	ac := NewAdmissionController(AdmissionConfig{})
+	defer ac.Close()
+	if ac.cfg.MaxActiveSync != 32 || ac.cfg.MaxActiveRebuilds != 4 {
+		t.Fatalf("default sync and rebuild limits = %d and %d, want 32 and 4", ac.cfg.MaxActiveSync, ac.cfg.MaxActiveRebuilds)
+	}
+
+	// Keep each device's request in flight until the ninth is checked.
+	for i := 1; i <= 8; i++ {
+		release, _, status, code, ok := ac.Acquire(t.Context(), "u1", fmt.Sprintf("device-%d", i), false)
+		if !ok {
+			t.Fatalf("device %d rejected with %d %s", i, status, code)
+		}
+		defer release()
+	}
+	_, retry, status, code, ok := ac.Acquire(t.Context(), "u1", "device-9", false)
+	if ok || status != http.StatusTooManyRequests || code != "retry_later" || retry <= 0 {
+		t.Fatalf("ninth device got ok=%v status=%d code=%q retry=%d", ok, status, code, retry)
+	}
+}
+
+func TestHandlerRoutingConcurrency(t *testing.T) {
+	db, _ := newReadinessTestDB(t, nil, nil)
+	for _, tc := range []struct{ configured, want int }{{0, 32}, {-1, 32}, {1, 1}, {12, 12}} {
+		h := NewHandler(Config{DB: db, MaxRoutingConcurrency: tc.configured})
+		for i := 0; i < tc.want; i++ {
+			release, ok := h.acquireRoutingQuerySlot(t.Context())
+			if !ok {
+				t.Fatalf("configured %d, rejected routing query %d", tc.configured, i+1)
+			}
+			defer release()
+		}
+		if _, ok := h.acquireRoutingQuerySlot(t.Context()); ok {
+			t.Fatalf("configured %d, admitted more than %d routing queries", tc.configured, tc.want)
+		}
+	}
 }
 
 func TestAdmissionControllerBoundsAndConcurrency(t *testing.T) {

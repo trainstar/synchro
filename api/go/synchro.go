@@ -92,6 +92,13 @@ const (
 
 	// DefaultRequestTimeout bounds the total ordinary HTTP request budget.
 	DefaultRequestTimeout = 40 * time.Second
+
+	// DefaultMaxRoutingConcurrency bounds concurrent SSE routing queries.
+	DefaultMaxRoutingConcurrency = 32
+
+	// The standalone server accepts routing limits in this inclusive range.
+	MinRoutingConcurrency      = 4
+	MaxRoutingConcurrencyLimit = 128
 )
 
 // RequestMetrics summarizes one completed adapter request for optional observability hooks.
@@ -173,6 +180,10 @@ type Config struct {
 	// EventHub enables GET /sync/events SSE live invalidation and advertises live_events_v1.
 	EventHub *EventHub
 
+	// MaxRoutingConcurrency limits concurrent SSE routing queries.
+	// Non-positive values use DefaultMaxRoutingConcurrency.
+	MaxRoutingConcurrency int
+
 	// ExposeMetadataRoutes mounts GET /sync/schema and GET /sync/tables on the
 	// public Routes handler. Leave false in production and mount AdminRoutes on
 	// a private listener instead.
@@ -233,6 +244,10 @@ func NewHandler(cfg Config) *Handler {
 	if requestTimeout == 0 {
 		requestTimeout = DefaultRequestTimeout
 	}
+	maxRouting := cfg.MaxRoutingConcurrency
+	if maxRouting <= 0 {
+		maxRouting = DefaultMaxRoutingConcurrency
+	}
 
 	liveEventsEnabled := cfg.EventHub != nil
 	var capsHeader string
@@ -265,7 +280,7 @@ func NewHandler(cfg Config) *Handler {
 		capabilitiesHeader:        capsHeader,
 		admission:                 cfg.Admission,
 		eventHub:                  cfg.EventHub,
-		routingSem:                make(chan struct{}, 4),
+		routingSem:                make(chan struct{}, maxRouting),
 		logger:                    logger,
 		observer:                  cfg.Observer,
 		sseHeartbeatInterval:      cfg.SSEHeartbeatInterval,

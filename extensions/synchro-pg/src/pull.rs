@@ -1121,11 +1121,10 @@ fn query_all_scope_candidates(
                     CASE
                         WHEN row_number() OVER (
                             ORDER BY page.commit_lsn, page.event_ordinal, page.effect_ordinal, page.bucket_id COLLATE \"C\"
-                        ) = 1 THEN counts.scope_totals
+                        ) = 1 THEN (SELECT scope_totals FROM counts)
                         ELSE NULL
                     END AS scope_totals
              FROM page
-             CROSS JOIN counts
              LEFT JOIN sync_captured_projections p
                ON p.stream_generation = page.stream_generation
               AND p.commit_lsn = page.commit_lsn

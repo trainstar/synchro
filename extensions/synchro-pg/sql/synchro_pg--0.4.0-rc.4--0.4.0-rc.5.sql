@@ -5,6 +5,10 @@ SELECT pg_catalog.pg_advisory_xact_lock(2002873458);
 
 DROP INDEX synchro.idx_sync_changelog_record;
 
+CREATE INDEX IF NOT EXISTS idx_sync_write_fences_mutation_id
+    ON synchro.sync_write_fences (mutation_id)
+    WHERE mutation_id IS NOT NULL;
+
 ALTER TABLE synchro.sync_clients
     ADD COLUMN connect_attempt_id UUID,
     ADD COLUMN connect_attempt_fingerprint BYTEA,
