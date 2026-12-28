@@ -113,6 +113,12 @@ except OSError:
 sys.exit(status if status >= 0 else 128 - status)
 ' "$adb" -L tcp:127.0.0.1:5037 -s "$serial" "$@"
 }
+invalid_android_pid() {
+  printf 'React Native Android %s process id is invalid (pidof output: "%s")\n' \
+    "$1" "$(printf '%s' "$2" | LC_ALL=C tr -c '0-9 ' '?')" >&2
+  adb_command logcat -d -t 40 >&2 || true
+  exit 1
+}
 tmp_root=${PACKAGED_SMOKE_TMP_ROOT:-$repo_root/.ignore/r2/tmp}
 mkdir -p "$tmp_root"
 work_dir=$(mktemp -d "$tmp_root/synchro-rn-consumer.XXXXXX")
@@ -514,7 +520,7 @@ GRADLE
       [ -n "$initial_pid" ] && break
       sleep 1
     done
-    case "$initial_pid" in *[!0-9]*|'') printf '%s\n' "React Native Android initial process id is invalid" >&2; exit 1 ;; esac
+    case "$initial_pid" in *[!0-9]*|'') invalid_android_pid initial "$initial_pid" ;; esac
     if ! python3 "$tool" await-app-result \
       --result "$result_dir/initial.json" \
       --phase initial \
@@ -558,7 +564,7 @@ GRADLE
       [ -n "$resume_pid" ] && break
       sleep 1
     done
-    case "$resume_pid" in *[!0-9]*|'') printf '%s\n' "React Native Android resume process id is invalid" >&2; exit 1 ;; esac
+    case "$resume_pid" in *[!0-9]*|'') invalid_android_pid resume "$resume_pid" ;; esac
     if [ "$resume_pid" = "$initial_pid" ]; then
       printf '%s\n' "Packaged React Native Android resume reused the killed process" >&2
       exit 1

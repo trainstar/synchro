@@ -492,12 +492,13 @@ class PublicationStateTests(unittest.TestCase):
 
     def test_candidate_gate_requires_every_suite_to_pass(self) -> None:
         template = release_step_command("Require every candidate dependency", "ci.yml")
-        suites = ("pgrx-runtime", "server", "swift", "kotlin", "rn-ios", "rn-android")
+        suites = ("pgrx-runtime", "rust-mutants", "server", "swift", "kotlin", "rn-ios", "rn-android")
         full = {"source-quality": "success", "codeql": "success", "dependency-scan": "success"}
         full |= {f"candidate-{suite}": "success" for suite in suites}
         cases = (
             ("full run", full, True),
             ("skipped suite", full | {"candidate-server": "skipped"}, False),
+            ("skipped Rust mutants", full | {"candidate-rust-mutants": "skipped"}, False),
             ("failed suite", full | {"candidate-rn-ios": "failure"}, False),
             ("skipped security scan", full | {"codeql": "skipped"}, False),
         )

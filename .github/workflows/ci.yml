@@ -175,6 +175,33 @@ jobs:
           path: ${{ runner.temp }}/pgrx-pg18-linux.tar
           compression-level: 0
 
+  candidate-rust-mutants:
+    name: candidate Rust mutants
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - uses: dtolnay/rust-toolchain@ffaa7fb73f2b6e3c49bc425913220fa3d71c3ee5 # 1.92.0
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: extensions -> target
+
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ~/.cargo/bin/cargo-mutants
+          key: cargo-mutants-27.1.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-mutants
+        run: |
+          if [ "$(cargo mutants --version 2>/dev/null)" != "cargo-mutants 27.1.0" ]; then
+            cargo install --locked --force cargo-mutants --version 27.1.0
+          fi
+
+      - name: Run Rust mutation tests
+        run: make test-rust-mutants
+
   candidate-server:
     name: candidate server
     if: github.event_name == 'push'
@@ -213,11 +240,8 @@ jobs:
         with:
           expected-postgresql-version: ${{ env.POSTGRESQL_VERSION }}
 
-      - name: Install cargo-mutants
-        run: cargo install --locked --force cargo-mutants --version 27.1.0
-
       - name: Run candidate-server tests
-        run: make ci-candidate-server SOAK_ARTIFACT_DIR="$RUNNER_TEMP/soak-evidence"
+        run: make ci-candidate-server-runtime SOAK_ARTIFACT_DIR="$RUNNER_TEMP/soak-evidence"
 
       - name: Retain seeded stress replay evidence
         if: always()
@@ -382,6 +406,14 @@ jobs:
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: '22'
+
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            clients/react-native/node_modules
+            clients/react-native/example/node_modules
+            clients/react-native/.yarn/install-state.gz
+          key: rn-deps-${{ runner.os }}-${{ hashFiles('clients/react-native/yarn.lock', 'clients/react-native/package.json', 'clients/react-native/example/package.json') }}
 
       - uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
 
@@ -566,6 +598,7 @@ jobs:
       - codeql
       - dependency-scan
       - candidate-pgrx-runtime
+      - candidate-rust-mutants
       - candidate-server
       - candidate-swift
       - candidate-kotlin
@@ -579,6 +612,7 @@ jobs:
           test "${{ needs.codeql.result }}" = success
           test "${{ needs.dependency-scan.result }}" = success
           test "${{ needs.candidate-pgrx-runtime.result }}" = success
+          test "${{ needs.candidate-rust-mutants.result }}" = success
           test "${{ needs.candidate-server.result }}" = success
           test "${{ needs.candidate-swift.result }}" = success
           test "${{ needs.candidate-kotlin.result }}" = success

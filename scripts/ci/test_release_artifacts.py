@@ -50,6 +50,26 @@ def macho_arm64() -> bytes:
 
 
 class ReleaseArtifactsTests(unittest.TestCase):
+    def test_apple_packages_run_two_at_a_time_longest_first(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        apple = workflow.split("  package-apple:\n", 1)[1].split("    steps:\n", 1)[0]
+        strategy = apple.split("    strategy:\n", 1)[1].split("\n    env:", 1)[0]
+        self.assertIn("      max-parallel: 2", strategy.splitlines())
+
+        plan = workflow.split("      - name: Plan missing package cells\n", 1)[1].split("\n      - name:", 1)[0]
+        command = textwrap.dedent(plan.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "outputs"
+            subprocess.run(
+                ["bash", "-ec", command], cwd=REPO_ROOT, check=True, timeout=10,
+                env={**os.environ, "MODE": "normal", "GITHUB_OUTPUT": str(output)},
+            )
+            values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+        cells = json.loads(values["apple_matrix"])["include"]
+        self.assertEqual([cell["cell"] for cell in cells], [
+            "SUP-RN-IOS-CURRENT-001", "SUP-RN-IOS-MIN-001", "SUP-IOS-MIN-001", "SUP-IOS-CURRENT-001",
+        ])
+
     def test_apple_startup_retains_only_sanitized_failure_diagnostic(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         step = workflow.split("      - name: Start local Apple fixture\n        run: |\n", 1)[1]
