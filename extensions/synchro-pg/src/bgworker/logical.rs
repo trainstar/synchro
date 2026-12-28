@@ -253,7 +253,8 @@ pub(super) fn read(
     expected: u64,
 ) -> Result<(WalDecoder, PeekedTransactions), PeekDecodeError> {
     let started = std::time::Instant::now();
-    let publication = CString::new(publication).map_err(|_| PeekDecodeError::Read)?;
+    let publication = CString::new(crate::pull::pg_quote_ident(publication))
+        .map_err(|_| PeekDecodeError::Read)?;
     acquire(slot, expected).map_err(|_| PeekDecodeError::Read)?;
     let ctx = context(&publication, expected)?;
     let mut writer = Writer {

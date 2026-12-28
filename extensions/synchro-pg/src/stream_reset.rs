@@ -1422,7 +1422,7 @@ fn activate_projection_bootstrap(
     let affected_scopes = projection_bootstrap_affected_scopes(client, &reset, &registry)?;
 
     cover_projection_bootstrap_fences(client, &reset, barrier)?;
-    replace_live_projection(client, &reset)?;
+    replace_live_projection(client, &reset, &registry)?;
     activate_projection_registry(client, &reset, target_generation, barrier, &affected_scopes)?;
     // The rebuild immutability triggers accept a catching-up projection
     // bootstrap named by this setting, because the activation clears the
@@ -1523,7 +1523,7 @@ fn activate_stream_reset(
     verify_scope_digests(client, &reset, &registry)?;
     verify_persisted_counts(client, &reset)?;
 
-    replace_live_projection(client, &reset)?;
+    replace_live_projection(client, &reset, &registry)?;
     cover_pending_fences(client, &reset, consistent_point)?;
     invalidate_client_state(client, &reset)?;
     activate_registry_and_runtime(client, &reset)?;
@@ -2345,12 +2345,17 @@ fn load_source_rows(
         "false".to_string()
     };
     let key_text = crate::registry::key_output_sql(&format!("source.{primary_key}"));
+    let restriction = registration
+        .capture_filter
+        .as_ref()
+        .map(|filter| format!(" AND {}", filter.sql("source")))
+        .unwrap_or_default();
     let query = format!(
         "SELECT {key_text} AS record_id,
                 ({})::text AS row_data,
                 {deleted} AS deleted
          FROM {relation} source
-         WHERE ($1::text IS NULL OR source.{primary_key} > $1::{})
+         WHERE ($1::text IS NULL OR source.{primary_key} > $1::{}){restriction}
          ORDER BY source.{primary_key} LIMIT $2",
         synced_row_projection_sql(registration, "source"),
         registration.pk_type,
@@ -2582,14 +2587,32 @@ fn verify_staging(
     // A deletion version, which a soft-delete update also sets, stays staged. A
     // capture dependency row has no version, so the source comparison proves
     // its final state. Issue #198.
+    let filtered = registry.iter().any(|r| r.capture_filter.is_some());
+    let (terminal, exit_state, exit_join, exit_case, end_case) = if filtered {
+        (
+            " AND x.fence_id IS NULL",
+            ", bool_or(x.is_current) AS exited,
+          bool_or(x.fence_id IS NOT NULL AND (x.relation_id <> coverage.relation_id
+              OR x.record_id IS DISTINCT FROM coverage.old_record_id
+              OR coverage.operation <> 'delete')) AS invalid_exit",
+            " LEFT JOIN synchro.sync_filter_exits x ON x.fence_id=coverage.fence_id",
+            "CASE WHEN touched.invalid_exit THEN true
+               WHEN touched.exited THEN touched.deleted_by_history OR version.record_id IS NOT NULL
+                    OR source_version.record_id IS NOT NULL OR captured.record_id IS NOT NULL
+               ELSE ",
+            "END",
+        )
+    } else {
+        ("", "", "", "", "")
+    };
     let final_state_valid = required_bool(
         &client
             .select(
-                "WITH touched AS (
+                &format!("WITH touched AS (
                      SELECT coverage.relation_id,
                             COALESCE(coverage.new_record_id, coverage.old_record_id) AS record_id,
-                            bool_or(coverage.operation = 'delete') AS deleted_by_history
-                     FROM synchro.sync_stream_reset_fence_coverage coverage
+                            bool_or(coverage.operation = 'delete'{terminal}) AS deleted_by_history{exit_state}
+                     FROM synchro.sync_stream_reset_fence_coverage coverage{exit_join}
                      WHERE coverage.reset_id = $1::uuid
                        AND coverage.registration_kind = 'synced'
                      GROUP BY coverage.relation_id,
@@ -2622,7 +2645,7 @@ fn verify_staging(
                        ON captured.reset_id = $1::uuid
                       AND captured.relation_id = touched.relation_id
                       AND captured.record_id = touched.record_id
-                     WHERE final_fence.fence_id IS NULL
+                     WHERE {exit_case}final_fence.fence_id IS NULL
                         OR CASE
                             WHEN version.record_id IS NULL
                             THEN source_version.deleted OR touched.deleted_by_history
@@ -2637,7 +2660,7 @@ fn verify_staging(
                                  OR captured.deleted
                                  OR captured.row_version <> version.row_version
                         END
-                 ) AS valid",
+                 {end_case}) AS valid"),
                 None,
                 &[reset.reset_id.as_str().into()],
             )
@@ -3372,16 +3395,96 @@ fn pending_generation_chain(
     Ok(descending)
 }
 
-fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> Result<(), String> {
+fn replace_live_projection(
+    client: &mut SpiClient<'_>,
+    reset: &ResetRecord,
+    registry: &[TableRegistration],
+) -> Result<(), String> {
     // Source triggers own sync_row_versions. A write outside the covered prefix
     // keeps its pending fence and its newer version or tombstone. Every other
     // staged entry must equal its stage. An unstaged entry without a later write
     // is stale, because the snapshot did not contain its row. The statement
     // rejects an inconsistent entry before it changes a version. Issue #198.
+    // Restrict witness checks to this snapshot, its catch-up events and the
+    // pending suffix. A key with a source write must have either its final
+    // live version (including tombstones) or a current, witnessed exit.
+    let filtered = registry.iter().any(|r| r.capture_filter.is_some());
+    let exit_cte = if filtered {
+        ", filtered_writes AS MATERIALIZED (
+            SELECT f.fence_id, f.relation_id, f.operation, f.old_record_id,
+                   COALESCE(f.new_record_id, f.old_record_id) AS record_id,
+                   f.row_version, ids.is_later, ids.commit_lsn, ids.event_ordinal
+            FROM (
+                SELECT fence_id, true AS is_later, NULL::pg_lsn AS commit_lsn,
+                       NULL::bigint AS event_ordinal FROM later
+                UNION ALL
+                SELECT fence_id, false, NULL, NULL
+                FROM synchro.sync_stream_reset_fence_coverage WHERE reset_id = $1::uuid
+                UNION ALL
+                SELECT e.fence_id, false, e.commit_lsn, e.event_ordinal
+                FROM synchro.sync_projection_bootstrap_events e
+                JOIN synchro.sync_projection_bootstrap_transactions t USING (bootstrap_id, commit_lsn)
+                JOIN synchro.sync_stream_resets b ON b.reset_id = e.bootstrap_id
+                WHERE e.bootstrap_id = $1::uuid AND t.end_lsn <= b.activation_barrier
+            ) ids
+            JOIN synchro.sync_write_fences f USING (fence_id)
+            JOIN synchro.sync_stream_resets b ON b.reset_id = $1::uuid
+            JOIN synchro.sync_registry r
+              ON r.registry_generation = COALESCE(b.target_registry_generation, b.source_registry_generation)
+             AND r.relation_id = f.relation_id AND r.capture_filter IS NOT NULL
+        ), later_exits AS MATERIALIZED (
+            SELECT f.relation_id, f.record_id
+            FROM filtered_writes f JOIN synchro.sync_filter_exits x USING (fence_id)
+            WHERE f.is_later AND x.is_current
+        )"
+    } else {
+        ""
+    };
+    let invalid_exits = if filtered {
+        "SELECT 1 FROM filtered_writes f
+         LEFT JOIN synchro.sync_filter_exits x USING (fence_id)
+         LEFT JOIN synchro.sync_filter_exits current_exit
+           ON current_exit.relation_id = f.relation_id AND current_exit.record_id = f.record_id
+          AND current_exit.is_current
+         LEFT JOIN synchro.sync_row_versions live
+           ON live.relation_id = f.relation_id AND live.record_id = f.record_id
+         LEFT JOIN synchro.sync_stream_reset_row_versions v
+           ON v.reset_id = $1::uuid AND v.relation_id = f.relation_id AND v.record_id = f.record_id
+         WHERE (live.record_id IS NULL) = (current_exit.fence_id IS NULL)
+            OR (x.fence_id IS NOT NULL AND (f.operation <> 'delete'
+                OR f.relation_id <> x.relation_id OR f.old_record_id IS DISTINCT FROM x.record_id))
+            OR (x.is_current AND NOT f.is_later AND v.record_id IS NOT NULL)
+            OR (f.operation = 'delete' AND x.fence_id IS NULL
+                AND (live.fence_id IS DISTINCT FROM f.fence_id OR NOT live.deleted))
+         UNION ALL
+         SELECT 1 FROM (
+             SELECT DISTINCT ON (relation_id, record_id) *
+             FROM filtered_writes WHERE commit_lsn IS NOT NULL
+             ORDER BY relation_id, record_id, commit_lsn DESC, event_ordinal DESC
+         ) last_event
+         LEFT JOIN synchro.sync_filter_exits x USING (fence_id)
+         LEFT JOIN synchro.sync_stream_reset_row_versions v
+           ON v.reset_id = $1::uuid AND v.relation_id = last_event.relation_id
+          AND v.record_id = last_event.record_id
+         WHERE CASE WHEN x.fence_id IS NOT NULL THEN v.record_id IS NOT NULL
+                    ELSE v.fence_id IS DISTINCT FROM last_event.fence_id
+                      OR v.row_version IS DISTINCT FROM last_event.row_version
+                      OR (last_event.operation = 'delete' AND NOT v.deleted) END
+         UNION ALL "
+    } else {
+        ""
+    };
+    let no_later_exit = if filtered {
+        " AND NOT EXISTS (SELECT 1 FROM later_exits x WHERE x.relation_id = staged.relation_id
+                                                      AND x.record_id = staged.record_id)"
+    } else {
+        ""
+    };
     let versions_valid = required_bool(
         &client
             .update(
-                "WITH later AS MATERIALIZED (
+                &format!(
+                    "WITH later AS MATERIALIZED (
                      SELECT fence.fence_id, fence.relation_id, fence.registration_kind,
                             fence.operation, fence.old_record_id, fence.new_record_id,
                             fence.row_version
@@ -3399,13 +3502,13 @@ fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
                            WHERE event.bootstrap_id = $1::uuid
                              AND event.fence_id = fence.fence_id
                        )
-                 ), invalid AS MATERIALIZED (
+                 ){exit_cte}, invalid AS MATERIALIZED ({invalid_exits}
                      SELECT 1
                      FROM synchro.sync_stream_reset_row_versions staged
                      LEFT JOIN synchro.sync_row_versions live
                        ON live.relation_id = staged.relation_id
                       AND live.record_id = staged.record_id
-                     WHERE staged.reset_id = $1::uuid
+                     WHERE staged.reset_id = $1::uuid{no_later_exit}
                        AND NOT EXISTS (SELECT 1 FROM later WHERE later.fence_id = live.fence_id)
                        AND CASE
                            WHEN live.record_id IS NULL THEN NOT staged.baseline_generated
@@ -3429,7 +3532,7 @@ fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
                        AND NOT EXISTS (
                            SELECT 1
                            FROM synchro.sync_stream_reset_row_versions staged
-                           WHERE staged.reset_id = $1::uuid
+                           WHERE staged.reset_id = $1::uuid{no_later_exit}
                              AND staged.relation_id = live.relation_id
                              AND staged.record_id = live.record_id
                        )
@@ -3444,7 +3547,7 @@ fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
                      FROM synchro.sync_stream_reset_row_versions staged
                      WHERE NOT EXISTS (SELECT 1 FROM invalid)
                        AND staged.reset_id = $1::uuid
-                       AND staged.baseline_generated
+                       AND staged.baseline_generated{no_later_exit}
                        AND NOT EXISTS (
                            SELECT 1
                            FROM synchro.sync_row_versions live
@@ -3452,7 +3555,8 @@ fn replace_live_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> R
                              AND live.record_id = staged.record_id
                        )
                  )
-                 SELECT NOT EXISTS (SELECT 1 FROM invalid) AS valid",
+                 SELECT NOT EXISTS (SELECT 1 FROM invalid) AS valid"
+                ),
                 None,
                 &[reset.reset_id.as_str().into()],
             )

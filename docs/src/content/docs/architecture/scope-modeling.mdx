@@ -37,6 +37,107 @@ SELECT synchro.synchro_grant_user_scope('alice', 'project:123');
 
 Revoke the explicit assignment with `synchro.synchro_revoke_user_scope(user_id, scope_id)`. Never treat a client-supplied scope or user ID as authorization. A grant doesn’t make the scope portable or public. For the default identity scope, see [server setup](/synchro/getting-started/server-setup/).
 
+## Row-filtered table capture
+
+Use `p_capture_filter` to sync a subset of rows without splitting a table. For example, `foods` can hold public catalog entries with `user_id IS NULL` alongside user-owned foods. If the app loads the public catalog separately, capture only rows with `user_id IS NOT NULL`. The filter selects rows before the membership function assigns them to scopes.
+
+### Register a filtered table
+
+Run this example as the application owner from [server setup](/synchro/getting-started/server-setup/). The partial index lets PostgreSQL scan matching IDs during bootstrap. It is most useful when few rows match.
+
+```sql
+BEGIN;
+
+CREATE TABLE public.foods (
+    id uuid PRIMARY KEY,
+    user_id text,
+    name text NOT NULL,
+    deleted_at timestamptz
+);
+
+ALTER TABLE public.foods REPLICA IDENTITY FULL;
+CREATE INDEX ON public.foods (id) WHERE user_id IS NOT NULL;
+
+ALTER TABLE public.foods ENABLE ROW LEVEL SECURITY;
+CREATE POLICY foods_owner ON public.foods TO synchro_owner
+    USING (
+        NULLIF(current_setting('synchro.user_id', true), '') IS NULL
+        OR user_id = current_setting('synchro.user_id', true)
+    )
+    WITH CHECK (
+        NULLIF(current_setting('synchro.user_id', true), '') IS NULL
+        OR user_id = current_setting('synchro.user_id', true)
+    );
+
+GRANT SELECT, INSERT, UPDATE ON public.foods TO synchro_owner;
+GRANT SELECT ON public.foods TO synchro_worker;
+
+SELECT synchro.synchro_prepare_projection_view(
+    'public.foods', 'foods', ARRAY['user_id']
+);
+
+CREATE FUNCTION public.foods_membership(p_id uuid)
+RETURNS SETOF text
+LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, synchro
+BEGIN ATOMIC
+    SELECT 'user:' || (f.user_id #>> '{}')
+    FROM synchro_projection.foods AS f
+    WHERE f.record_id = p_id::text AND NOT f.deleted;
+END;
+
+REVOKE EXECUTE ON FUNCTION public.foods_membership(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.foods_membership(uuid)
+    TO synchro_owner, synchro_worker;
+
+SELECT synchro.synchro_register_table(
+    p_table_name          => 'public.foods',
+    p_membership_function => 'public.foods_membership',
+    p_composition         => 'single_scope',
+    p_capture_filter      => '{"column":"user_id","op":"is_not_null"}'::jsonb
+);
+
+COMMIT;
+```
+
+If matching rows already exist, run [projection bootstrap](/synchro/spec/05-schema-evolution/) before activation. Bootstrap and subsequent row hydration apply the same filter.
+
+### Predicate reference
+
+Pass one JSONB object. Only SQL `TRUE` includes a row. Both `FALSE` and `NULL` exclude it, so `status <> 'archived'` also excludes null statuses.
+
+| Operator | JSONB example | Meaning |
+| --- | --- | --- |
+| `is_null` | `{"column":"archived_at","op":"is_null"}` | `archived_at IS NULL` |
+| `is_not_null` | `{"column":"code","op":"is_not_null"}` | `code IS NOT NULL` |
+| `eq` | `{"column":"sync_enabled","op":"eq","value":true}` | `sync_enabled = true` |
+| `neq` | `{"column":"status","op":"neq","value":"archived"}` | `status <> 'archived'` |
+| `all` | `{"op":"all","predicates":[{"column":"archived_at","op":"is_null"},{"column":"sync_enabled","op":"eq","value":true}]}` | SQL `AND` |
+| `any` | `{"op":"any","predicates":[{"column":"status","op":"is_null"},{"column":"status","op":"neq","value":"archived"}]}` | SQL `OR` |
+
+- Null tests omit `value` and accept any built-in column type, including `timestamptz`, `date`, `numeric(p,s)`, `varchar(n)`, and `jsonb`.
+- `eq` and `neq` require a non-null JSON value and a column without a type modifier. Use a boolean for `bool`, an in-range integer for `int2`, `int4`, or `int8`, a hyphenated UUID string for `uuid`, or a string for `text` with a deterministic collation.
+- `all` and `any` require a nonempty `predicates` array. The entire filter is limited to 4,096 bytes in PostgreSQL’s JSONB text representation, four levels including the root, and 16 leaf predicates. Extra fields and raw SQL are rejected.
+
+Version 1 supports only standalone tables without partitioning or inheritance. A predicate on any non-key column requires `REPLICA IDENTITY FULL`. In this mode, Synchro rejects tables with generated columns, even if excluded from sync. A predicate on the primary key alone can use `REPLICA IDENTITY DEFAULT`.
+
+Predicates cannot reference generated columns, the configured soft-delete column (`p_deleted_at_col`), or user-defined types. Exclude unsupported fields such as custom enums with `p_exclude_columns`. The filter is immutable for the lifetime of the registration.
+
+### Writes and visibility
+
+PostgreSQL applies the predicate in the publication’s `WHERE` clause and in the capture triggers’ `WHEN` conditions.
+
+| Source change | Sync result |
+| --- | --- |
+| Insert a matching row or update a row to enter the filter | Upsert into the current owner’s scope. |
+| Update a row to leave the filter | Delete from the former scope. A reversible exit witness records that the row left the filter. The same key can re-enter for the same owner or a different owner. |
+| Execute `DELETE` on a captured row | Record a terminal deletion. The key cannot be reused to resurrect the row. |
+| Insert, update, or delete entirely outside the filter | No capture trigger fires, `pgoutput` emits no messages for the change, and Synchro writes no projection. |
+
+Client pushes cannot move a row across the boundary. `synchro_push` returns `policy_rejected` for an insert outside the filter, an insert that collides with an excluded row, or an update that would leave the filter. Updates and deletes targeting excluded or missing rows return the same result without disclosing row existence or data. Use trusted server-side SQL for boundary changes. Keep RLS policies in place to authorize writes within the filter.
+
+Omit `p_capture_filter` to capture the whole table. Unfiltered tables retain the same three triggers, SQL, and wire format with no filter evaluation overhead.
+
 ## Assignment function
 
 If your app already stores project memberships, let the server read them directly. The following function assigns up to 100 distinct projects per user. Run it as a role with `synchro_operator` membership that owns the function. Make sure the row membership function returns the same `project:{project_id}` names.

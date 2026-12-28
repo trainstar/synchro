@@ -1347,6 +1347,7 @@ const security49UnexpectedFunctionAuthoritySQL = `
 		('synchro_operator', 'synchro_debug'),
 		('synchro_operator', 'synchro_primary_key_guard'),
 		('synchro_operator', 'synchro_capture_fence'),
+		('synchro_operator', 'synchro_capture_fence_filtered'),
 		('synchro_operator', 'synchro_capture_truncate_guard'),
 		('synchro_operator', 'synchro_prepare_stream_reset'),
 		('synchro_operator', 'synchro_lock_stream_reset_sources'),

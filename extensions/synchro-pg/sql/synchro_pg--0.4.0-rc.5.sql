@@ -7,7 +7,7 @@ The ordering of items is not stable, it is driven by a dependency graph.
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:47
+-- synchro-pg/src/lib.rs:48
 -- bootstrap
 
 CREATE TABLE IF NOT EXISTS sync_runtime_state (
@@ -171,7 +171,7 @@ CREATE TABLE IF NOT EXISTS sync_registry (
     physical_schema NAME NOT NULL,
     physical_relation NAME NOT NULL,
     physical_relation_oid OID NOT NULL,
-    replica_identity "char" NOT NULL CHECK (replica_identity = 'd'),
+    replica_identity "char" NOT NULL,
     composition TEXT CHECK (composition IN ('single_scope', 'multi_scope')),
     membership_function_oid OID,
     membership_function_schema NAME,
@@ -191,6 +191,12 @@ CREATE TABLE IF NOT EXISTS sync_registry (
     has_deleted_at BOOLEAN NOT NULL DEFAULT true,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    capture_filter JSONB,
+    CONSTRAINT sync_registry_replica_identity_check CHECK (
+        (capture_filter IS NULL AND replica_identity = 'd')
+        OR (capture_filter IS NOT NULL AND registration_kind = 'synced'
+            AND jsonb_typeof(capture_filter) = 'object' AND replica_identity IN ('d', 'f'))
+    ),
     PRIMARY KEY (registry_generation, relation_id),
     UNIQUE (registry_generation, table_id),
     UNIQUE (registry_generation, table_name),
@@ -1157,6 +1163,15 @@ CREATE TABLE IF NOT EXISTS sync_write_fences (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_write_fences_pending
     ON sync_write_fences (relation_id, created_at) WHERE coverage = 'pending';
+
+CREATE TABLE synchro.sync_filter_exits (
+    fence_id UUID PRIMARY KEY REFERENCES synchro.sync_write_fences(fence_id),
+    relation_id UUID NOT NULL,
+    record_id TEXT NOT NULL,
+    is_current BOOLEAN NOT NULL
+);
+CREATE UNIQUE INDEX idx_sync_filter_exits_current
+    ON synchro.sync_filter_exits (relation_id, record_id) WHERE is_current;
 
 CREATE TABLE IF NOT EXISTS sync_projection_bootstrap_events (
     bootstrap_id UUID NOT NULL,
@@ -2127,6 +2142,151 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION synchro.synchro_register_table(
+    p_table_name TEXT, p_membership_function TEXT, p_composition TEXT, p_capture_filter JSONB,
+    p_updated_at_col TEXT DEFAULT 'updated_at', p_deleted_at_col TEXT DEFAULT 'deleted_at',
+    p_push_policy TEXT DEFAULT 'enabled', p_exclude_columns TEXT[] DEFAULT '{}',
+    p_sync_columns TEXT[] DEFAULT '{}', p_max_scope_fanout INTEGER DEFAULT 8,
+    p_affected_scopes TEXT[] DEFAULT '{}', p_pk_column TEXT DEFAULT 'id'
+) RETURNS void
+LANGUAGE c VOLATILE CALLED ON NULL INPUT SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS 'MODULE_PATHNAME', 'synchro_register_table_filtered_wrapper';
+
+CREATE FUNCTION synchro._require_capture_membership(included boolean)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+BEGIN
+    IF included IS NOT TRUE THEN
+        RAISE EXCEPTION 'capture membership required' USING ERRCODE = '42501';
+    END IF;
+    RETURN true;
+END;
+$$;
+
+CREATE FUNCTION synchro._record_capture_fence_filtered()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, synchro, pg_temp
+AS $$
+DECLARE
+    v_fence_id UUID := gen_random_uuid();
+    v_row_version UUID := gen_random_uuid();
+    v_relation_id UUID := TG_ARGV[0]::uuid;
+    v_table_id UUID := TG_ARGV[2]::uuid;
+    v_key TEXT := TG_ARGV[3]::jsonb ->> 0;
+    v_ordinal BIGINT;
+    v_exit BOOLEAN := TG_NAME = 'synchro_capture_fence_update_in_out';
+    v_entry BOOLEAN := TG_NAME = 'synchro_capture_fence_update_out_in';
+    v_operation TEXT;
+    v_old TEXT;
+    v_new TEXT;
+    v_fields TEXT[];
+    v_deleted BOOLEAN := false;
+    v_old_deleted BOOLEAN := false;
+    v_needs_baseline BOOLEAN;
+    v_message JSONB;
+    v_payload BYTEA;
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(1936876389::bigint);
+    PERFORM pg_advisory_xact_lock_shared(
+        pg_catalog.hashtextextended('synchro:relation:' || TG_ARGV[0], 0)
+    );
+    SELECT NOT bool_or(g.state = 'active') AND bool_or(g.source_requirement > 0)
+    INTO v_needs_baseline
+    FROM synchro.sync_registry r
+    JOIN synchro.sync_registry_generations g ON g.generation = r.registry_generation
+    WHERE g.validated AND g.state IN ('active', 'pending')
+      AND r.relation_id = v_relation_id AND r.table_id = v_table_id
+      AND r.physical_relation_oid = TG_RELID AND r.physical_schema = TG_TABLE_SCHEMA
+      AND r.physical_relation = TG_TABLE_NAME AND r.capture_filter IS NOT NULL
+      AND r.registration_kind = TG_ARGV[1] AND r.pk_column = v_key
+      AND TG_ARGV[4] = CASE WHEN r.has_deleted_at THEN r.deleted_at_col ELSE '' END;
+    IF v_needs_baseline IS NULL OR NOT (
+        (TG_OP = 'INSERT' AND TG_NAME = 'synchro_capture_fence_insert_in') OR
+        (TG_OP = 'UPDATE' AND (v_exit OR v_entry OR TG_NAME = 'synchro_capture_fence_update_in_in')) OR
+        (TG_OP = 'DELETE' AND TG_NAME = 'synchro_capture_fence_delete_in')
+    ) THEN
+        RAISE EXCEPTION 'invalid filtered capture binding' USING ERRCODE = '55000';
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        v_fields := synchro.synchro_capture_fence_fields(OLD, v_key, TG_ARGV[4]);
+        v_old := COALESCE(v_fields[1], to_jsonb(OLD) ->> v_key);
+        v_old_deleted := COALESCE(v_fields[2]::boolean,
+            TG_ARGV[4] <> '' AND (to_jsonb(OLD) -> TG_ARGV[4]) <> 'null'::jsonb, false);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        v_fields := synchro.synchro_capture_fence_fields(NEW, v_key, TG_ARGV[4]);
+        v_new := COALESCE(v_fields[1], to_jsonb(NEW) ->> v_key);
+        v_deleted := COALESCE(v_fields[2]::boolean,
+            TG_ARGV[4] <> '' AND (to_jsonb(NEW) -> TG_ARGV[4]) <> 'null'::jsonb, false);
+    END IF;
+    IF ((v_entry OR v_exit) AND (v_old_deleted OR v_deleted))
+       OR (TG_OP = 'INSERT' AND v_deleted)
+       OR (TG_OP = 'UPDATE' AND v_old_deleted AND NOT v_deleted) THEN
+        RAISE EXCEPTION 'invalid soft deletion transition' USING ERRCODE = '23514';
+    END IF;
+    v_operation := CASE WHEN v_exit THEN 'delete' WHEN v_entry THEN 'insert' ELSE lower(TG_OP) END;
+    IF v_exit THEN v_new := NULL; END IF;
+    IF v_entry THEN v_old := NULL; END IF;
+    v_ordinal := set_config('synchro.dml_ordinal',
+        (COALESCE(NULLIF(current_setting('synchro.dml_ordinal', true), '')::bigint, 0) + 1)::text, true)::bigint;
+    INSERT INTO synchro.sync_write_fences (
+        fence_id, transaction_xid, dml_ordinal, relation_id, registration_kind, table_id,
+        physical_schema, physical_relation, physical_relation_oid, operation,
+        old_record_id, new_record_id, row_version, mutation_id, user_id, client_id
+    ) VALUES (
+        v_fence_id, pg_current_xact_id(), v_ordinal, v_relation_id, 'synced', v_table_id,
+        TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_RELID, v_operation, v_old, v_new, v_row_version,
+        NULLIF(current_setting('synchro.mutation_id', true), ''),
+        NULLIF(current_setting('synchro.user_id', true), ''),
+        NULLIF(current_setting('synchro.client_id', true), '')
+    );
+    IF v_exit THEN
+        DELETE FROM synchro.sync_row_versions
+        WHERE relation_id = v_relation_id AND record_id = v_old AND NOT deleted;
+        IF NOT FOUND AND (NOT v_needs_baseline OR EXISTS (
+            SELECT 1 FROM synchro.sync_row_versions
+            WHERE relation_id = v_relation_id AND record_id = v_old
+        )) THEN
+            RAISE EXCEPTION 'filter exit has no live version' USING ERRCODE = '23514';
+        END IF;
+        INSERT INTO synchro.sync_filter_exits (fence_id, relation_id, record_id, is_current)
+        VALUES (v_fence_id, v_relation_id, v_old, true);
+    ELSE
+        IF v_operation = 'insert' THEN
+            UPDATE synchro.sync_filter_exits SET is_current = false
+            WHERE relation_id = v_relation_id AND record_id = v_new AND is_current;
+        END IF;
+        INSERT INTO synchro.sync_row_versions (relation_id, record_id, row_version, fence_id, deleted)
+        VALUES (v_relation_id, COALESCE(v_new, v_old), v_row_version, v_fence_id,
+                v_deleted OR v_operation = 'delete')
+        ON CONFLICT (relation_id, record_id) DO UPDATE SET
+            row_version = EXCLUDED.row_version, fence_id = EXCLUDED.fence_id,
+            reset_id = NULL, deleted = EXCLUDED.deleted, updated_at = now()
+        WHERE NOT (sync_row_versions.deleted AND NOT EXCLUDED.deleted);
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'registered row identity is deleted' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    v_message := jsonb_build_object(
+        'fence_id', v_fence_id, 'dml_ordinal', v_ordinal, 'registration_kind', 'synced',
+        'relation_id', v_relation_id, 'physical_schema', TG_TABLE_SCHEMA,
+        'physical_relation', TG_TABLE_NAME, 'physical_relation_oid', TG_RELID::bigint,
+        'operation', v_operation, 'row_version', v_row_version, 'table_id', v_table_id,
+        'old_record_id', v_old, 'new_record_id', v_new
+    );
+    IF v_exit THEN v_message := v_message || '{"filter_exit":true}'::jsonb; END IF;
+    v_payload := convert_to(v_message::text, 'UTF8');
+    IF octet_length(v_payload) > 4096 THEN
+        RAISE EXCEPTION 'Synchro capture control exceeds limit' USING ERRCODE = '22001';
+    END IF;
+    PERFORM pg_logical_emit_message(true, 'synchro_fence', v_payload);
+    RETURN NULL;
+END;
+$$;
+
 CREATE TABLE IF NOT EXISTS sync_slot_operations (
     operation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     slot_name NAME NOT NULL,
@@ -2244,7 +2404,7 @@ AS 'MODULE_PATHNAME', 'synchro_build_fingerprint_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/capture_fence.rs:582
+-- synchro-pg/src/capture_fence.rs:646
 -- synchro_pg::capture_fence::synchro_capture_fence_fields
 -- Skipped due to `#[pgrx(sql = false)]`
 /* </end connected objects> */
@@ -2339,7 +2499,7 @@ AS 'MODULE_PATHNAME', 'synchro_grant_user_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/health.rs:1335
+-- synchro-pg/src/health.rs:1354
 -- synchro_pg::health::synchro_health_detail
 CREATE  FUNCTION "synchro_health_detail"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2420,7 +2580,7 @@ AS 'MODULE_PATHNAME', 'synchro_prepare_projection_bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:290
+-- synchro-pg/src/registry.rs:292
 -- synchro_pg::registry::synchro_prepare_projection_view
 CREATE  FUNCTION "synchro_prepare_projection_view"(
 	"p_relation_name" TEXT, /* &str */
@@ -2539,7 +2699,7 @@ AS 'MODULE_PATHNAME', 'synchro_pull_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/push.rs:174
+-- synchro-pg/src/push.rs:217
 -- synchro_pg::push::synchro_push
 CREATE  FUNCTION "synchro_push"(
 	"p_user_id" TEXT, /* &str */
@@ -2551,7 +2711,7 @@ AS 'MODULE_PATHNAME', 'synchro_push_contract_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/health.rs:1328
+-- synchro-pg/src/health.rs:1347
 -- synchro_pg::health::synchro_readiness
 CREATE  FUNCTION "synchro_readiness"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT
@@ -2595,7 +2755,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_assignment_function_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:810
+-- synchro-pg/src/registry.rs:927
 -- synchro_pg::registry::synchro_register_capture_dependency
 CREATE  FUNCTION "synchro_register_capture_dependency"(
 	"p_relation_name" TEXT, /* &str */
@@ -2608,7 +2768,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_capture_dependency_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:1091
+-- synchro-pg/src/registry.rs:1219
 -- synchro_pg::registry::synchro_register_membership_dependency
 CREATE  FUNCTION "synchro_register_membership_dependency"(
 	"p_dependency_table_name" TEXT, /* &str */
@@ -2635,7 +2795,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_shared_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:487
+-- synchro-pg/src/registry.rs:489
 -- synchro_pg::registry::synchro_register_table
 CREATE  FUNCTION "synchro_register_table"(
 	"p_table_name" TEXT, /* &str */
@@ -2656,6 +2816,12 @@ AS 'MODULE_PATHNAME', 'synchro_register_table_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
+-- synchro-pg/src/registry.rs:522
+-- synchro_pg::registry::synchro_register_table_filtered
+-- Skipped due to `#[pgrx(sql = false)]`
+/* </end connected objects> */
+
+/* <begin connected objects> */
 -- synchro-pg/src/stream_reset.rs:315
 -- synchro_pg::stream_reset::synchro_request_projection_bootstrap_barrier
 CREATE  FUNCTION "synchro_request_projection_bootstrap_barrier"(
@@ -2667,7 +2833,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:978
+-- synchro-pg/src/bgworker.rs:988
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2762,7 +2928,7 @@ AS 'MODULE_PATHNAME', 'synchro_unregister_shared_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/registry.rs:1045
+-- synchro-pg/src/registry.rs:1170
 -- synchro_pg::registry::synchro_unregister_table
 CREATE  FUNCTION "synchro_unregister_table"(
 	"p_table_name" TEXT /* &str */
@@ -2794,7 +2960,16 @@ CREATE FUNCTION "synchro_capture_fence"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2221
+-- synchro-pg/src/capture_fence.rs:40
+-- synchro_pg::capture_fence::synchro_capture_fence_filtered
+CREATE FUNCTION "synchro_capture_fence_filtered"()
+	RETURNS TRIGGER
+	LANGUAGE c
+	AS 'MODULE_PATHNAME', 'synchro_capture_fence_filtered_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
+-- synchro-pg/src/lib.rs:2382
 -- finalize
 
 DO $roles$
@@ -2956,6 +3131,7 @@ BEGIN
                   'synchro_compact', 'synchro_inject_client_retention_expiry',
                  'synchro_retry_wal_poison', 'synchro_health_detail',
                  'synchro_debug', 'synchro_primary_key_guard', 'synchro_capture_fence',
+                 'synchro_capture_fence_filtered',
                  'synchro_capture_truncate_guard',
                  'synchro_prepare_stream_reset', 'synchro_lock_stream_reset_sources',
                  'synchro_mark_stream_reset_snapshot',
@@ -3016,6 +3192,7 @@ GRANT SELECT ON synchro.sync_logical_ids, synchro.sync_registry,
     synchro.sync_projection_views,
     synchro.sync_membership_dependencies,
     synchro.sync_membership_limits, synchro.sync_row_versions TO synchro_worker;
+GRANT SELECT ON synchro.sync_filter_exits TO synchro_worker;
 GRANT SELECT, UPDATE ON synchro.sync_write_fences TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_wal_transactions,
     synchro.sync_wal_events, synchro.sync_wal_progress,
@@ -3036,7 +3213,7 @@ GRANT SELECT, UPDATE ON synchro.sync_stream_resets TO synchro_worker;
 GRANT SELECT, UPDATE ON synchro.sync_registry_membership_stages TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE ON synchro.sync_projection_bootstrap_transactions TO synchro_worker;
 GRANT SELECT, INSERT ON synchro.sync_projection_bootstrap_events TO synchro_worker;
-GRANT SELECT, INSERT, UPDATE ON synchro.sync_stream_reset_row_versions TO synchro_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_stream_reset_row_versions TO synchro_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON synchro.sync_stream_reset_captured_rows,
     synchro.sync_stream_reset_capture_dependency_rows TO synchro_worker;
 GRANT SELECT, INSERT, DELETE ON synchro.sync_stream_reset_membership_edges,

@@ -37,6 +37,53 @@ fn synchro_capture_fence<'a>(
     Ok(None)
 }
 
+#[pg_trigger]
+fn synchro_capture_fence_filtered<'a>(
+    trigger: &'a PgTrigger<'a>,
+) -> Result<Option<PgHeapTuple<'a, AllocatedByPostgres>>, Infallible> {
+    if matches!(
+        trigger.name(),
+        Ok("synchro_capture_fence_update_in_out" | "synchro_capture_fence_update_out_in")
+    ) {
+        crate::push::note_filter_transition();
+    }
+    let operation = row_operation(trigger);
+    let data = trigger.trigger_data();
+    require_heap_table(data.tg_relation);
+    let arguments = fence_arguments(trigger);
+    let key = immediate_key_attnum(data.tg_relation, &registered_key_column(&arguments[3]));
+    let write = match operation {
+        RowOperation::Insert => insert_write(data, &arguments[0], key),
+        RowOperation::Update => update_write(data, key),
+        RowOperation::Delete => delete_write(data, &arguments[0], key),
+    };
+    // Every visible write participates in the per-key command sequence.
+    // Tuple links alone cannot bridge an arbitrary number of outside updates.
+    let (identity, command, xid) = match &write.check {
+        OrderCheck::Superseded((_, _, _, xmin, cmin)) => (
+            row_identity(
+                &arguments[0],
+                registered_key_text(data, data.tg_trigtuple, key),
+            ),
+            *cmin,
+            *xmin,
+        ),
+        OrderCheck::LaterInsert(identity, cmax) => (
+            identity.clone(),
+            *cmax,
+            // SAFETY: This AFTER trigger runs in the deleting transaction.
+            unsafe { pg_sys::GetCurrentTransactionId() },
+        ),
+    };
+    let later = OrderCheck::LaterInsert(identity.clone(), command);
+    check_write_order(&later);
+    call_filtered_record_body(data);
+    check_write_order(&later);
+    record_write_order(OrderEntry::Insert(identity, command, xid));
+    crate::worker_wake::mark_captured();
+    Ok(None)
+}
+
 type TupleKey = (
     pg_sys::Oid,
     pg_sys::BlockNumber,
@@ -513,6 +560,23 @@ fn call_record_body(data: &pg_sys::TriggerData) {
         )
     }
     .expect("regprocedurein returns an OID");
+    invoke_recorder(data, function);
+}
+
+fn call_filtered_record_body(data: &pg_sys::TriggerData) {
+    // SAFETY: regprocedurein takes one cstring argument.
+    let function = unsafe {
+        pgrx::direct_function_call::<pg_sys::Oid>(
+            pg_sys::regprocedurein,
+            &[c"synchro._record_capture_fence_filtered()".into_datum()],
+        )
+    }
+    .expect("regprocedurein returns an OID");
+    invoke_recorder(data, function);
+}
+
+#[inline]
+fn invoke_recorder(data: &pg_sys::TriggerData, function: pg_sys::Oid) {
     let mut flinfo = pg_sys::FmgrInfo::default();
     // SAFETY: function is a valid function OID, and flinfo is a writable FmgrInfo.
     unsafe { pg_sys::fmgr_info(function, &mut flinfo) };

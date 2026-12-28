@@ -193,6 +193,10 @@ psql --host 127.0.0.1 --username synchro_quickstart_owner \
   --command "SELECT to_regclass('public.notes') IS NOT NULL AS notes_created"
 ```
 
+### Optional row filter
+
+The tutorial syncs every note. For tables that also contain rows that should stay on the server, pass `p_capture_filter` to `synchro_register_table`. See [row-filtered table capture](/synchro/architecture/scope-modeling/#row-filtered-table-capture) for a registration example and the supported predicates.
+
 ## 5. Start the local tutorial adapter
 
 Keep this Bash session open for token generation and shutdown. Generate a temporary HS256 secret without printing it. The `0.3.0` minimum here is the tutorial app version, independent of the Synchro package version.
