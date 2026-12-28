@@ -1,0 +1,57 @@
+---
+title: Why Synchro
+description: Compare the write path, operating costs, and limits of syncing SQLite directly through a PostgreSQL extension.
+---
+
+Suppose two people edit a note while one phone is offline. By the time that phone reconnects, the note has been deleted. Who checks whether the edit is still allowed? What happens if the network drops after the server commits?
+
+With Synchro, PostgreSQL answers both questions. The extension checks the version the phone edited, enforces your write policies, and records the outcome. The offline edit can’t bring back a deleted note. If the response gets lost, the client retries the same mutation and gets its recorded outcome.
+
+[Run the two-client demo](/synchro/getting-started/quickstart/) to try a concurrent edit, or [see the measurements](/synchro/verification/benchmarks/).
+
+## What you deploy
+
+The app reads and writes SQLite. A stateless Go HTTP adapter authenticates each request and passes the canonical user ID to `synchro_pg`. The extension keeps versions, retry records, projections, and sync progress in the database that already holds your application tables.
+
+| Decision | Synchro | PowerSync 1.32.4 in our comparison |
+| --- | --- | --- |
+| Where sync state lives | In the application PostgreSQL database | In a separate PostgreSQL bucket database on the same instance |
+| How offline edits get back | Built-in `POST /sync/push` | A custom HTTP connector writes to the source database |
+| Who handles write conflicts and retries | Extension plus your PostgreSQL policies | Application connector with version checks and an idempotency table |
+| How clients hear about changes | An SSE notification prompts a pull | A live stream carries changes |
+| What restarts with the HTTP service | Connections and in-memory routing | Unified service, including replication and delivery |
+
+This compares two self-hosted setups. A hosted service can take on operations for you. Its pricing and infrastructure depend on the provider and plan.
+
+## What you write
+
+Register the tables and columns you want to sync, define [who receives each row](/synchro/architecture/scope-modeling/), and grant the permissions your SQL policies need. In the [tutorial](/synchro/getting-started/server-setup/), the membership function sends Alice’s notes to `user:alice`. The RLS policy checks `owner_id` against `synchro.user_id` on push. Someone who guesses a note ID still has to pass the write policy.
+
+On the device, the edit is an ordinary parameterized statement.
+
+```sql
+UPDATE notes SET body = ? WHERE id = ?
+```
+
+SQLite commits the change and queue entry together. At reconnect, the SDK sends the edit with its original version and mutation ID. PostgreSQL applies accepted changes in ACID transactions. A normal batch can return a mix of accepted and rejected writes. Use [`atomicWriteTransaction`](/synchro/clients/application-sql/#atomic-write-transactions) when several synced changes must succeed or fail together.
+
+The benchmark needed **zero lines of custom write API code** for Synchro. The PowerSync connector took 175 nonblank lines for this one table. Both setups needed database configuration. You still own authentication, authorization, business rules, and how the app handles a conflict.
+
+## What you pay for
+
+Synchro is [MIT licensed](https://github.com/trainstar/synchro/blob/master/LICENSE). You can self-host without a vendor account, monthly active user fees, or synced-row billing tiers. Your data stays in PostgreSQL and SQLite. You can change hosts wherever the extension can run. Replacing the sync protocol would still mean changing the client integration.
+
+There’s no second sync database to provision, back up, or keep consistent. Budget for extra PostgreSQL work instead. The extension stores projections and history, consumes logical WAL, and maintains integrity data. In the mixed-write test, the Synchro stack generated **7,140.42 WAL bytes per change** against **2,216.44** for PowerSync. Measure WAL retention and storage throughput with your own row sizes and scope fanout.
+
+## When to choose Synchro
+
+Choose it when your team runs PostgreSQL, wants offline writes in native apps, and prefers to keep sync state and write authorization in that database. In the [paired benchmark](/synchro/verification/benchmarks/), the adapter used about 18 MiB at 50,000 rows. After a service restart, SQLite caught up in 212 ms while PostgreSQL stayed online.
+
+Consider another approach if any of these apply.
+
+- **You can’t install a native extension.** Synchro needs preloading, logical replication, and a background worker. It builds against PostgreSQL 16, 17, and 18. The [supported binary](/synchro/reference/support-policy/) targets 18 on Ubuntu 24.04 Linux x64.
+- **You need browser or WebAssembly sync.** The available clients are Swift, Kotlin, and React Native.
+- **Live delivery, bandwidth, or large initial loads dominate.** PowerSync delivered a single change in 10.14 ms at p50 against 39.47 ms, transferred fewer bytes, and finished the 5,000 and 50,000-row loads faster. It also finished both write bursts sooner.
+- **You want the provider to run sync or need to isolate sync storage.** A hosted service or a separate store can move that responsibility away from the primary database.
+
+[Trace a write through Synchro](/synchro/architecture/overview/) or [plan a deployment](/synchro/operations/deployment/).

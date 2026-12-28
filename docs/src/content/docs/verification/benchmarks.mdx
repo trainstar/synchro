@@ -1,0 +1,178 @@
+---
+title: Benchmarks
+description: Eight paired workloads comparing Synchro at 1263830c2 with self-hosted PowerSync 1.32.4, from initial load to crash recovery.
+---
+
+In a local HTTP benchmark, a fresh SQLite client synced 1,000 notes in **63.70 ms** with Synchro and **92.89 ms** with PowerSync 1.32.4 on the same host. At 5,000 rows, the lead switched. PowerSync finished in **171.49 ms** against **218.51 ms**.
+
+The biggest difference came after killing the sync service while PostgreSQL kept accepting writes. Measured from the restart command, SQLite caught up in **212.26 ms** with Synchro and **39.71 seconds** with PowerSync. That’s a 187× difference in this recovery test. For a single change on a healthy live connection, PowerSync was faster at every measured percentile.
+
+[Download the run manifest](/synchro/benchmark-manifest.json) for every individual value behind the medians, hardware, images, and run order. See [Why Synchro](/synchro/architecture/why-synchro/) for the deployment and cost comparison.
+
+## Results
+
+The first two numeric columns compare **Synchro `1263830c2`** ([`1263830c2`](https://github.com/trainstar/synchro/commit/1263830c2b0c01c32debc4ec16141a94de6d0940), unreleased `0.4.0-rc.5`) with PowerSync. The last two show the earlier run at [`933c3efca`](https://github.com/trainstar/synchro/commit/933c3efcaf959459136960d245ba4fb2446dd14b) and its own PowerSync control. Both controls used version 1.32.4.
+
+**Times are milliseconds** unless the row gives another unit. Each cell is the median of three runs. For p50, p95, and p99, we took the median of the three per-run percentiles. We didn’t pool the samples.
+
+| Test | Measurement | Synchro | PowerSync | Earlier Synchro | Earlier PowerSync |
+| --- | --- | ---: | ---: | ---: | ---: |
+| T1 | Initial 1,000 rows | 63.70 | 92.89 | 51.84 | 73.36 |
+| T1 | Fetch 1,000 rows | 23.64 | 60.90 | 22.76 | 44.67 |
+| T1 | Initial 5,000 rows | 218.51 | 171.49 | 226.99 | 160.00 |
+| T1 | Initial 50,000 rows | 2,355.64 | 1,817.11 | 2,271.32 | 1,527.44 |
+| T1 | Service at 50,000 rows (MiB) | 17.86 | 369.00 | 16.80 | 371.90 |
+| T1 | Stack peak through 50,000 rows (MiB) | 253.72 | 501.50 | 247.40 | 508.30 |
+| T2 | Catch up 10 changes | 13.66 | 4.62 | 15.22 | 10.69 |
+| T2 | Catch up 100 changes | 18.15 | 12.03 | 19.10 | 22.13 |
+| T2 | Catch up 1,000 changes | 54.21 | 38.95 | 93.37 | 62.56 |
+| T2 | Fetch 1,000 changes | 37.40 | 26.20 | 78.32 | 47.16 |
+| T3 | Commit to SQLite, p50 | 39.47 | 10.14 | 21.38 | 11.84 |
+| T3 | Commit to SQLite, p95 | 48.26 | 15.91 | 24.98 | 21.49 |
+| T3 | Commit to SQLite, p99 | 264.80 | 17.87 | 25.89 | 27.47 |
+| T4 | Drain writes including retry | 80.86 | 27.00 | 442.32 | 81.49 |
+| T4 | Both clients caught up | 132.33 | 65.94 | 489.05 | 147.55 |
+| T5 | Fanout, p50 | 43.21 | 21.65 | 22.67 | 16.76 |
+| T5 | Fanout, p95 | 91.71 | 26.79 | 25.38 | 25.33 |
+| T5 | Fanout, p99 | 105.35 | 28.12 | 33.19 | 46.05 |
+| T5 | Stack with 100 idle clients (MiB) | 262.83 | 318.00 | 269.57 | 309.30 |
+| T6 | Raw bytes/row | 697.44 | 419.34 | 697.44 | 419.31 |
+| T6 | Gzip bytes/row | 111.84 | 66.95 | 111.99 | 66.94 |
+| T7 | 500 inserts, single commits | 387.43 | 280.82 | 193.50 | 145.54 |
+| T7 | 500 inserts, batched | 138.75 | 71.19 | 139.63 | 72.18 |
+| T7 | WAL bytes/change, mixed 1,000 | 7,140.42 | 2,216.44 | 7,107.03 | 2,202.54 |
+| T8 | Service probe passes | 194.81 | 1,666.13 | 495.94 | 1,720.62 |
+| T8 | Client matches PostgreSQL | 212.26 | 39,706.76 | 510.84 | 40,042.48 |
+| Suite | Peak stack memory (MiB) | 283.57 | 528.70 | 283.44 | 536.50 |
+| T4 | Custom write API, nonblank lines | 0 | 175 | 0 | 175 |
+
+:::caution[Disk activity during the `1263830c2` run]
+Concurrent background disk activity on the host slowed single-row commits that wait for `fsync` on both stacks. Each pair ran on the exact same machine, alternating which stack ran first. Both shared the exposure, but the slowdown varied. T7 single commits went from 193.50 to 387.43 ms for Synchro and 145.54 to 280.82 ms for PowerSync. Compare within a pair before attributing a difference across runs to code.
+:::
+
+## What changed in `1263830c2`
+
+The extension added a partial index on non-null `sync_write_fences.mutation_id` values and replaced a pull counts cross join with a scalar subquery. The adapter also changed its [admission, routing, and pool defaults](/synchro/operations/configuration/#adapter-process-settings). We measured the changes together.
+
+| Synchro measurement | Earlier (`933c3efca`) | Current (`1263830c2`) | Speedup |
+| --- | ---: | ---: | ---: |
+| T2 fetch, 1,000 changes | 78.32 ms | 37.40 ms | 2.09× |
+| T2 end to end, 1,000 changes | 93.37 ms | 54.21 ms | 1.72× |
+| T4 write drain | 442.32 ms | 80.86 ms | 5.47× |
+| T4 both clients caught up | 489.05 ms | 132.33 ms | 3.70× |
+| T8 service probe | 495.94 ms | 194.81 ms | 2.55× |
+| T8 client caught up | 510.84 ms | 212.26 ms | 2.41× |
+
+The improvements didn’t carry over to every workload. The 1,000-row initial load rose from 51.84 to 63.70 ms. Live delivery and fanout also slowed. T3 p99 alone ranged from 45.74 to 277.75 ms across the three Synchro runs. The PowerSync control moved too, particularly in T2 and T4. Three pairs give a comparison on this host, with too little evidence to isolate each optimization or predict production tail latency.
+
+## Where the time and memory go
+
+- **Initial sync and memory.** Synchro finished T1 at 1,000 rows 1.46× faster. PowerSync won both larger sizes and every T2 catch-up. At 50,000 rows, PowerSync used 20.7× the service memory (369.00 / 17.86) and about 2.0× the combined peak through T1 (501.50 / 253.72). Across the entire suite the peaks were 528.70 and 283.57 MiB.
+- **Live delivery.** Synchro sends an SSE wakeup, then the client pulls. PowerSync delivers changes on the open stream. That adds a request for a single row and four pull requests for four devices.
+- **Writes and storage.** PowerSync plus the custom connector drained T4 faster. PowerSync also finished both T7 bursts faster and generated less WAL. Synchro keeps write fences, versions, projections, and integrity state in the source database. Its built-in write path saved a connector here, at a measurable database cost.
+- **Bandwidth.** PowerSync sent 66.95 gzip bytes per row against 111.84. Synchro’s [wire format](/synchro/spec/01-wire-protocol/) includes per-row SHA-256 digests and opaque versions. The PowerSync stream requested checksums but didn’t carry Synchro’s per-row SHA-256 proof. The test measures each complete format, so it can’t isolate the cost of one field.
+- **Restart.** Killing the Go adapter leaves the Synchro WAL worker running inside PostgreSQL. Killing PowerSync in unified mode also stops its replication process. The PowerSync liveness probe passed in 1.67 seconds, well before the client caught up. T8 measures a service restart with a surviving database. Database failure, failover, and mobile SDK reconnect backoff need separate tests.
+
+## Reproduce the comparison
+
+### Host and images
+
+| Component | Setting |
+| --- | --- |
+| CPU | 12th Gen Intel Core i9-12900K |
+| Memory | 94 GiB |
+| Kernel | Linux 6.14.0-24-generic x86_64 |
+| PostgreSQL | 18.7 (Debian 18.7-1.pgdg12+5) |
+| Synchro | Local `synchro-postgres:latest` and `synchro-synchrod:latest` builds |
+| PowerSync | 1.32.4, unified mode, PostgreSQL bucket storage |
+| Driver | Go 1.27 module, persistent pgx v5.9.2 TCP connections, modernc.org/sqlite v1.39.0 |
+
+The manifest pins these upstream images. The local Synchro tags are mutable. Rebuild from the indicated source revision and check the PostgreSQL version before comparing runs.
+
+```text
+postgres@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
+journeyapps/powersync-service@sha256:4b6ea04c510abac8fd3854690cfa0445224cc8327afa3328b125e60adfc91a77
+```
+
+### Prepare each run
+
+1. On a disposable Docker host, build the Synchro images from the selected checkout with `docker compose -p synchro build postgres synchrod`. Use the [Notes schema and registration](https://github.com/trainstar/synchro/blob/1263830c2b0c01c32debc4ec16141a94de6d0940/examples/notes/init.sql). Enable logical WAL, 10 replication slots, and 10 WAL senders on both stacks. Use fresh volumes and run only one stack at a time. Set the harness source pool to 2 minimum and 32 maximum connections. The demo’s permissive RLS policies exercise the write path without modeling production authorization overhead.
+2. Run PowerSync with `start -r unified`, a `powersync` publication on `public.notes`, and a separate `powersync_storage` database on the source instance. Give each user a bucket selected by `request.user_id()` matching `owner_id`. Stream `id`, `owner_id`, `title`, `body`, `updated_at`, and `deleted_at`. For T4, add a `row_version` bigint starting at 1 and a table of saved outcomes keyed by owner and mutation UUID. Use the connector behavior below.
+3. Use a fresh SQLite file per client with one open connection, WAL journaling, and `synchronous=NORMAL`. Use UUIDs for note IDs. Seed in chunks of 1,000 with title `Note N` and body `benchmark body N`, numbering from 1. The common application columns are shown below. The verifier also stores nullable `deleted_at` and `server_version` text.
+4. Run T1 through T8 in order for each stack, then discard its volumes. Pair 1 ran Synchro first, pair 2 PowerSync first, and pair 3 Synchro first. Repeat the sequence for the baseline. Keep the host, drivers, and service configuration fixed.
+
+```sql
+CREATE TABLE notes (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    server_version TEXT
+);
+```
+
+These are local HTTP clients driving SQLite directly. They exclude mobile UI, radio latency, and native SDK scheduling. Compare active rows sorted by ID, hashing UTF-8 `id`, `owner_id`, `title`, and `body` separated by NUL bytes with a newline after each record. This shared SHA-256 check excludes timestamps and versions and runs independently of protocol checksums.
+
+### Match the two data paths
+
+For Synchro, use `/sync/connect`, `/sync/rebuild`, `/sync/pull`, and `/sync/push`. Subscribe to `GET /sync/events` for live tests. For PowerSync, use `POST /sync/stream` with `include_checksum` and `raw_data` set to `true`. Start with an empty bucket list and resume from the previous checkpoint’s bucket positions. Request gzip on both paths.
+
+Use this PowerSync bucket definition.
+
+```yaml
+bucket_definitions:
+  user_notes:
+    parameters: SELECT request.user_id() AS user_id
+    data:
+      - SELECT id, owner_id, title, body, updated_at, deleted_at FROM notes WHERE owner_id = bucket.user_id
+```
+
+The T4 connector handles `POST /v1/notes:batch` in one PostgreSQL transaction per request. Verify the token signature, expiration, and subject. Require the submitted owner to match the subject. For each mutation, return a saved outcome on retry. Otherwise lock the note with `SELECT ... FOR UPDATE`, treating a missing row as version zero. Return a conflict on an owner or version mismatch or an attempted write to a deleted note. Start new rows at version one, increment the version on updates and soft deletes, and save each outcome before commit.
+
+The connector count includes every nonblank line in that Go file. It excludes the database setup and the shared benchmark client. Synchro used the built-in push route. These implementations cover the same test cases but differ in the guarantees they provide. For example, Synchro also fingerprints request contents when checking retries.
+
+### Workloads and timing boundaries
+
+| Test | Procedure |
+| --- | --- |
+| T1 Initial sync | Seed distinct owners with 1,000, 5,000, and 50,000 rows. Wait for materialization before starting the clock. Time connect, rebuild, SQLite apply, PostgreSQL readback, hash verification, and close. Use 1,000-row Synchro pages and stream PowerSync through checkpoint completion. |
+| T2 Catch-up | Start with 1,000 synced rows. Apply successive transactions of 10, 100, and 1,000 changes (30% inserts, 50% updates, 20% soft deletes). Wait for WAL progress, then time the pull through SQLite apply. Verify the hash afterward. |
+| T3 Live update | Open one live subscription. Insert 105 rows individually, waiting for each to arrive before the next. Discard the first five timings. Measure from PostgreSQL acknowledgement to local apply for the remaining 100. |
+| T4 Offline writes | Sync 100 rows to two clients. Advance 15 update targets and five delete targets on the server. Submit 40 inserts, 40 updates, and 20 deletes, then resend the first ten mutation IDs. Drain includes the retry. Convergence starts at the same instant and ends when both clients match PostgreSQL. Check for 80 accepts, 20 conflicts, ten retry outcomes, 125 live rows, and zero revived deletes. |
+| T5 Fanout | Connect 100 clients across 25 tenants, four per tenant. Sample idle memory after three seconds. Insert one row per tenant in sequence, waiting for its four clients in parallel. Measure each delivery to SQLite. |
+| T6 Payload | Sum response body bytes from T1, T2, and T3, including warmups. Divide by 57,215 rows and changes. Count decoded and gzip bytes separately. Exclude request and transport overhead. |
+| T7 Write pressure | Measure the PostgreSQL WAL position difference around 1,000 mixed changes and catch-up. Divide by 1,000. Then run ten parallel writers with 50 inserts each, first autocommitting, then committing once per writer. Burst time includes waiting for materialization and reading the final WAL position. |
+| T8 Recovery | Insert 25 rows, kill only the service container, and insert another 25. Start both clocks immediately before `docker start`. Probe `/ready` for Synchro or `/probes/liveness` for PowerSync every 300 ms until HTTP 200. Close the old stream and pull until SQLite matches PostgreSQL, retrying after 100 ms. |
+
+### Read the counters
+
+- **Capture.** Poll every 15 ms. For T1 and the T7 bursts, wait for the expected increase in `synchro.sync_bucket_edges` or `powersync.bucket_data`. Synchro also accepts reaching the target WAL position. For WAL progress, compare the target with Synchro’s processed or materialized end LSN, or PowerSync’s confirmed slot flush LSN.
+- **WAL.** T7 subtracts two readings of `pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')`. That includes WAL from other activity on the same instance, including PowerSync’s bucket database.
+- **Fetch.** Synchro sums HTTP page request times. PowerSync measures stream processing minus SQLite apply time. Use end-to-end measurements to compare the whole operation.
+- **Percentiles.** Sort each run and round `p × (n − 1)` to the nearest zero-based index, rounding halves up.
+- **Memory.** The manifest labels memory as RSS. The sampler reads Docker Stats `MemUsage` on a 250 ms timer, so short peaks can be missed. Service memory is the latest sample. Stack peaks use the largest simultaneous sum of database and service containers, excluding the driver and external write connector.
+
+### Check the numbers
+
+The benchmark driver and connector live outside the source checkout. The procedure above describes how to repeat the workloads with an equivalent driver. To reproduce the published medians directly, run this from the documentation checkout with Python 3.
+
+```sh
+python3 - <<'PY'
+import json
+from statistics import median
+
+with open("docs/public/benchmark-manifest.json") as source:
+    report = json.load(source)
+for series in ("current_1263830c2", "baseline_933c3efca"):
+    for system, metrics in report[series].items():
+        print(series, system, metrics["connector_loc"])
+        for name, sample in metrics.items():
+            if isinstance(sample, dict):
+                values = sample["runs"]
+                assert len(values) == report["pairs"]
+                assert median(values) == sample["median"]
+                print(name, median(values))
+PY
+```

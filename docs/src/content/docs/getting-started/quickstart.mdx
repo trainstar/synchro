@@ -3,93 +3,70 @@ title: First synchronization
 description: Connect a client, edit a note offline, and verify synchronization with another client.
 ---
 
-This tutorial uses one private note and the authenticated user `alice`.
-You will read the note locally, change it offline, and observe the synchronized result.
+Try the Docker demo to see two devices race to edit the same note. To make the edit yourself in Swift, Kotlin, or React Native, [start with the tutorial server](#1-prepare-the-server). The two paths use separate databases.
 
-Use a disposable database and test identities.
-Do not run this tutorial against production data.
-The examples describe the Synchro `0.4.0-rc.5` interfaces.
-Use local-consumer artifacts until the matching release is available.
+Use disposable data and test identities only. These examples target Synchro `0.4.0-rc.5`. Until that version ships, build the matching local consumer artifacts.
 
 ## Fastest path: Docker Compose quickstart
 
-If you have Git and Docker installed, you can start PostgreSQL 18 with `synchro_pg`, boot `synchrod-pg`, and run the two-client SQLite Notes demo from the repository root with two commands:
+From the root of a Git checkout, run these commands with Docker Compose.
 
 ```bash
 docker compose up -d --build
 docker compose --profile demo run --rm demo
 ```
 
-The demo opens two independent local SQLite databases, connects and rebuilds both clients, subscribes to live SSE wakeups (`GET /sync/events`), pushes a note from Client A, verifies live wakeup and convergence on Client B, and exercises offline editing with server-side conflict resolution.
+Compose starts PostgreSQL 18 with `synchro_pg` and the `synchrod-pg` adapter. The demo connects two independent SQLite clients and rebuilds both databases. Client B subscribes to `GET /sync/events`. When A pushes a new note, B receives a server-sent event (SSE), pulls the change, and checks that the two copies match.
 
-To tear down the local stack and wipe the disposable database volume:
+Then A edits offline while B pushes an online edit. A’s version is stale when it reconnects. Look for this final line.
+
+```text
+OK Concurrent edit resolved via server conflict; both SQLite databases converged to winning online edit
+```
+
+To stop the demo and **delete its disposable database volume**, run
 
 ```bash
 docker compose down -v
 ```
 
-For manual setup or mobile SDK onboarding, continue with the step-by-step guide below.
-
 ## 1. Prepare the server
 
-Complete [server setup](/synchro/getting-started/server-setup/).
-That guide creates the `synchro_quickstart` database, registers `public.notes`, starts the adapter, and inserts the first note.
-
-The first note has this identity:
+Follow [server setup](/synchro/getting-started/server-setup/) to create `synchro_quickstart`, register `public.notes`, start the adapter, insert the first note, and issue a token for `alice`. Keep that shell open.
 
 ```text
 id:       00000000-0000-4000-8000-000000000001
 owner_id: alice
 ```
 
-The registered membership function puts the note in `user:alice`.
-Connect assigns that scope from the authenticated identity, not from a client-supplied scope name.
+The membership function puts the note in `user:alice`. The server assigns that scope at connect based on the authenticated identity. The client never chooses a scope name.
 
 ## 2. Open the first client
 
-Follow the initialization example for your platform:
+Use the tutorial URL and token with the [Swift](/synchro/clients/consumption/#swift), [Kotlin](/synchro/clients/consumption/#kotlin), or [React Native](/synchro/clients/consumption/#react-native) setup. Give this installation a fresh writable SQLite file and a stable client ID. Never share an ID between installations.
 
-- [Swift](/synchro/clients/consumption/#swift)
-- [Kotlin](/synchro/clients/consumption/#kotlin)
-- [React Native](/synchro/clients/consumption/#react-native)
+The Swift, Kotlin, and React Native examples include the offline edit and restart in steps 3 and 4. If you run a whole example, skip ahead to the PostgreSQL query in step 4. To follow along manually, pause after the first successful `syncNow()` and query SQLite.
 
-Use the server URL and test token from server setup.
-Use a new writable SQLite database and a stable client ID.
-Never share one client ID between independent installations.
+```sql
+SELECT id, owner_id, body FROM notes WHERE id = ?
+```
 
-Complete the initial synchronization before querying `notes`.
-Creating the client or opening SQLite does not prove that the server schema and rows have arrived.
-
-The initial query must return the note above with `owner_id` equal to `alice`.
-An empty result is not a successful tutorial outcome.
+Bind the note ID above. Expect one row with owner `alice` and body `Initial server note`. If it’s missing, check the token’s `sub`, the server row, and the result of the first sync before editing.
 
 ## 3. Edit offline
 
-Stop synchronization with the client's `stop()` method.
-Keep the local database open.
-
-Use the platform's `execute` method with bound parameters:
+Call `stop()` to pause sync. Leave SQLite open and pass this statement to `execute`.
 
 ```sql
 UPDATE notes SET body = ?
 WHERE id = ?
 ```
 
-Bind `Edited offline` and `00000000-0000-4000-8000-000000000001`, in that order.
-Read the row again through the client.
-Its body must now be `Edited offline`, even though synchronization is stopped.
-
-The local write and its queued mutation commit together.
-Do not write directly to Synchro metadata tables.
+Bind `Edited offline` and `00000000-0000-4000-8000-000000000001` in that order. Repeat the local query. You should see `Edited offline` even with sync stopped. SQLite committed the edit and its queued mutation together. Leave Synchro’s metadata tables untouched.
 
 ## 4. Synchronize and verify the server
 
-Restart synchronization with `start()`.
-Then run the platform's `syncNow()` call as shown in its initialization example.
-Wait for that call to complete successfully.
-Do not replace completion with an arbitrary sleep.
-
-In a PostgreSQL session connected to `synchro_quickstart`, run:
+Call `start()` and wait for `syncNow()` to succeed. Use the completion result instead of a timer. A rejected edit can also leave the queue empty, so check the stored value in PostgreSQL. Connect to `synchro_quickstart` as the tutorial owner and run
 
 ```sql
 SELECT id, owner_id, body
@@ -97,28 +74,16 @@ FROM public.notes
 WHERE id = '00000000-0000-4000-8000-000000000001';
 ```
 
-The query must return `alice` and `Edited offline`.
-The server observation proves that the local write reached PostgreSQL.
-An empty local pending queue alone does not prove that result.
+Look for the same UUID, `alice`, and `Edited offline`.
 
 ## 5. Verify another client
 
-Initialize another client with a different client ID and a different local database path.
-Authenticate as `alice` and complete its first synchronization.
-
-Read the same note.
-Its body must be `Edited offline`.
-This verifies that the server change reaches an independent local database.
+Open a different database with a new client ID. Sign in as `alice`, complete the first sync, and repeat the local query from step 2 **before making any edits**. Seeing `Edited offline` here confirms that a second installation received the change.
 
 ## 6. Finish
 
-Stop and close both clients.
-Stop the tutorial adapter using the procedure in server setup.
-Remove only the disposable database and local files created for this tutorial.
+Stop and close both clients. [Stop the tutorial server](/synchro/getting-started/server-setup/#stop-the-tutorial) and remove only the disposable database and local files created for this tutorial.
 
 ## Continue
 
-- [Scope modeling](/synchro/architecture/scope-modeling/) explains membership and assignment.
-- [Application SQL limits](/synchro/clients/application-sql/) describes supported local statements.
-- [Portable seeds](/synchro/architecture/portable-seeds/) describes optional initial data.
-- [Local development](/synchro/getting-started/development/) covers contributor checks, not application onboarding.
+Choose [which rows to sync](/synchro/architecture/scope-modeling/), explore [local SQL and transactions](/synchro/clients/application-sql/), or [bundle initial data](/synchro/architecture/portable-seeds/). To work on Synchro itself, see [local development](/synchro/getting-started/development/).

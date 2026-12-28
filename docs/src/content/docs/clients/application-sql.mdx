@@ -3,44 +3,37 @@ title: Application SQL limits
 description: SQL statements and transaction controls supported by the client SDKs.
 ---
 
-The client SQL API accepts application reads and writes, but it is not an unrestricted SQLite connection. The SDK must preserve change capture and its internal synchronization state.
+Write ordinary parameterized SQL against your app’s tables. The client manages SQLite transactions and the triggers that turn edits into queued mutations. Choose the transaction boundary by deciding what must commit together.
+
+| Goal | Use |
+| --- | --- |
+| Read or change a row | `query`, `queryOne`, or `execute` |
+| Commit several statements together on this device | Kotlin `transaction` or Swift `writeTransaction` |
+| Require PostgreSQL to accept all synced mutations together | [`atomicWriteTransaction`](#atomic-write-transactions) |
 
 ## Supported statement shape
 
-Use one statement per `query`, `queryOne`, `execute`, or transaction operation.
+Pass one statement per call, including inside a transaction.
 
-- Reads use `SELECT`, including read-only common table expressions.
-- Swift `query` and `queryOne` accept only read-only statements. In a write transaction, the SDK checks this before SQLite runs the statement. A write with `RETURNING` fails this check.
-- Writes use ordinary `INSERT`, `UPDATE`, and `DELETE` statements.
-- Writes to Synchro metadata, queue tables, capture triggers, and synced-table DDL are rejected.
-- Application writes to a synced table require its generated capture triggers to remain installed.
-- Use the SDK transaction method to group multiple application writes. Do not send a transaction-control statement through the application SQL API.
+- Read with `SELECT` or a read-only common table expression. Swift checks `query` and `queryOne` for read-only access before execution even inside a write transaction. A write with `RETURNING` fails that check.
+- Write with `INSERT`, `UPDATE`, or `DELETE`. Synced tables need their generated capture triggers installed.
+- Leave Synchro metadata, queues, capture triggers, and synced-table DDL alone. The SDK rejects changes to them. Use the SDK’s transaction methods to group writes.
 
 ## Conflict handling
 
-Do not use `INSERT OR REPLACE` or `INSERT OR IGNORE` for synced application writes.
+Handle uniqueness errors in your app. Avoid `INSERT OR REPLACE` and `INSERT OR IGNORE` for synced writes. Kotlin rejects the `OR` form before SQLite compilation, including `UPDATE OR ...`. Swift lets SQLite parse the statement. A replacement can trigger a delete followed by an insert, capturing several changes where you expected one update.
 
-Kotlin rejects the `OR` conflict-clause form before SQLite compiles the statement. Swift passes statement parsing to SQLite, but `OR REPLACE` has SQLite replacement semantics: a conflicting row can invoke delete handling and then insert handling. That operation is not a Synchro update and can produce multiple change-capture effects instead of one update.
-
-The same restriction applies to `UPDATE OR ...` on Kotlin. The client APIs do not provide a cross-platform guarantee for SQLite conflict algorithms. Use ordinary `INSERT`, `UPDATE`, or `DELETE` statements and handle uniqueness errors in application code.
-
-SQLite UPSERT syntax with `ON CONFLICT ... DO UPDATE` or `ON CONFLICT ... DO NOTHING` is not a portable Synchro application-write contract. The Kotlin parser does not reject every trailing `ON CONFLICT` form, and Swift relies on SQLite compilation. Do not use these forms when the same SQL must run on both SDKs with defined change-capture behavior.
-
-The `ON CONFLICT DO UPDATE` statements visible in the client implementation maintain Synchro-owned queue and metadata tables. They are internal implementation details, not application SQL examples.
+For portable capture, avoid `ON CONFLICT ... DO UPDATE` and `ON CONFLICT ... DO NOTHING` too. Kotlin’s parser accepts some trailing conflict clauses and Swift delegates to SQLite. Neither gives you a shared capture guarantee. The SDK uses UPSERT internally to maintain its own queues and metadata.
 
 ## Savepoints and transaction control
 
-The Kotlin application SQL parser rejects `SAVEPOINT`, `RELEASE`, `ROLLBACK`, `BEGIN`, and `COMMIT` statements. Swift application writes already run inside the SDK-managed GRDB transaction. While that write runs, the Swift SQLite authorizer rejects these statements and `END`. This rule applies to `execute`, `query`, and `queryOne`.
+Keep `SAVEPOINT`, `RELEASE`, `ROLLBACK` (including `ROLLBACK TO`), `BEGIN`, and `COMMIT` out of app SQL. Kotlin’s parser rejects transaction control. During a Swift managed GRDB write, the SQLite authorizer also blocks `END`. This applies to `execute`, `query`, and `queryOne`. React Native forwards statements to the native engine and inherits these limits.
 
-Use `client.transaction { ... }` on Kotlin or `client.writeTransaction { ... }` on Swift for one local transaction of application statements. If the closure throws, the SDK rolls back the managed transaction. Do not issue `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `BEGIN`, or `COMMIT` through application SQL.
-
-A local transaction does not make the server apply its mutations together. The server can apply some mutations and reject others. Use an atomic write transaction when the server must apply all mutations or none.
-
-These limits apply to the public client SQL surfaces, including the React Native bridge. React Native forwards SQL to the native SDK and does not add a separate SQL engine.
+Use `client.transaction { ... }` on Kotlin or `client.writeTransaction { ... }` on Swift. If the closure throws, SQLite rolls back the transaction. On a later push the server can accept some changes and reject others. Choose an atomic write when the server also needs to commit the group together.
 
 ## Swift change capture
 
-The Swift SDK selects captured fields from the statement and the capture context:
+In Swift, both the SQL statement and the active capture context determine which fields enter the queue.
 
 - An ordinary `INSERT` captures the writable columns that the statement names. Without a column list, it captures all writable columns.
 - An ordinary `UPDATE` captures each writable field whose value changes. This includes a change that a trigger on a local table makes to a synced row.
@@ -48,13 +41,13 @@ The Swift SDK selects captured fields from the statement and the capture context
 - While that mask is active, an `UPDATE` of another synced table creates no update mutation. An empty column list also creates no update mutation.
 - A soft-delete transition records a delete mutation without field values. A mask does not change this rule.
 
-An `INSERT` that names no writable column is a key-only create. Swift and Kotlin capture it as an insert with empty `columns`, and the server supplies the other values. An `INSERT` into a synced table without its own capture context aborts, because its authored fields are unknown. A trigger on a local table that inserts a synced row is one example.
+If an insert names no writable columns, Swift and Kotlin capture a key-only create with empty `columns`. The server supplies the remaining values. An insert without its own capture context aborts because the SDK can’t identify the authored fields. This can happen when a local table trigger inserts into a synced table.
 
-The SDK removes an inferred `INSERT` context after its statement. It removes an authored mask when the authored transaction callback ends. If a removal fails, the SDK throws a database error. A managed write with remaining capture context fails and rolls back. This also occurs when the callback caught the earlier error.
+The SDK clears inferred insert context after the statement and an authored mask after its callback. Cleanup failure throws a database error. Any leftover context forces the managed write to roll back even if the callback caught that error.
 
 ## Atomic write transactions
 
-`atomicWriteTransaction` runs one application write transaction. The server applies all of its synced mutations or none of them.
+Use `atomicWriteTransaction` when a review and its note update must reach PostgreSQL together. If either fails, the server applies neither.
 
 | Surface | API |
 | --- | --- |
@@ -62,15 +55,9 @@ The SDK removes an inferred `INSERT` context after its statement. It removes an 
 | Kotlin | `fun <T> atomicWriteTransaction(block: (ApplicationTransaction) -> T): T` on `SynchroClient` |
 | React Native | `atomicWriteTransaction<T>(fn)` on `SynchroClient` |
 
-The API opens its transaction through the same path as `writeTransaction`. Nesting behavior is therefore identical to `writeTransaction`:
+The SDK opens the same local transaction as `writeTransaction`. Kotlin permits nesting and joins a nested atomic call to the enclosing group. The Swift transaction surface has no nested transaction API. If no synced rows change, the group commits as an ordinary local write.
 
-- A nested atomic call joins the enclosing group. It does not start a second group.
-- Kotlin permits a nested call.
-- The Swift transaction surface does not expose a nested transaction API.
-
-A group that captures no synced rows commits as an ordinary write.
-
-Swift example:
+#### Swift
 
 ```swift
 import Synchro
@@ -93,7 +80,7 @@ func publishReview(client: SynchroClient, noteID: String, reviewID: String) thro
 }
 ```
 
-Kotlin example:
+#### Kotlin
 
 ```kotlin
 import com.trainstar.synchro.SynchroClient
@@ -119,7 +106,7 @@ fun publishReview(client: SynchroClient, noteID: String, reviewID: String) {
 
 ### Commit-time validation
 
-The SDK validates the group before the local commit. It applies these rules in this order:
+Before committing locally, the SDK checks the group in this order.
 
 1. No `delete` entry for a row is followed by a later entry for the same row in the group.
 2. The SDK normalizes the change chain of each row. It merges only entries of the same group.
@@ -127,7 +114,7 @@ The SDK validates the group before the local commit. It applies these rules in t
 4. Each normalized mutation has at most 65,536 octets in canonical form and at most 256 authored columns.
 5. The worst-case push request body and its RFC 8785 form are each at most 1,048,576 octets.
 
-A failure throws a typed error and rolls back the local transaction. No row change and no queue entry remains.
+Any failure rolls back both rows and queue entries and reports a typed error.
 
 | Surface | Typed error |
 | --- | --- |
@@ -135,7 +122,7 @@ A failure throws a typed error and rolls back the local transaction. No row chan
 | Kotlin | `SynchroError.AtomicGroupInvalid(reason: AtomicGroupInvalidReason)` |
 | React Native | The promise rejects with code `atomic_group_invalid` |
 
-`AtomicGroupInvalidReason` has four cases:
+Match the `AtomicGroupInvalidReason` case to the check that failed.
 
 | Rule | Swift case | Kotlin case |
 | --- | --- | --- |
@@ -144,41 +131,32 @@ A failure throws a typed error and rolls back the local transaction. No row chan
 | 4 | `mutationTooLarge` | `MUTATION_TOO_LARGE` |
 | 5 | `requestTooLarge` | `REQUEST_TOO_LARGE` |
 
-Rule 2 has no failure case. The worst-case measure uses the maximum size of each value that is not known at commit time. The sealed request therefore always fits the push limits.
+Normalization in rule 2 has no error case. For rule 5 the SDK reserves the maximum size for values still unknown at commit, so the sealed request fits the push limits.
 
 ### Failed groups
 
-When one mutation in a group does not apply, the server applies no mutation of the group. The SDK uses the ordinary outcome paths and adds no revert path:
+A server rejection leaves the entire group unapplied in PostgreSQL. On the device, the outcome depends on which row failed.
 
-- The failing mutation keeps its own status and code.
-- A failing conflict follows the ordinary conflict path. The SDK applies `server_row` and then reapplies later local intent for that row.
-- Every other member gets `atomic_batch_rejected`. Its local row stays, and `inspectRejectedMutations` reports the mutation.
+| Member | Local outcome |
+| --- | --- |
+| Failing mutation | Keeps its own status and code. On conflict the SDK applies `server_row` and reapplies later local edits to that row. |
+| Other mutations | Receive `atomic_batch_rejected`. Their local rows keep the edited values. |
 
-After a failed group with a conflict, local state holds the server row for the conflicting member. It holds local values for every other member. The SDK does not revert those local values. Use `inspectRejectedMutations` to find them and write new intent.
+Inspect the rejections before writing new intent. Use [`inspectRejectedMutationRecords()`](/synchro/clients/overview/#retained-mutation-inspection) in new code. Existing `inspectRejectedMutations` callers can see the current records too. The SDK never automatically undoes the other local values.
 
 ### Server version requirement
 
-The atomic API, key-only inserts with empty `columns`, and connect `attempt_id`
-recovery require the Synchro `0.4.0` extension and adapter:
+The `0.4.0` series adds atomic pushes, key-only inserts with empty `columns`, and connect `attempt_id` recovery. Use matching extension and adapter builds (Synchro `0.4.0-rc.5` for this checkout).
 
-1. If rolling out `0.4.0` clients while `0.3.x` servers are still serving
-   traffic, configure `serverCapabilities = emptySet()` (Kotlin) or
-   `serverCapabilities: []` (Swift) so the client gates `atomic_push`,
-   `empty_column_insert`, and `connect_attempt_id` before sealing batches until
-   the upgraded server advertises those capabilities on `/sync/connect`.
-2. Install the `0.4.0` extension and adapter on the server.
-3. Release the client code that calls `atomicWriteTransaction` or relies on
-   key-only inserts.
+1. While any `0.3.x` server serves traffic, configure new clients with `serverCapabilities = emptySet()` on Kotlin or `serverCapabilities: []` on Swift. This gates `atomic_push`, `empty_column_insert`, and `connect_attempt_id` until `/sync/connect` advertises them in `X-Synchro-Capabilities`.
+2. [Upgrade the extension and adapter](/synchro/operations/extension-update/).
+3. Once every server advertises the capabilities, release code that calls `atomicWriteTransaction` or relies on key-only inserts.
 
-An older `0.3.x` server rejects atomic batches, empty-column inserts, and
-`attempt_id` with `400 invalid_request`. When capability gating blocks an
-unsupported batch before sealing, the client preserves local intent and queue
-order and reports an upgrade-required failure without losing data.
+Older servers reject these requests with `400 invalid_request`. If capability checks block a batch before sealing, the client reports an upgrade-required failure and preserves local edits in queue order.
 
 ## React Native lossless SQLite values
 
-JavaScript numbers cannot represent every SQLite `INTEGER` value. JavaScript
-also has no native SQLite BLOB type. Use tagged bind values for those cases:
+Use tagged values for integers beyond JavaScript’s safe range and for SQLite BLOBs.
 
 ```ts
 const maximumInt64 = { type: 'int64', value: '9223372036854775807' } as const;
@@ -190,23 +168,16 @@ const rows = await client.query(
 );
 ```
 
-Queries return integers outside JavaScript's safe range with the `int64` tag.
-BLOB values use the `bytes` tag. Integers within the safe range return as numbers.
+| SQLite value | JavaScript representation for binds and results |
+| --- | --- |
+| Integer within the safe range | Number |
+| Other signed 64-bit integer | `int64` with a canonical signed decimal string in `value` |
+| BLOB | `bytes` with unpadded canonical base64url in `base64` |
 
-`int64.value` is a canonical signed decimal string in the inclusive int64
-range. `bytes.base64` is unpadded canonical base64url. Do not replace either
-tag with a JavaScript number, a `Buffer`, or an ordinary object. `null`,
-`string`, `boolean`, safe integer JavaScript numbers, and finite non-integer
-JavaScript numbers remain direct bind values. Use the `int64` tag for every
-integer outside the JavaScript safe-integer range.
+Bind `null`, strings, booleans, safe integer numbers, and finite non-integer numbers directly. Don’t substitute a number, `Buffer`, or ordinary object for either tagged value.
 
 ## Source evidence
 
-- Kotlin statement parsing: `clients/kotlin/synchro/src/main/kotlin/com/trainstar/synchro/ApplicationSql.kt:172-237,290-324`
-- Kotlin managed application transaction: `clients/kotlin/synchro/src/main/kotlin/com/trainstar/synchro/SynchroDatabase.kt:793-835,1110-1154`
-- Swift application authorizer and transaction surface: `clients/swift/Sources/Synchro/ApplicationDatabase.swift:8-85,87-325`
-- Swift managed application writes and capture context: `clients/swift/Sources/Synchro/ApplicationDatabase.swift:358-513` and `clients/swift/Sources/Synchro/Database.swift:120-125,194-235`
-- Swift synced-table capture triggers: `clients/swift/Sources/Synchro/SQLiteSchema.swift:167-217,255-370`
-- React Native client boundary: `docs/src/content/docs/clients/overview.mdx:28-39`
-- Atomic write group contract: `docs/src/content/docs/spec/02-client-contract.mdx:325-406`
-- Atomic batch wire contract: `docs/src/content/docs/spec/01-wire-protocol.mdx:705-719`
+- [Kotlin statement parser](https://github.com/trainstar/synchro/blob/master/clients/kotlin/synchro/src/main/kotlin/com/trainstar/synchro/ApplicationSql.kt) and [managed transactions](https://github.com/trainstar/synchro/blob/master/clients/kotlin/synchro/src/main/kotlin/com/trainstar/synchro/SynchroDatabase.kt)
+- [Swift authorization and transactions](https://github.com/trainstar/synchro/blob/master/clients/swift/Sources/Synchro/ApplicationDatabase.swift), [database writes](https://github.com/trainstar/synchro/blob/master/clients/swift/Sources/Synchro/Database.swift), and [capture triggers](https://github.com/trainstar/synchro/blob/master/clients/swift/Sources/Synchro/SQLiteSchema.swift)
+- [React Native boundary](/synchro/clients/overview/#react-native-boundary), [client contract](/synchro/spec/02-client-contract/), and [wire protocol](/synchro/spec/01-wire-protocol/)

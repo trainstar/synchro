@@ -3,50 +3,45 @@ title: Deployment
 description: Deploy PostgreSQL with synchro_pg and synchrod-pg using Docker Compose, Debian packages, or CloudNativePG.
 ---
 
-Synchro runs directly inside PostgreSQL via the `synchro_pg` extension alongside the stateless `synchrod-pg` HTTP adapter.
+Install `synchro_pg` on the PostgreSQL server and run `synchrod-pg` on a private network behind an HTTPS proxy. The extension holds durable sync state. You can restart or replace the stateless adapter independently.
 
 ## PostgreSQL version support
 
-`synchro_pg` builds against PostgreSQL 16, 17, and 18 (`--no-default-features --features pg16|pg17|pg18`).
+For the [supported release environment](/synchro/reference/support-policy/), use PostgreSQL 18 on Ubuntu 24.04 Linux x64. The extension also builds against 16 and 17. To target a major explicitly, use `--no-default-features` with one of `--features pg16`, `--features pg17`, or `--features pg18`.
 
-- **PostgreSQL 18** is the primary release-tested target and supports logical replication of stored generated columns when `publish_generated_columns = stored` is enabled on the publication.
-- **PostgreSQL 16 and 17** support full WAL materialization, push, pull, rebuild, and live wakeup notifications. Registered tables on PostgreSQL 16 and 17 must exclude generated columns because pre-18 logical replication does not publish them.
+All three builds include WAL materialization, push, pull, rebuild, and live notifications. On 16 and 17, exclude generated columns from registration because logical replication omits them. On 18, set `publish_generated_columns = stored` before registering stored generated fields. See [publication settings](/synchro/operations/configuration/#generated-and-identity-columns).
 
 ## Docker Compose
 
-The repository includes multi-stage Dockerfiles for both PostgreSQL + `synchro_pg` (`docker/postgres/Dockerfile`) and `synchrod-pg` (`docker/synchrod/Dockerfile`), wired together in `docker-compose.yml`.
+For a disposable local stack, run this from the checkout root.
 
 ```bash
 docker compose up -d --build
 ```
 
-Key settings in `docker-compose.yml`:
+`docker-compose.yml` builds `docker/postgres/Dockerfile` and `docker/synchrod/Dockerfile`. Both support `linux/amd64` and `linux/arm64` with `docker buildx build --platform linux/amd64,linux/arm64`.
 
-- Mounts the PostgreSQL 18 data volume at `/var/lib/postgresql`.
-- Configures `wal_level=logical`, `shared_preload_libraries=synchro_pg`, `synchro.auto_start=on`, `synchro.database`, `synchro.worker_login`, and `synchro.publication`.
-- Binds development ports to `127.0.0.1` (`SYNCHRO_PG_PORT`, default `5432`, and `SYNCHRO_HTTP_PORT`, default `8080`).
-- Verifies `synchro.synchro_readiness()->>'ready' = 'true'` before starting `synchrod-pg`.
+| Setting | Local default |
+| --- | --- |
+| PostgreSQL data volume | `/var/lib/postgresql` for PostgreSQL 18 |
+| Loopback ports | `SYNCHRO_PG_PORT` defaults to `5432` and `SYNCHRO_HTTP_PORT` to `8080` on `127.0.0.1` |
+| Capture | `wal_level=logical`, `shared_preload_libraries=synchro_pg`, `synchro.auto_start=on`, `synchro.database=synchro_notes`, `synchro.worker_login=synchro_worker_login` |
+| Adapter startup | Waits for an active generation, the Notes registration, and `synchro.synchro_readiness()->>'ready' = 'true'` |
 
-Both Dockerfiles support `linux/amd64` and `linux/arm64` via `docker buildx build --platform linux/amd64,linux/arm64`.
+The examples use the default publication `synchro_pub`. They pass `synchro.publication`, but the extension reads **`synchro.publication_name`**. Use the latter to select a different publication. Keep demo credentials and permissive policies out of production. [Server setup](/synchro/getting-started/server-setup/) shows separate roles and an owner policy.
 
 ## Debian packages (`amd64` and `arm64`)
 
-Build a standard Debian package for PostgreSQL 16, 17, or 18 using `packaging/deb/build-deb.sh`:
+Select PostgreSQL 16, 17, or 18 with `PG_MAJOR` when running the package builder.
 
 ```bash
 PG_MAJOR=18 bash packaging/deb/build-deb.sh
 ```
 
-This produces `dist/deb/postgresql-18-synchro-pg_<version>_<arch>.deb` containing the compiled `synchro_pg.so`, `synchro_pg.control`, installation SQL, and upgrade SQL scripts.
+Look for `dist/deb/postgresql-18-synchro-pg_<version>_<arch>.deb`. For this checkout, Debian encodes the prerelease as `0.4.0~rc.5`. The package contains `synchro_pg.so`, `synchro_pg.control`, and installation and upgrade SQL.
 
 ## CloudNativePG reference
 
-For Kubernetes clusters running CloudNativePG, see:
+Build `deploy/cloudnativepg/Dockerfile` on top of `ghcr.io/cloudnative-pg/postgresql:18`. It preserves filesystem permissions and restores UID 26. Publish the image to your registry and set `imageName` in `deploy/cloudnativepg/cluster-example.yaml`. The single-instance example preloads the extension, enables logical WAL, and provisions a dedicated worker login.
 
-- `deploy/cloudnativepg/Dockerfile`: operand image layered on `ghcr.io/cloudnative-pg/postgresql:18` preserving UID `26` and filesystem permissions.
-- `deploy/cloudnativepg/cluster-example.yaml`: reference `Cluster` manifest configuring `shared_preload_libraries`, `wal_level`, and least-privilege bootstrap roles.
-
-Operational notes for CloudNativePG:
-
-- The `synchro_pg` background worker executes on the primary instance only.
-- Before running multi-instance HA failover in production, validate logical replication slot synchronization and failover behavior on your target PostgreSQL version and Kubernetes storage class.
+The worker runs on the primary only. Before using multiple instances for high availability, configure logical slot synchronization and test promotion with your PostgreSQL version and Kubernetes storage class.

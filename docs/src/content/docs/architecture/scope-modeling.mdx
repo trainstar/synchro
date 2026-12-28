@@ -3,77 +3,43 @@ title: Scope Modeling
 description: Best practices for defining shared, private, and portable scopes without creating avoidable fanout.
 ---
 
-Scope design is the highest leverage selective-sync decision in Synchro.
-
-The main rule is:
-
-- optimize for low row-change fanout, not low total scope count
-
-What matters is not how many scopes exist globally. What matters is how many scope instances a single changed row forces the server to update.
+Start with one edit. If someone renames a public template, how many scopes must the server update? That number is the row’s **fanout**. Keep it small even if you have millions of private scopes.
 
 ## What a scope boundary means
 
-A scope is not only a visibility boundary. It is also the unit for:
-
-- continuation state
-- checksum and rebuild behavior
-- change propagation
-- operational debugging
-
-That means scope design should follow runtime behavior, not only who can read a row.
+A scope groups rows that travel together. Each has its own visibility rules, cursor, checksum, and rebuild history. When you debug a missing row or estimate the cost of a rebuild, the scope is the place to start.
 
 ## Recommended baseline model
 
-Use:
+Suppose every user sees the same catalog alongside their own templates. Feed one local SQLite table from two sources.
 
-- the default identity scope `user:{user_id}` for private data
-- shared scopes for shared data, such as `templates_public`
-- one local table may be fed by multiple scopes
+| Rows | Scope | Cost of changing one row |
+| --- | --- | --- |
+| Public templates | `templates_public` | Update one shared scope |
+| Private templates | `user:{user_id}` | Update the owner’s scope |
 
-Example:
-
-- every user should see the public template catalog
-- every user should also see their own private templates
-
-Model that as:
-
-- `templates_public`
-- `user:{user_id}`
-
-Do not copy the public template catalog into every private scope.
-One public row change should update one shared scope, not one scope per user.
+Copying the public catalog into every private scope would turn a single rename into an update for every user.
 
 ## Membership and assignment
 
-A registered membership function determines which scopes contain each row.
-That does not determine which clients can read those scopes.
-
-The server computes the assigned scope set for each canonical user from four sources:
+**Membership** answers “Where does this row belong?” A registered function returns scope IDs for the row. **Assignment** answers “Which of those scopes can Alice read?” The server combines four sources for her canonical ID.
 
 - the identity scope `user:{user_id}`, unless an operator revoked it
 - every registered shared scope
 - each explicit grant from `synchro.synchro_grant_user_scope(user_id, scope_id)`
 - the results of the registered assignment function
 
-Use `synchro.synchro_revoke_user_scope(user_id, scope_id)` to revoke an explicit assignment.
-
-For example, a private project scope needs both a membership function that returns `project:123` and an explicit grant:
+For a private project, have the row membership function return `project:123`. To assign the scope explicitly, run this grant after a trusted server-side authorization decision.
 
 ```sql
 SELECT synchro.synchro_grant_user_scope('alice', 'project:123');
 ```
 
-Run this administrative operation through a trusted server-side authorization decision.
-Do not accept a requested scope or user ID from an untrusted client as authorization.
-A granted scope is not a portable public scope.
-See [server setup](/synchro/getting-started/server-setup/) for a complete default-scope example.
+Revoke the explicit assignment with `synchro.synchro_revoke_user_scope(user_id, scope_id)`. Never treat a client-supplied scope or user ID as authorization. A grant doesn’t make the scope portable or public. For the default identity scope, see [server setup](/synchro/getting-started/server-setup/).
 
 ## Assignment function
 
-Use an assignment function when application data already records which users can read a scope.
-The function derives scopes from that data, so you do not maintain a separate grant for each user.
-
-This example reads project membership from an application table:
+If your app already stores project memberships, let the server read them directly. The following function assigns up to 100 distinct projects per user. Run it as a role with `synchro_operator` membership that owns the function. Make sure the row membership function returns the same `project:{project_id}` names.
 
 ```sql
 CREATE TABLE public.project_members (
@@ -99,104 +65,45 @@ GRANT EXECUTE ON FUNCTION public.project_scopes(text) TO synchro_owner;
 SELECT synchro.synchro_register_assignment_function('public.project_scopes', 100);
 ```
 
-Run the example as a role with `synchro_operator` membership. That role must own the function.
-The extension evaluates the function as its owner in a security-restricted operation.
-Thus the owner must be able to read each relation that the function reads.
-The membership function for project rows must return the same `project:{project_id}` scope IDs.
+The extension evaluates the function as its owner in a security-restricted operation. Schema-qualify application relations and check these registration requirements.
 
-Registration rejects a function unless every rule below is true:
+| Check | Requirement |
+| --- | --- |
+| Signature | A plain `LANGUAGE sql` function with a parsed SQL-standard body such as `BEGIN ATOMIC`. Exactly one `text` argument for the canonical user ID, with no default or variadic form. Returns `SETOF text`. |
+| Execution | `STABLE`, security invoker only. Set `search_path` to exactly `pg_catalog, synchro`. |
+| Ownership | The registering role owns the function and has `SELECT` on every relation it reads and `USAGE` on each containing schema. |
+| Grants | Grant `EXECUTE` to `synchro_owner` and revoke it from `PUBLIC`. |
+| Dependencies | Call only `pg_catalog` functions. Never read relations in `synchro`. |
 
-- It is a plain `LANGUAGE sql` function with a parsed SQL-standard body, such as `BEGIN ATOMIC`.
-- It has exactly one `text` argument, with no default and no variadic form. The argument is the canonical user ID.
-- It returns `SETOF text`.
-- It is `STABLE` and not `SECURITY DEFINER`.
-- Its `search_path` setting is exactly `pg_catalog, synchro`.
-- The registration actor owns it.
-- `synchro_owner` has EXECUTE on it. PUBLIC does not have EXECUTE on it.
-- It calls no function outside `pg_catalog`.
-- It reads no relation in schema `synchro`.
-- The function owner has SELECT on each relation that the function reads and USAGE on the schema of that relation.
-
-The function runs with `search_path` set to `pg_catalog, synchro`.
-Schema-qualify every application relation in the function body.
-
-Only one assignment function can be registered.
-A second registration replaces the first registration.
-The registration function keeps its `(text, integer)` identity and returns `void`.
-Only `synchro_operator` can execute registration and removal.
-The second argument sets `max_scopes`. The default is 1000.
-Each non-NULL bound must be an integer from 1 through 1000.
-An operator can select SQL NULL for the complete DISTINCT results without an assignment-result count limit:
+Only `synchro_operator` can register or remove the function. Registering another replaces the current one. `synchro_register_assignment_function(text, integer)` returns `void`. Its second argument, `max_scopes`, defaults to 1,000 and accepts integers from 1 through 1,000. Pass SQL `NULL` for all distinct results without a count limit.
 
 ```sql
 SELECT synchro.synchro_register_assignment_function('public.project_scopes', NULL);
 ```
 
-This choice removes only the result count limit.
-Authorization, function restrictions, definition hash checks, result validation, and reconciliation remain required.
-A NULL function name returns SQL NULL and changes no registration.
-This rule also applies when the bound is NULL or invalid.
-Use `synchro.synchro_unregister_assignment_function()` to remove the registration.
+An unlimited count leaves authorization, definition hashes, function restrictions, result validation, and reconciliation in force. A null **function name** returns SQL `NULL` without changing registration, even with a null or invalid bound. To remove the function, call `synchro.synchro_unregister_assignment_function()`.
 
-Connect and pull call the function once with the canonical user ID.
-Each result must be non-null and nonempty after trim. A result must not start with `user:`.
-A NULL bound does not permit a NULL scope result.
-These result rules apply to bounded and unbounded evaluation.
-If `max_scopes` is non-NULL, more than `max_scopes` distinct results is a failure.
-If `max_scopes` is NULL, evaluation returns the complete DISTINCT result set.
-The server also confirms that the function exists and that its definition is unchanged since registration.
-A failure aborts the connect or pull and returns `500 sync_integrity_failure`. It changes no assignment state.
-After you change the function definition, register the function again.
-`synchro_health_detail` reports a failed assignment check when the function is missing or its definition changed.
+Connect and pull each evaluate the function once per request with the canonical ID. Every scope must be non-null, nonempty after trimming, and outside the reserved `user:` prefix. Exceeding a configured distinct count fails the request. So does a missing or changed function. These failures return `500 sync_integrity_failure` and leave assignments intact. Register the function again after changing its definition. Check `synchro_health_detail` for a missing function or changed definition.
 
 ## Assignment reconciliation
 
-Connect and pull compute the assigned scope set with the same rule.
-A pull reconciles the set after all request validation passes and before it builds `scope_updates`.
-A grant, a revoke, or an application data change that alters the function results therefore takes effect at the next successful connect or pull.
+The next successful connect or pull picks up grants, revocations, and changed function results. Pull validates the whole request before reconciling. A change increments `scope_set_version` exactly once. Connect reports assignments in `scopes` and pull reports changes in `scope_updates` in that same response.
 
-When the set changes:
+New scopes start with a null cursor and rebuild unless connect validates a portable receipt. Removed scopes trigger local provenance cleanup. Unchanged assignments and failed pulls write no assignment state.
 
-- `scope_set_version` advances by exactly one.
-- The same response reports the change in `scope_updates`.
-- An added scope has a null cursor and requires rebuild.
-- A removed scope causes local provenance cleanup.
-
-An unchanged set writes no assignment state. A failed pull writes no assignment state.
-Rebuild does not reconcile assignment. For a scope that is no longer assigned, a request of an existing rebuild session or continuation returns `409 rebuild_restart_required`. A new rebuild request for that scope returns `400 invalid_request`.
+Rebuild skips assignment reconciliation. Once the scope is unassigned, an existing session or continuation returns `409 rebuild_restart_required`. A fresh rebuild request returns `400 invalid_request`.
 
 ## Shared scope grouping
 
-Do not create seed-only scopes. The seed should export the same shared runtime scopes that clients keep syncing after login.
-
-When deciding whether datasets belong in one shared scope or several, use operational behavior:
-
-- use one shared `global` scope only when datasets are small, stable, and tend to change together
-- split into multiple shared scopes when datasets differ in size, change rate, rebuild needs, or likely subscription patterns
-
-Practical examples:
-
-- tiny lookup tables can live in one `reference_public` scope
-- a larger public catalog should usually get its own scope such as `templates_public`
+Put small, stable lookups that change together in `reference_public`. Give a large template catalog its own `templates_public` scope so rebuilding it leaves the lookups alone. A single `global` scope works when datasets are small and usually change together. Split them as their size, update frequency, rebuild needs, or expected readership diverge.
 
 ## Anti-patterns
 
-Avoid these patterns:
-
-- duplicating shared data into every private scope
-- creating separate seed-only copies of runtime scopes
-- splitting scopes by table name alone when the data has the same change and rebuild behavior
-- stuffing unrelated large datasets into one `global` scope only because they are all public
+Avoid splitting by table name alone or combining unrelated large datasets just because both are public. Keep shared rows out of private copies and use one scope for both bundling and runtime sync.
 
 ## Portable seed relationship
 
-Bundled portable seeds should include:
-
-- schema
-- any explicitly declared portable scopes
-- the continuation metadata for those scopes
-
-Clients then log in normally and continue sync from that seeded state. They do not wipe the database first.
+Bundle the schema, explicitly portable shared scopes, and their continuation metadata. After login, clients reconcile that state in place without wiping the database.
 
 ## Read next
 

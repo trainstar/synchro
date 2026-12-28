@@ -3,44 +3,35 @@ title: Testing Evidence Overview
 description: How Synchro records testing evidence.
 ---
 
-# Testing Evidence Overview
+<span id="testing-evidence-overview"></span>
 
-Synchro separates the contract from testing evidence.
+To check a release, start with `release-manifest.json`. Find the platform and version you care about, then match the package digest to its test receipt. For timing, memory, and bandwidth measurements, see [Benchmarks](/synchro/verification/benchmarks/).
 
 ## What Is Authored
 
-The specification, requirements catalog, support matrix, and scenarios are reviewed source material. They define behavior, proof obligations, required environments, and expected outcomes. They do not contain hand-maintained coverage or release-readiness results.
+The specification, requirements catalog, support matrix, and scenarios define expected behavior, proof obligations, and required environments. Reviewers maintain these inputs in source. The release workflow computes coverage and eligibility from executed checks.
 
-The [Support Policy](/synchro/reference/support-policy/) states the required minimum and current environments.
-The minimum client versions are iOS 17, Android API 24, and React Native 0.82.1.
-The current React Native series is 0.88.x, with a consumer pin of 0.88.0.
-macOS hosts Apple validation. It does not create a PostgreSQL support cell.
+The [support policy](/synchro/reference/support-policy/) sets the minimums at iOS 17, Android API 24, and React Native 0.82.1. The current React Native series is 0.88.x, with consumers pinned to 0.88.0. macOS hosts Apple validation only.
 
 ## What Is Generated
 
-Release records the exact environment, commands, results, replay information, and artifact hashes. `release-manifest.json` records resolved current versions.
-Each schema version 2 package receipt records one terminal lifecycle result for one required support cell.
-It also records process replacement, durable work or replay, convergence, measured environment, and sealed artifact identities.
-The package summary records one status and artifact identity set per required cell.
-The verifier strictly checks older schema version 1 operation rows before it includes retained receipts in that summary.
+Release records commands, results, replay details, artifact hashes, and the actual environment. The manifest resolves current platform versions. Each schema version 2 package receipt records a final lifecycle result for one required combination of platform and version (a support cell). Look there for process replacement, durable work or replay, convergence, measured environment, and sealed artifact identities.
 
-Tooling computes release eligibility from that evidence. Documentation, fixture presence, and the current handwritten test inventory do not certify a release.
+The package summary collects one status and artifact identity set per required cell. Before including retained version 1 receipts, the verifier checks their individual operation rows. Only executed evidence counts toward release eligibility. A fixture or a test listed in source can’t certify a release.
 
 ## Published Metadata Scope
 
-Each release publishes metadata with a narrow scope. Each item below states what it covers and what it does not cover.
+| To check | Read | Limits |
+| --- | --- | --- |
+| Download integrity | `SHA256SUMS` | SHA-256 for every release file except the list itself |
+| Build inputs | `release-manifest.json` | Source commit, root Git tree, tags, workflow runs, resolved environments, and selected dependency manifest and lockfile digests. A rebuild can produce different bytes. |
+| File inventory | `sbom.spdx.json` | Syft 1.33.0 SPDX JSON for built components. Every public payload needs a SHA-256 file record. Syft can detect Go modules in Linux binaries but may miss Rust, Maven, npm, Swift, and CocoaPods dependencies. |
+| Declared dependencies | POM, Gradle module, `package.json`, `Package.swift`, or podspec | Kotlin exposes OkHttp and kotlinx-serialization-json as API dependencies because public signatures include `OkHttpClient` and `JsonObject`. |
+| Build provenance | GitHub artifact attestations | Release signs every file listed in `SHA256SUMS` using GitHub OIDC and the release manifest as predicate. |
+| Maven signatures | Detached `.asc` files | The release verifier checks ASCII armor and the OpenPGP signature packet structure only. Verify the signer key separately. |
+| npm provenance | Trusted publishing attestation | Publication requires `npm audit signatures` to find no missing or invalid signatures for the exact version. |
 
-- `SHA256SUMS` lists the SHA-256 digest of each release file except itself.
-- `release-manifest.json` records the source commit, root Git tree, source tags, workflow runs, resolved support environments, and digests of selected dependency manifest and lock files. These fields identify inputs. They do not make a build reproducible, and a rebuild from the same commit can produce different bytes.
-- `sbom.spdx.json` is Syft 1.33.0 SPDX JSON output for the built release components. Release verification requires a SHA-256 file record for each public payload.
-- The SBOM package list contains only what Syft detects in those files, for example Go modules in the Linux executables. It is not a complete inventory of Rust, Maven, npm, Swift, or CocoaPods dependencies.
-- Each package declares its own dependencies in its POM and Gradle module, `package.json`, `Package.swift`, or podspec.
-- GitHub artifact attestations cover each file that `SHA256SUMS` lists. The Release workflow signs them through GitHub OIDC, and the predicate is the release manifest.
-- Maven files have detached `.asc` OpenPGP signatures. Release verification checks only that each signature is well-formed ASCII armor with a signature packet. It does not verify a signature against a signer key.
-- The npm package has an npm provenance attestation from trusted publishing. Publication requires `npm audit signatures` to report no invalid or missing signature for the exact version.
-- The Kotlin POM and Gradle module declare OkHttp and kotlinx-serialization-json as API dependencies, because public signatures expose `OkHttpClient` and `JsonObject`.
-
-To verify an attestation for one downloaded file, run this command:
+To verify a downloaded file’s GitHub attestation, substitute its path for `<file>`.
 
 ```sh
 gh attestation verify <file> --repo trainstar/synchro \
@@ -50,47 +41,31 @@ gh attestation verify <file> --repo trainstar/synchro \
 
 ## Evidence Standard
 
-Release-critical proofs use independent expected results, real packaged components for happy paths, meaningful negative controls, and replayable fault or randomized cases. Implementation-derived fixtures and tautological assertions do not establish semantic correctness.
+Release-critical tests use independently authored expectations, real packages for successful flows, meaningful negative controls, and replayable fault or randomized cases. Deriving expected values from the implementation can hide the same bug on both sides of an assertion.
 
-Every required test must run. Skips, ignored tests, unexplained flakes, and retry-only passes block promotion. Reruns remain linked to their original failures with a recorded reason and diagnosis.
+Every required test must run. Skips, ignored tests, unexplained flakes, and passes only on retry block promotion. Reruns stay linked to the original failure, reason, and diagnosis. The final gate derives required cells from the support matrix and rejects missing, skipped, unavailable, malformed, zero-test, or unfinished results.
 
-The final support gate derives required cells from the support matrix. It rejects missing, skipped, unavailable, malformed, zero-test, and nonterminal results.
+### What a package has to survive
 
-Each support cell with the `required` policy requires packaged connect, push, pull, process-kill, and resume checks. A `tested` cell, such as the macOS host, runs its test suites but has no packaged-cell obligation. The package installation step must use the release artifact under test.
+Each `required` cell installs the actual release artifact and exercises connect, push, pull, process termination, and resume. A `tested` host such as macOS runs suites without a packaged-cell obligation.
 
-Each installed client runs against the synthetic training dataset in `conformance/dataset`. The fixture prepares it with `CLIENT_DATASET=1`, or with `synchro-local-postgres prepare --dataset`. The dataset has the table shapes that failed the first 0.3.1 consumer: stored generated columns and `AFTER ROW` triggers that write other registered tables.
+The fixture loads `conformance/dataset` with `CLIENT_DATASET=1` or `synchro-local-postgres prepare --dataset`. Its stored generated columns and `AFTER ROW` triggers that write other registered tables reproduce the schema patterns that broke the first 0.3.1 consumer.
 
-Each installed client pushes a program, a workout, a workout exercise, and exercise sets. It then changes one set and deletes another set offline, is killed, and resumes. While the client is dead, the harness inserts two sets in one statement and writes a new program title, program settings, and workout `external_ref` on the server. The cell passes only when these conditions are true:
+1. The installed client pushes a program, workout, workout exercise, and exercise sets. Offline, it changes one set and deletes another.
+2. The harness kills the client, inserts two sets in one statement, and changes the program title, program settings, and workout `external_ref` on the server.
+3. After resume, compare PostgreSQL rows against hand-authored values, including trigger results and the soft-deleted set. A rejected or deleted mutation can also empty a queue, so check the actual rows.
+4. Through the public client query API, verify the catalog exercise and muscle-group array, program title and JSON settings, an int64 above 2^53, live sets, and `workouts.total_volume_kg`. Every value must match the independent expectation. Native and React Native consumers finish only after stop and close complete.
 
-- PostgreSQL holds the exact authored rows, including the values that server triggers fill and the soft-deleted set.
-- The client reads these values through its public query path: the catalog exercise and its muscle-group array, the program title and JSON settings, an int64 above 2^53, the live sets, and the `workouts.total_volume_kg` rollup.
-- Each value equals a value that the harness authored by hand.
+### Upgrades and recovery
 
-An empty queue alone does not pass a cell, because rejection or deletion also empties a queue.
-Native and React Native consumers report success only after terminal stop and close operations finish.
+Where the source includes `release-test-upgrade`, Package exercises four representative client upgrade paths against sealed artifacts. Receipts identify the Package job and actual harness mode. Current-environment certification still requires its own run. Older sources keep the upgrade contract accepted at the time. A later workflow can’t supply an earlier result.
 
-The four representative client upgrade paths run against sealed artifacts in Package when the source contains `release-test-upgrade`.
-Their receipts identify the Package job and actual harness mode. They do not certify the current-cell environment.
-An older source keeps its original accepted upgrade contract. It does not gain an upgrade result from a later workflow.
+Local source-artifact lifecycle checks are optional diagnostics. Package runs the final sealed artifacts on each required hosted cell. Recovery keeps the source commit, sealed artifacts, and complete Candidate result. It reuses an original receipt only when the sealed manifest, environment, successful job, and digest match. It reruns missing cells under the same acceptance contract and rejects invalidated acceptance. A reviewed nonproduct dispatch requires successful source-quality and security tooling checks.
 
-Local source-artifact lifecycle runs are optional focused diagnostics.
-Required Package execution uses the final sealed artifacts on each required hosted support cell.
+The local Make target reads `dist/verification/packaged-smoke-summary.json` by default. Hosted Package checks `dist/package-evidence/summary.json` with the original cell receipts and sealed manifest. Missing summaries or cell evidence block promotion.
 
-Recovery keeps the original source commit, sealed artifacts, and complete Candidate result.
-It reuses only original receipts that match the sealed manifest, support environment, successful job, and artifact digest.
-It runs missing cells with an unchanged acceptance contract. It rejects invalidated acceptance.
-A reviewed nonproduct dispatch needs successful source-quality and security tooling checks.
-
-The local Make target reads `dist/verification/packaged-smoke-summary.json` by default.
-The hosted Package gate verifies `dist/package-evidence/summary.json` with the original cell receipts and sealed manifest.
-Missing summary or cell evidence blocks that gate.
-
-Security evidence may be access-controlled while a finding is unresolved. Public reports describe scope and disposition without publishing exploit instructions.
+Security evidence may stay access-controlled while a finding is open. Public reports give the scope and disposition without exploit instructions.
 
 ## Release Procedure
 
-Release builds final distributions once. Package checks and publication use the same sealed bytes.
-
-Read the [Support Policy](/synchro/reference/support-policy/) for required environments.
-Read [Testing Evidence](/synchro/spec/07-release-verification/) for evidence rules.
-Use [RELEASE.md](https://github.com/trainstar/synchro/blob/master/RELEASE.md) as the sole release procedure.
+Release builds the final distributions once. Package verifies the same bytes that go to publication. See [Support Policy](/synchro/reference/support-policy/) for environments and [Testing Evidence](/synchro/spec/07-release-verification/) for the rules. Follow [RELEASE.md](https://github.com/trainstar/synchro/blob/master/RELEASE.md) as the sole release procedure.

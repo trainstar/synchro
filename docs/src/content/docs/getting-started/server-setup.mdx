@@ -3,30 +3,17 @@ title: Server setup
 description: Install the PostgreSQL 18 extension and prepare the disposable tutorial server.
 ---
 
-This procedure creates an empty disposable database named
-`synchro_quickstart`. It creates one `public.notes` relation for the canonical
-authenticated user `alice`.
+Set up a private server for the [first sync](/synchro/getting-started/quickstart/). You’ll create `synchro_quickstart`, register an empty `public.notes` table, and wait for capture to start before adding Alice’s first note.
 
-Use a fresh disposable Ubuntu 24.04 x64 VM and a fresh PostgreSQL 18 cluster.
-Use the matching PostgreSQL 18 extension artifact. This is the packaged server
-support environment. Do not apply this procedure to an existing PostgreSQL
-cluster. Do not use it with production data.
+:::danger[Use a disposable VM]
+Start with a fresh Ubuntu 24.04 x64 VM and a fresh PostgreSQL 18 cluster. This walkthrough changes cluster settings and ends by deleting the tutorial cluster. Never run it against an existing cluster or production data.
+:::
 
 ## Prerequisites
 
-You need:
+Run the examples in Bash from an unchanged checkout of the version you’re installing. Use a PostgreSQL superuser for installation and cluster configuration. Have Git, GitHub CLI (`gh`), `curl`, `openssl`, Python 3, and `psql` available. You’ll need a matching PostgreSQL 18 Ubuntu 24.04 x64 extension archive and `synchrod-pg` binary.
 
-- a PostgreSQL 18 package installation;
-- a matching `synchro_pg` PostgreSQL 18 Ubuntu 24.04 x64 artifact;
-- the matching `synchrod-pg` binary;
-- Git, GitHub CLI (`gh`), `curl`, `openssl`, Python 3, and `psql`;
-- a PostgreSQL superuser for installation and cluster configuration.
-
-Run the shell examples in Bash from a checkout of the selected Synchro version.
-Keep that checkout unchanged while you install its matching artifacts.
-
-The Synchro `0.4.0-rc.5` server artifact uses PostgreSQL 18.3.
-Install that version in the fresh VM from the PostgreSQL APT archive:
+The Synchro `0.4.0-rc.5` server build uses PostgreSQL 18.3. Install the pinned packages from the PostgreSQL APT archive and create a separate tutorial cluster on port 55432.
 
 ```sh
 sudo install -d /usr/share/postgresql-common/pgdg
@@ -45,10 +32,7 @@ sudo pg_createcluster 18 synchro_tutorial --port 55432 --start
 
 ## 1. Install the extension artifact
 
-The published artifact name is
-`synchro-pg-pg18-ubuntu24.04-linux-x64-<version>.tar.gz`. Download the artifact
-that matches `VERSION` from the matching release and verify its published
-checksum before extraction:
+Choose **one** source for both files. For an unreleased checkout, [build locally](#build-locally). For a published version, download `synchro-pg-pg18-ubuntu24.04-linux-x64-<version>.tar.gz` and the corresponding adapter for `VERSION`. Verify the published checksums before extraction.
 
 ```sh
 export SYNCHRO_VERSION="$(tr -d '\n' < VERSION)"
@@ -70,9 +54,9 @@ export SYNCHRO_ADAPTER="$SYNCHRO_DOWNLOAD_DIR/artifacts/synchrod-pg-linux-x64-${
 chmod 0755 "$SYNCHRO_ADAPTER"
 ```
 
-Alternatively, before a release exists, build from the clean Linux x64 checkout.
-This path requires Go 1.25, Rust 1.92, and cargo-pgrx 0.17.
-Configure pgrx for the installed PostgreSQL version:
+### Build locally
+
+Use a clean Linux x64 checkout with Go 1.25, Rust 1.92, and cargo-pgrx 0.17. Point pgrx at the installed PostgreSQL 18 binary directory.
 
 ```sh
 cargo pgrx init --pg18 /usr/lib/postgresql/18/bin/pg_config
@@ -83,14 +67,9 @@ export SYNCHRO_EXTENSION_ARCHIVE="$PWD/dist/release-components/server/extension/
 export SYNCHRO_ADAPTER="$PWD/dist/release-components/server/adapter/synchrod-pg-linux-x64-${SYNCHRO_VERSION}"
 ```
 
-The local archive is
-`dist/release-components/server/extension/synchro-pg-pg18-ubuntu24.04-linux-x64-$(tr -d '\n' < VERSION).tar.gz`.
-The archive contains one `synchro_pg.control`, one `synchro_pg.so`, one base
-script `synchro_pg--<version>.sql`, and zero or more update scripts
-`synchro_pg--<from>--<to>.sql`. The procedure requires exactly one control file,
-exactly one library, and exactly one base script
-`synchro_pg--${SYNCHRO_VERSION}.sql`. It installs the control file, the library,
-and every `synchro_pg--*.sql` file in the archive.
+### Install the files
+
+Both paths set `SYNCHRO_EXTENSION_ARCHIVE` and `SYNCHRO_ADAPTER`. The local archive lives under `dist/release-components/server/extension/`. Check for exactly one control file, one library, and one base script for the selected version. Install all included update scripts (`synchro_pg--<from>--<to>.sql`) too. Never mix files from different releases.
 
 ```sh
 : "${SYNCHRO_EXTENSION_ARCHIVE:?Select published or locally built artifacts first}"
@@ -113,9 +92,6 @@ find "$SYNCHRO_UNPACK_DIR" -type f -name 'synchro_pg--*.sql' \
 sudo install -m 0755 "$library" "$("$pg_config" --pkglibdir)/"
 ```
 
-The control, SQL, and library files must come from one release artifact. Do not
-mix artifact versions.
-
 ## 2. Configure PostgreSQL before extension creation
 
 Create `/etc/postgresql/18/synchro_tutorial/conf.d/synchro.conf`. Preserve other
@@ -136,8 +112,7 @@ synchro.publication_name = 'synchro_quickstart_pub'
 CONF
 ```
 
-Restart PostgreSQL. `wal_level`, `shared_preload_libraries`, and the worker
-settings require a restart.
+Restart to load the library, enable logical WAL, and apply the startup settings. Keep the worker off until its database and dedicated login exist.
 
 ```sh
 sudo pg_ctlcluster 18 synchro_tutorial restart
@@ -181,18 +156,13 @@ RESET ROLE;
 SQL
 ```
 
-The worker login must have `REPLICATION`, `NOINHERIT`, and only the
-`synchro_worker` membership. The owner and adapter are separate login roles.
-The extension creates the `synchro_*` group roles. Do not grant application
-roles direct access to Synchro internal tables. The background worker opens an
-internal PostgreSQL connection with its configured worker login. It does not
-use a password or a `pg_hba.conf` rule.
+| Login | Purpose |
+| --- | --- |
+| `synchro_quickstart_owner` | Owns the registered tables and publication. The empty publication establishes ownership before registration. This role needs `synchro_operator` membership and no membership in the internal `synchro_owner` role. |
+| `synchro_quickstart_adapter` | Runs the HTTP adapter through `synchro_adapter`. Keep it separate from the table owner. |
+| `synchro_quickstart_worker` | Requires `REPLICATION`, `NOINHERIT`, and membership only in `synchro_worker`. The background worker connects internally without a password or `pg_hba.conf` rule. |
 
-The application owner must own both the registered relations and the configured publication.
-The empty publication above establishes that ownership before registration.
-It does not need membership in the internal `synchro_owner` role.
-
-Enable the worker after the database and worker login exist:
+The extension creates the group roles. Never grant application roles direct access to internal tables. Now enable the worker and restart.
 
 ```sh
 sudo sed -i "s/^synchro\.auto_start = off$/synchro.auto_start = on/" \
@@ -202,12 +172,7 @@ sudo pg_ctlcluster 18 synchro_tutorial restart
 
 ## 4. Register the empty tutorial relation
 
-Run the checked-in setup file from the repository root as the owner role.
-Supply its password at the prompt. The file creates `public.notes`, enables
-RLS, grants only the required owner and worker permissions, creates a
-projection-only membership function, and registers the relation. It does not
-create or connect to a database. It applies to the database named by the
-`psql` command.
+As the application owner, run `docs/examples/quickstart.sql` from the checkout root. Enter the owner password when prompted. The script acts on the database selected by `psql`. It creates the empty table, enables RLS, grants owner and worker privileges, defines membership, and registers the table.
 
 ```sh
 psql --host 127.0.0.1 --username synchro_quickstart_owner \
@@ -215,16 +180,12 @@ psql --host 127.0.0.1 --username synchro_quickstart_owner \
   --file docs/examples/quickstart.sql
 ```
 
-The membership function reads only `synchro_projection.notes`. It returns
-`user:{owner_id}`. The worker evaluates the function as its owner,
-`synchro_quickstart_owner`, in a security-restricted operation.
-`synchro_prepare_projection_view` grants that role SELECT on the view. The RLS policy compares `owner_id` with the authenticated
-push identity in `synchro.user_id` when that context exists. It prevents a user
-from writing another user's row or changing `owner_id`. A missing context
-permits trusted database owner and operator maintenance. The adapter login
-cannot issue arbitrary application SQL. The first row is not inserted yet.
+Two rules protect Alice’s notes.
 
-Confirm that the owner role created and registered the relation:
+- **Reads.** The membership function reads only `synchro_projection.notes` and returns `user:{owner_id}` for live notes. The worker evaluates it as `synchro_quickstart_owner` in a security-restricted operation. `synchro_prepare_projection_view` grants that owner `SELECT` on the view.
+- **Writes.** The RLS policy checks `owner_id` against `synchro.user_id` during authenticated pushes. A user can’t change ownership or edit another user’s row. Missing identity context permits trusted owner and operator maintenance. The adapter login can’t run arbitrary application SQL.
+
+Expect `notes_created` to be true. The readiness check in the next step confirms that capture is ready.
 
 ```sh
 psql --host 127.0.0.1 --username synchro_quickstart_owner \
@@ -234,8 +195,7 @@ psql --host 127.0.0.1 --username synchro_quickstart_owner \
 
 ## 5. Start the local tutorial adapter
 
-Run this block in Bash. It generates a temporary local HS256 secret without
-printing it:
+Keep this Bash session open for token generation and shutdown. Generate a temporary HS256 secret without printing it. The `0.3.0` minimum here is the tutorial app version, independent of the Synchro package version.
 
 ```sh
 export JWT_SECRET="$(openssl rand -hex 32)"
@@ -250,11 +210,7 @@ adapter_pid=$!
 unset PGPASSWORD
 ```
 
-Do not add the adapter password to `DATABASE_URL` or shell history. The
-background process keeps its inherited password only for its own connection.
-
-Wait for capture readiness. Registration must finish before the first source
-write.
+The process inherits the password before the shell clears it. Keep it out of `DATABASE_URL` and shell history. Wait for capture readiness **before the first write**. If the last check fails, stop here and check the [worker settings](/synchro/operations/configuration/).
 
 ```sh
 for attempt in $(seq 1 90); do
@@ -271,10 +227,7 @@ must bind privately and run behind a reverse proxy that terminates HTTPS.
 
 ## Connect a remote tutorial server
 
-When the Ubuntu tutorial VM is remote, run this command in a separate terminal
-on the Swift or React Native development Mac. Set `TUTORIAL_SSH_HOST` to the
-private SSH host name or address. The command keeps the tutorial HTTP listener
-private and forwards it to the development host loopback address.
+For a remote Ubuntu VM, open a second terminal on your Swift or React Native development Mac. Enter the private SSH destination as `TUTORIAL_SSH_HOST`. Leave the tunnel running to forward the private listener to the Mac’s loopback address.
 
 ```sh
 printf 'Tutorial SSH host (user@host): '
@@ -282,15 +235,15 @@ read -r TUTORIAL_SSH_HOST
 ssh -N -L 127.0.0.1:8091:127.0.0.1:8091 "$TUTORIAL_SSH_HOST"
 ```
 
-Swift and React Native development on that Mac use
-`http://127.0.0.1:8091`. The Android emulator uses
-`http://10.0.2.2:8091` to reach the Mac loopback forward. Do not use either
-address for a physical device. A physical device has its own localhost and
-needs a private reachable endpoint with HTTPS.
+| Client | Tutorial URL |
+| --- | --- |
+| Swift or React Native in the iOS Simulator on the Mac | `http://127.0.0.1:8091` |
+| Android emulator reaching the host forward | `http://10.0.2.2:8091` |
+| Physical device | A privately reachable HTTPS endpoint. Loopback points at the device itself. |
 
 ## 6. Insert and observe the first server row
 
-Insert only after readiness returns true:
+Once readiness returns true, insert the note and check it in the same session.
 
 ```sh
 psql --host 127.0.0.1 --username synchro_quickstart_owner \
@@ -308,14 +261,11 @@ WHERE id = '00000000-0000-4000-8000-000000000001';
 SQL
 ```
 
-The query must return the UUID, `alice`, and `Initial server note`. The row
-belongs to `user:alice`.
+Expect the UUID above, `alice`, and `Initial server note`. The row now belongs to `user:alice`.
 
 ## Assignment operations
 
-The tutorial uses the default `user:alice` assignment. The server also supports
-fixed shared scopes, explicit grants, and one assignment function. Run these
-statements as an operator:
+The tutorial needs only `user:alice`. [Skip to the token](#7-create-the-local-tutorial-token) for the basic walkthrough. To explore sharing, run the following as an operator. The first statement registers a fixed shared scope. The next two grant and then revoke a private review scope.
 
 ```sql
 SELECT synchro.synchro_register_shared_scope('notes:announcements', false);
@@ -323,10 +273,7 @@ SELECT synchro.synchro_grant_user_scope('alice', 'notes:review');
 SELECT synchro.synchro_revoke_user_scope('alice', 'notes:review');
 ```
 
-An assignment function derives scopes from application data. This example
-assigns review scopes from an application table. Run it as
-`synchro_quickstart_owner`, because that role has `synchro_operator` membership
-and must own the function:
+You can also derive access from application data. Run this example as `synchro_quickstart_owner`. It has `synchro_operator` membership and must own the function.
 
 ```sql
 CREATE TABLE public.note_reviewers (
@@ -353,45 +300,21 @@ INSERT INTO public.note_reviewers (user_id, scope_id)
 VALUES ('alice', 'notes:review');
 ```
 
-The extension requires these function attributes and grants:
+The [assignment function](/synchro/architecture/scope-modeling/#assignment-function) takes exactly one canonical `text` user ID and returns `SETOF text`. Use a `STABLE` SQL invoker function with a parsed `BEGIN ATOMIC` body and `search_path = pg_catalog, synchro`. Revoke public execution and grant `EXECUTE` to `synchro_owner`.
 
-- `LANGUAGE sql` with a `BEGIN ATOMIC` body.
-- Exactly one `text` argument. The argument is the canonical user ID.
-- `RETURNS SETOF text`.
-- `STABLE`, and not `SECURITY DEFINER`.
-- `SET search_path = pg_catalog, synchro`.
-- EXECUTE for `synchro_owner` and no EXECUTE for PUBLIC.
-- SELECT for the function owner on each relation that the function reads, and
-  USAGE for the function owner on the schema of that relation.
+Synchro evaluates the function as its owner in a security-restricted operation. Schema-qualify each relation. The owner needs `SELECT` on each relation and `USAGE` on its schema. Here the owner already owns `public.note_reviewers`. The second registration argument caps results at 100 distinct scopes per user. Results can’t start with `user:`. Rows enter a scope only through a membership function.
 
-The extension evaluates the function as its owner in a security-restricted
-operation. The function body never runs with the privileges of
-`synchro_owner`. `synchro_quickstart_owner` owns `public.note_reviewers`, so it
-needs no additional grant. Schema-qualify each relation in the function body.
-The second registration argument limits each user to 100 function scopes. A
-function result must not start with `user:`. A scope holds rows only when a
-membership function returns that scope for the rows.
-
-Register the function again after you change its definition. Until then,
-connect and pull fail with `500 sync_integrity_failure`. Remove the
-registration with this statement:
+Register again after changing the definition or connect and pull will return `500 sync_integrity_failure`. To remove the function registration, run
 
 ```sql
 SELECT synchro.synchro_unregister_assignment_function();
 ```
 
-The next successful connect or pull reconciles each assignment change. A
-change to `public.note_reviewers` needs no grant call. A changed set advances
-`scope_set_version` by one, and the same response reports the change. An added
-scope rebuilds. A removed scope causes local provenance cleanup. Rebuild does
-not reconcile assignment. A client cannot request an invented scope or grant
-itself one.
+Changes to `public.note_reviewers` take effect on the next successful connect or pull without a separate grant. A changed set advances `scope_set_version` by one in that response. New scopes rebuild and removed scopes trigger local provenance cleanup. Rebuild itself skips reconciliation. Clients can’t grant themselves scopes.
 
 ## 7. Create the local tutorial token
 
-The adapter reads the canonical identity from the `sub` claim. This command
-creates a one-hour local token for `alice` and stores it only in the current
-shell environment:
+The adapter uses the `sub` claim as the canonical identity. In the shell that started the adapter, create a one-hour token for `alice` and keep it in the environment.
 
 ```sh
 export SYNCHRO_TUTORIAL_TOKEN="$(
@@ -419,13 +342,11 @@ PY
 )"
 ```
 
-Use this token only with the local tutorial client. Continue with
-[First synchronization](/synchro/getting-started/quickstart/).
+Use the token only for the [local tutorial client](/synchro/getting-started/quickstart/). If it expires, repeat step 7 in the same shell.
 
 ## Stop the tutorial
 
-Stop the adapter, remove the temporary environment variables, and remove only
-the disposable tutorial database:
+**Only run this cleanup on the disposable tutorial cluster.** It stops the adapter and worker, drops the tutorial database, clears the temporary variables, and deletes the entire `synchro_tutorial` cluster. Never use it on a shared or production cluster.
 
 ```sh
 kill "$adapter_pid"
@@ -436,6 +357,3 @@ sudo -u postgres dropdb --host /var/run/postgresql --port 55432 synchro_quicksta
 unset JWT_SECRET SYNCHRO_TUTORIAL_TOKEN DATABASE_URL LISTEN_ADDR MIN_CLIENT_VERSION
 sudo pg_dropcluster 18 synchro_tutorial --stop
 ```
-
-This removes only the disposable tutorial cluster. Do not use it for a shared
-cluster or a production database.

@@ -3,12 +3,7 @@ title: Auth Integration
 description: Connect Synchro routes to a canonical authenticated user identity.
 ---
 
-Synchro receives one canonical user ID for each authenticated protocol request.
-It does not accept a user ID from a JSON request member. The identity binds the
-client, scopes, cursors, and write policy.
-
-The adapter accepts exactly one authentication mode. Do not configure more than
-one mode.
+Choose one place to authenticate sync requests. If your API already knows who signed in, embed the Go handler and pass the canonical user ID. If you run `synchrod-pg`, configure it to validate bearer tokens. That identity binds clients, scopes, cursors, and write policy. The JSON body can’t select a user.
 
 ## Trusted upstream authentication
 
@@ -23,21 +18,11 @@ handler := synchroapi.Routes(synchroapi.Config{
 })
 ```
 
-Set the canonical identity with `WithUserID` only after the trusted upstream
-authentication middleware completes. Never copy a user ID from a request body,
-query parameter, or client header into that context.
-
-`synchrod-pg` configures only direct JWT validation from environment variables.
-Embed `Routes` in the trusted upstream server when you need `UserIDResolver`.
+Call `WithUserID` only after trusted middleware authenticates the request. Never copy identity from a body field, query parameter, or client header. The standalone binary supports direct JWT validation only. Use the embedded `Routes` handler for a resolver.
 
 ## Transaction-local push context
 
-An embedded host can configure `PreparePush` to supply trusted context to application triggers during canonical push.
-The callback receives the bounded request context and the push transaction.
-Use transaction-local settings only.
-The callback must honor its context.
-It must not perform application DML, commit, rollback, or change isolation.
-Synchro does not interpret host setting names or values.
+Use `PreparePush` to give application triggers trusted context, such as a request ID. Set it locally inside the push transaction so a pooled connection can’t carry it into the next request. Honor the supplied context. Do not run application DML, commit, roll back, or change isolation in this callback.
 
 ```go
 handler := synchroapi.Routes(synchroapi.Config{
@@ -53,39 +38,18 @@ handler := synchroapi.Routes(synchroapi.Config{
 })
 ```
 
-The host defines `trustedRequestID` and supplies its value through the trusted request context.
-Do not add host context values to the sync request body or an authentication mode.
-The adapter begins, prepares, and queries with one context bounded by `DatabaseQueryTimeout`.
-It commits before it maps or writes the extension response.
-Begin, preparation, query, and commit failures return no successful push response.
-Unfinished transactions roll back.
-Transaction-local settings end at commit or rollback.
-Exact response replay remains unchanged.
-Other routes do not invoke the callback.
-An unset callback preserves the direct query path.
+Your host supplies `trustedRequestID` from trusted request context. Keep these values out of the sync body and authentication configuration. Synchro leaves setting names and values to the host.
+
+One `DatabaseQueryTimeout` bounds begin, preparation, and query. The adapter commits before mapping or writing the response. Failure at any step, including commit, prevents a success response. Unfinished transactions roll back and local settings expire at transaction end. Exact response replay still applies. Other routes skip the callback. Leave it unset to keep the direct query path.
 
 ## Adapter JWT authentication
-
-Use one of these modes when the adapter validates bearer tokens:
 
 | Mode | `Config` fields | Accepted algorithms |
 | --- | --- | --- |
 | Shared secret | `JWTSecret` | HS256 |
 | Key set | `JWKSURL`, `JWKSContext` | RS256 or ES256 |
 
-`JWTSecret`, `JWKSURL`, and `UserIDResolver` are mutually exclusive.
-`JWKSContext` is required when `JWKSURL` is set. Keep that context active for
-the handler lifetime. Cancel it during server shutdown. `JWTUserClaim` selects
-the canonical user claim and defaults to `sub`.
-
-The adapter checks the token signature and algorithm. It rejects a token with
-a past `exp` or a future `nbf`. It does not require `exp`, and it does not check
-`aud` or `iss`. The user claim must be a nonempty string. Every rejected token
-returns `401 auth_required`.
-
-A key set refreshes every hour. When a token names an unknown `kid`, the
-adapter also fetches the key set again, at most once in five minutes. Publish a
-new key before the identity provider signs tokens with it.
+Choose exactly one of `JWTSecret`, `JWKSURL`, or `UserIDResolver`. With `JWKSURL`, supply a `JWKSContext` for the handler’s lifetime and cancel it at shutdown. Use HTTPS for non-loopback key sets. The adapter refreshes hourly and can refresh for an unknown `kid` at most once every five minutes. Publish new keys before signing with them.
 
 ```go
 jwksContext, cancelJWKS := context.WithCancel(context.Background())
@@ -99,37 +63,27 @@ handler := synchroapi.Routes(synchroapi.Config{
 })
 ```
 
-Store a shared secret outside source control. Generate it with a protected
-secret manager or with `openssl rand -hex 32`, then export it only to the
-adapter process environment.
+Send one `Authorization: Bearer <token>` header. The adapter checks the signature and algorithm, requires `exp` and a nonempty string identity (`JWTUserClaim`, default `sub`), and checks `nbf` when present. Set `JWTIssuer` and `JWTAudience` to require matching `iss` and `aud`. Both checks are off by default. `JWTLeeway` allows zero to five minutes of clock skew, default zero.
+
+Invalid credentials return `401 auth_required`. A network error or deadline while fetching a key during validation can return `503 temporary_unavailable` with `Retry-After: 5`. Keep shared secrets out of source control. Generate one in a secret manager or with `openssl rand -hex 32` and export it only to the adapter.
 
 ## Transport boundary
 
-The standalone adapter serves HTTP. Bind it to a private loopback or private
-network address. Terminate public HTTPS at a reverse proxy before requests reach
-the adapter. Forward the original request only from that trusted proxy.
-
-The four protocol routes require authentication:
+Bind the standalone HTTP listener privately. Terminate public HTTPS at a trusted reverse proxy and allow only that proxy to forward incoming traffic. All four protocol requests and the live subscription require authentication.
 
 ```text
 POST /sync/connect
 POST /sync/push
 POST /sync/pull
 POST /sync/rebuild
+GET  /sync/events
 ```
 
-`GET /ready`, `GET /sync/schema`, and `GET /sync/tables` are unauthenticated.
-Keep the metadata routes on an operator network. `GET /ready` returns only a
-boolean readiness result. Do not add worker, registry, slot, row, or table
-diagnostics to a public route.
+`GET /ready` returns only a boolean readiness result. Keep worker, registry, slot, row, and table diagnostics off public routes. The unauthenticated `GET /sync/schema` and `GET /sync/tables` routes live on `AdminRoutes` by default. Bind [the admin listener](/synchro/operations/configuration/#adapter-process-settings) only on a private operator network.
 
 ## Scope assignment
 
-The server assigns scopes. Identity stays outside sync semantics. The adapter
-resolves the canonical user ID and passes that ID with the request body to
-the extension. The extension does not receive the token or its claims.
-
-The server assigns scopes from four sources:
+The extension receives the canonical user ID and request body. Tokens and claims stay in the adapter. The server combines four sources of assignment.
 
 - The default private scope is `user:{canonical_user_id}`.
 - Registered shared scopes apply to every active client.
@@ -137,19 +91,11 @@ The server assigns scopes from four sources:
   `synchro_grant_user_scope` and `synchro_revoke_user_scope`.
 - A registered assignment function returns scopes from application data.
 
-The assignment function receives only the canonical user ID as its one `text`
-argument. It does not receive a token, a claim, a header, or a request member.
-Put product authorization in application tables that the function reads. See
-[scope modeling](/synchro/architecture/scope-modeling/) for the function rules.
+The assignment function takes one `text` user ID. Store authorization in application tables it can read. Tokens, claims, headers, and request members never reach the function. See [scope modeling](/synchro/architecture/scope-modeling/) for the registration rules.
 
-The next successful connect or pull reconciles each assignment change. An added
-scope has a null cursor and rebuilds. A removed scope causes local provenance
-cleanup. A client cannot invent, grant, or retain an unassigned scope.
+The next successful connect or pull reconciles assignments. A new scope starts with a null cursor and needs a rebuild. Removed scopes lose their local provenance. Clients can’t invent, grant, or keep unassigned scopes.
 
-Pull reconciles the scope set after request validation. A changed set advances
-`scope_set_version` by exactly one and appears in `scope_updates` of the same
-response. A pull that fails validation writes no assignment state. Rebuild does
-not reconcile assignment, and a rebuild of a revoked scope is rejected.
+Pull validates the request first. A changed set advances `scope_set_version` by one and appears in the same response’s `scope_updates`. Failed validation leaves assignment state untouched. Rebuild skips reconciliation and rejects requests for revoked scopes.
 
 ## Read next
 

@@ -3,19 +3,15 @@ title: Support Policy
 description: Required and excluded Synchro environments.
 ---
 
-# Support Policy
+<span id="support-policy"></span>
+
+For a supported server deployment, choose **PostgreSQL 18 on Ubuntu 24.04 Linux x64**. For a mobile app, check both the OS and the SDK or bridge version below. A package manager may accept a wider range than the release team tests.
 
 ## Support Tiers
 
-Tier 1 is certified support with release-blocking evidence for every required cell.
-
-Tier 2 is built and tested in CI without release certification.
-
-Synchro makes no support claim outside these tiers.
+**Tier 1** requires release-blocking evidence for every required environment. **Tier 2** covers builds and tests in CI without release certification. Environments outside those tiers carry no support commitment. Adding a Tier 1 environment requires named production demand that justifies testing it on every release.
 
 ## Supported Matrix
-
-The supported matrix is deliberately narrow:
 
 | Surface | Required environments |
 | --- | --- |
@@ -24,72 +20,45 @@ The supported matrix is deliberately narrow:
 | Android client | Android API 24 and current stable Android API |
 | React Native bridge | React Native 0.82.1 and 0.88.x on current stable iOS and current stable Android |
 
-PostgreSQL 14, 15, 16, and 17 are excluded. Existing build features or incidental successful use do not expand this matrix.
+PostgreSQL 14 through 17 are excluded from release certification. [Build features](/synchro/operations/deployment/#postgresql-version-support) for 16 and 17 let you compile the extension without changing that policy.
 
-The React Native package accepts `react-native >=0.82.1 <0.89.0` and `react >=19.1.1 <20.0.0`.
-Package checks exercise both bridge paths on RN 0.82.1 and 0.88.0.
-The representative semantic corpus uses RN 0.88.0.
-Native engine cells provide minimum operating system coverage.
+The React Native package accepts `react-native >=0.82.1 <0.89.0` and `react >=19.1.1 <20.0.0`. Package checks cover both bridge paths on 0.82.1 and 0.88.0. The representative semantic tests and current consumers use 0.88.0. Native engines cover the minimum OS versions.
 
-Current package consumers pin React Native 0.88.0.
-React Native 0.88 requires React 19.3.0 and Node `^22.13.0 || ^24.3.0 || >=26.0.0`.
-
-Applications built with Xcode 27 must adopt the [UIKit scene lifecycle](https://developer.apple.com/documentation/uikit/transitioning-to-the-uikit-scene-based-life-cycle).
-The example and consumer hosts use this lifecycle.
+React Native 0.88.0 requires React 19.3.0 and Node `^22.13.0 || ^24.3.0 || >=26.0.0`. For Xcode 27, adopt the [UIKit scene lifecycle](https://developer.apple.com/documentation/uikit/transitioning-to-the-uikit-scene-based-life-cycle) as the example and consumer apps do.
 
 ## React Native Tooling Corrections
 
-The supported CLI toolchain uses CLI 20.2.0 and its Android and iOS platform packages at the same version.
-The package delivers version-bound corrections for CLI Android configuration and
-CLI clean 20.2.0. The Codegen correction escapes the documented source directory
-before it constructs the fixed source-extension pattern. The clean correction
-escapes the host temporary-directory prefix before it adds its authored cache
-suffix patterns. These corrections preserve literal directory names with braces
-or brackets without changing authored glob suffixes.
+Pin the CLI and its Android and iOS platform packages to 20.2.0. After every fresh install, follow the [npm setup](/synchro/clients/consumption/#react-native) or preserve the same corrections with Yarn’s patch protocol.
 
-Follow the [npm setup steps](/synchro/clients/consumption/#react-native) after each fresh installation.
-Yarn applications must preserve the same correction through Yarn's patch protocol.
-The published package exports canonical patches at
-`@trainstar/synchro-react-native/tooling-patches/cli-config-android-20.2.0.patch`
-and `@trainstar/synchro-react-native/tooling-patches/cli-clean-20.2.0.patch`.
+The Android Codegen correction escapes the source directory before adding the fixed source-extension pattern. The clean correction escapes the host temporary-directory prefix before adding cache suffix patterns. Paths containing braces or brackets stay literal and the intended glob suffixes still work. The package exports both patches.
 
-The package also exports the stream-json 1.9.1 Assembler correction for bunyamin 1.6.3 trace tooling.
-It backports [upstream property handling](https://github.com/uhop/stream-json/commit/2f2d35bbb547306991ded6487a279154d865a358) without changing the dependency major.
-Applications with this trace tool must apply the delivered correction before they use it:
+- `@trainstar/synchro-react-native/tooling-patches/cli-config-android-20.2.0.patch`
+- `@trainstar/synchro-react-native/tooling-patches/cli-clean-20.2.0.patch`
+
+**Trace tooling.** If you use bunyamin 1.6.3, apply the stream-json 1.9.1 Assembler correction before tracing. It backports [upstream property handling](https://github.com/uhop/stream-json/commit/2f2d35bbb547306991ded6487a279154d865a358) within the same dependency major.
 
 ```sh
 node node_modules/@trainstar/synchro-react-native/tooling-patches/apply.cjs stream-json
 ```
 
-The setup command verifies exact package identities and source hashes.
-It rejects an unexpected installation and accepts repeated execution only for the exact verified postimage.
-These corrections do not change the upstream package versions.
+The installer checks exact package identities and source hashes. Reruns accept only the verified patched files. Unexpected installations fail. The patches leave upstream versions unchanged.
 
-Library projects that run `bob build` must apply the delivered
-react-native-builder-bob 0.40.18 correction after each fresh installation:
+**Library builds.** If you run `bob build`, apply the react-native-builder-bob 0.40.18 correction after each fresh install.
 
 ```sh
 node node_modules/@trainstar/synchro-react-native/tooling-patches/apply.cjs bob
 ```
 
-The correction replaces glob removal of Bob's resolved output and TypeScript
-build-info paths with the installed `fs-extra` literal operation. It preserves
-the prior current-working-directory ownership boundary, compilation, and
-TypeScript generation. The package exports its canonical patch at
-`@trainstar/synchro-react-native/tooling-patches/react-native-builder-bob-0.40.18.patch`.
+This uses the installed `fs-extra` literal removal operation for resolved output and TypeScript build-info paths. It preserves working-directory ownership checks, compilation, and TypeScript generation. The canonical patch is `@trainstar/synchro-react-native/tooling-patches/react-native-builder-bob-0.40.18.patch`.
 
 ## React Native 0.82.1 fmt Backport
 
-RN 0.82.1 pins fmt 11.0.2, which fails with the Xcode 27 compiler.
-The backport changes the fmt pod version, its Git tag, and the RCT-Folly dependency to 12.1.0.
-It does not change C++ source.
-The application owns its React Native dependency.
-Installing Synchro does not apply this patch to the application.
+Xcode 27 can’t compile fmt 11.0.2, which RN 0.82.1 pins. Apply this patch in your app on the minimum track only. Installing Synchro leaves the app’s React Native dependency untouched. The patch moves the fmt pod version, Git tag, and RCT-Folly dependency to 12.1.0 without changing C++ source.
 
-For Yarn 4 applications:
+For Yarn 4, follow these steps.
 
 1. Copy the [patch](https://github.com/trainstar/synchro/blob/master/clients/react-native/.yarn/patches/react-native-npm-0.82.1-c9dce9d96d.patch) into `.yarn/patches/`.
-2. Set the application dependency to this value:
+2. Point the app’s `react-native` dependency at the patch.
 
    ```json
    "react-native": "patch:react-native@npm:0.82.1#./.yarn/patches/react-native-npm-0.82.1-c9dce9d96d.patch"
@@ -99,29 +68,18 @@ For Yarn 4 applications:
 4. Run `pod update fmt RCT-Folly --no-repo-update` in the application iOS directory.
 5. Confirm that `Podfile.lock` resolves fmt 12.1.0.
 
-Other package managers must preserve the same patch across dependency installations.
-This backport applies only to the RN 0.82.1 minimum track.
+With another package manager, preserve the same patch across installs.
 
 ## Validation Hosts
 
-macOS hosts Apple toolchain and Swift scenario execution. A host role does not create a PostgreSQL support cell.
+Use macOS for Apple development and Swift scenarios. PostgreSQL deployment support remains Linux only.
 
 ## Minimum And Current Tracks
 
-Minimum tracks protect iOS 17, Android API 24, and RN 0.82.1.
-Current tracks protect stable Apple and Android platform releases available when a candidate starts.
-
-`current-stable` is an authored policy selector, not a permanent version number. `release-manifest.json` records exact candidate versions.
+The minimum tracks stay at iOS 17, Android API 24, and RN 0.82.1. At candidate start, `current-stable` resolves to the available stable Apple and Android releases. Check `release-manifest.json` for the exact versions used.
 
 ## Required Policy Is Not Evidence
 
-This page and `conformance/support-matrix.json` state required and excluded cells. They do not claim that a release passed those cells.
+Use `conformance/support-matrix.json` to see which environments are required or excluded. To see what actually ran for a release, check the receipts for its sealed packages. Smoke checks cover installation, connect, push, pull, process termination, and resume. A development run alone can’t add a supported version.
 
-Testing evidence records executed checks for required cells and sealed artifacts. A version does not become supported from an unrelated development test.
-
-Package smoke verifies install, connect, push, pull, process termination, and resume.
-
-A new Tier 1 cell requires named production demand that justifies its recurring evidence cost.
-
-See [Testing Evidence Overview](/synchro/verification/overview/) and [Testing Evidence](/synchro/spec/07-release-verification/).
-Use [RELEASE.md](https://github.com/trainstar/synchro/blob/master/RELEASE.md) as the sole release procedure.
+See the [testing evidence overview](/synchro/verification/overview/) and [evidence requirements](/synchro/spec/07-release-verification/). [RELEASE.md](https://github.com/trainstar/synchro/blob/master/RELEASE.md) is the sole release procedure.
