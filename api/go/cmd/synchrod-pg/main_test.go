@@ -34,8 +34,36 @@ func TestParseProjectionBootstrapArguments(t *testing.T) {
 	}
 }
 
+func TestMaxRoutingConcurrencyFromEnv(t *testing.T) {
+	const key = "SYNCHRO_MAX_ROUTING_CONCURRENCY"
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"", 32},
+		{"4", 4},
+		{"17", 17},
+		{"128", 128},
+	} {
+		t.Setenv(key, tc.raw)
+		if got, err := maxRoutingConcurrencyFromEnv(); err != nil || got != tc.want {
+			t.Fatalf("%s=%q got %d, %v, want %d", key, tc.raw, got, err, tc.want)
+		}
+	}
+	for _, raw := range []string{"-1", "0", "3", "129", "4.5", "bad", " 8", "99999999999999999999"} {
+		t.Setenv(key, raw)
+		if _, err := maxRoutingConcurrencyFromEnv(); err == nil {
+			t.Fatalf("accepted %s=%q", key, raw)
+		}
+	}
+}
+
 func TestDatabasePoolLimitsAreFiniteAndObservable(t *testing.T) {
 	t.Parallel()
+
+	if serverDatabasePoolLimits != (databasePoolLimits{maxOpenConns: 32, maxIdleConns: 16}) {
+		t.Fatalf("server pool limits = %#v, want 32 open and 16 idle", serverDatabasePoolLimits)
+	}
 
 	for _, test := range []struct {
 		name   string

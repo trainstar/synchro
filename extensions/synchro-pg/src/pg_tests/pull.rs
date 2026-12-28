@@ -754,6 +754,26 @@
             1,
         );
         assert_eq!(resp["has_more"].as_bool(), Some(true));
+        assert_eq!(resp["changes"].as_array().unwrap().len(), 1);
+
+        let next = |page: &Value| {
+            pull_client(
+                "u1",
+                "c1",
+                1,
+                json!({ "user:u1": { "cursor": page["scope_cursors"]["user:u1"] } }),
+                1,
+            )
+        };
+        let second = next(&resp);
+        assert_eq!(second["has_more"], false, "{second}");
+        assert_eq!(second["changes"].as_array().unwrap().len(), 1);
+        assert_ne!(second["changes"][0]["pk"], resp["changes"][0]["pk"]);
+
+        let empty = next(&second);
+        assert_eq!(empty["changes"], json!([]), "{empty}");
+        assert_eq!(empty["has_more"], false);
+        assert!(empty["scope_cursors"]["user:u1"].is_string());
     }
 
     #[pg_test]

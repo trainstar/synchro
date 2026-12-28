@@ -15,6 +15,7 @@
 //	JWT_USER_CLAIM       JWT claim for user ID (default: sub)
 //	MIN_CLIENT_VERSION   Minimum client semver (optional)
 //	LOG_LEVEL            Log level: debug, info, warn, error (default: info)
+//	SYNCHRO_MAX_ROUTING_CONCURRENCY  Concurrent SSE routing queries (4 to 128, default 32)
 package main
 
 import (
@@ -54,7 +55,7 @@ type databasePoolLimits struct {
 }
 
 var (
-	serverDatabasePoolLimits   = databasePoolLimits{maxOpenConns: 16, maxIdleConns: 8}
+	serverDatabasePoolLimits   = databasePoolLimits{maxOpenConns: 32, maxIdleConns: 16}
 	operatorDatabasePoolLimits = databasePoolLimits{maxOpenConns: 4, maxIdleConns: 2}
 	workerDatabasePoolLimits   = databasePoolLimits{maxOpenConns: 2, maxIdleConns: 2}
 )
@@ -124,6 +125,10 @@ func runHTTPServer(ctx context.Context) error {
 		}
 		jwtLeeway = time.Duration(seconds) * time.Second
 	}
+	maxRouting, err := maxRoutingConcurrencyFromEnv()
+	if err != nil {
+		return err
+	}
 
 	// Background workers (LISTEN, JWKS) use an independent context so ordered
 	// shutdown can mark readiness false and close SSE streams before teardown.
@@ -148,20 +153,21 @@ func runHTTPServer(ctx context.Context) error {
 	admission := synchroapi.NewAdmissionController(synchroapi.AdmissionConfig{})
 
 	handler := synchroapi.NewHandler(synchroapi.Config{
-		DB:                   db,
-		JWTSecret:            []byte(os.Getenv("JWT_SECRET")),
-		JWKSURL:              os.Getenv("JWKS_URL"),
-		JWKSContext:          bgCtx,
-		JWTUserClaim:         os.Getenv("JWT_USER_CLAIM"),
-		JWTIssuer:            os.Getenv("JWT_ISSUER"),
-		JWTAudience:          os.Getenv("JWT_AUDIENCE"),
-		JWTLeeway:            jwtLeeway,
-		MinClientVersion:     os.Getenv("MIN_CLIENT_VERSION"),
-		ServerCapabilities:   contractInfo.Capabilities,
-		Admission:            admission,
-		EventHub:             eventHub,
-		ExposeMetadataRoutes: os.Getenv("SYNCHRO_EXPOSE_METADATA_ROUTES") == "true",
-		Logger:               logger,
+		DB:                    db,
+		JWTSecret:             []byte(os.Getenv("JWT_SECRET")),
+		JWKSURL:               os.Getenv("JWKS_URL"),
+		JWKSContext:           bgCtx,
+		JWTUserClaim:          os.Getenv("JWT_USER_CLAIM"),
+		JWTIssuer:             os.Getenv("JWT_ISSUER"),
+		JWTAudience:           os.Getenv("JWT_AUDIENCE"),
+		JWTLeeway:             jwtLeeway,
+		MinClientVersion:      os.Getenv("MIN_CLIENT_VERSION"),
+		ServerCapabilities:    contractInfo.Capabilities,
+		Admission:             admission,
+		EventHub:              eventHub,
+		MaxRoutingConcurrency: maxRouting,
+		ExposeMetadataRoutes:  os.Getenv("SYNCHRO_EXPOSE_METADATA_ROUTES") == "true",
+		Logger:                logger,
 	})
 
 	listenAddr := envOr("LISTEN_ADDR", ":8080")
@@ -321,6 +327,19 @@ func runProjectionBootstrap(ctx context.Context, registryGeneration int64, stdou
 		return errors.New("write projection bootstrap result failed")
 	}
 	return nil
+}
+
+func maxRoutingConcurrencyFromEnv() (int, error) {
+	raw := os.Getenv("SYNCHRO_MAX_ROUTING_CONCURRENCY")
+	if raw == "" {
+		return synchroapi.DefaultMaxRoutingConcurrency, nil
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit < synchroapi.MinRoutingConcurrency || limit > synchroapi.MaxRoutingConcurrencyLimit {
+		return 0, fmt.Errorf("SYNCHRO_MAX_ROUTING_CONCURRENCY must be an integer between %d and %d",
+			synchroapi.MinRoutingConcurrency, synchroapi.MaxRoutingConcurrencyLimit)
+	}
+	return limit, nil
 }
 
 func envOr(key, fallback string) string {

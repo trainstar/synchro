@@ -1,4 +1,18 @@
     #[pg_test]
+    fn test_write_fence_mutation_index() {
+        let valid = Spi::get_one::<bool>(
+            "SELECT indisvalid AND indnkeyatts = 1
+                    AND pg_get_indexdef(indexrelid, 1, false) = 'mutation_id'
+                    AND pg_get_expr(indpred, indrelid) = '(mutation_id IS NOT NULL)'
+             FROM pg_catalog.pg_index
+             WHERE indrelid = 'synchro.sync_write_fences'::regclass
+               AND indexrelid = 'synchro.idx_sync_write_fences_mutation_id'::regclass",
+        )
+        .unwrap();
+        assert_eq!(valid, Some(true));
+    }
+
+    #[pg_test]
     fn test_register_table_basic() {
         setup_test_tables();
         let count: Option<i64> = Spi::get_one(

@@ -26,10 +26,10 @@ type AdmissionConfig struct {
 
 func (cfg AdmissionConfig) withDefaults() AdmissionConfig {
 	if cfg.MaxActiveSync <= 0 {
-		cfg.MaxActiveSync = 12
+		cfg.MaxActiveSync = 32
 	}
 	if cfg.MaxActiveRebuilds <= 0 {
-		cfg.MaxActiveRebuilds = 2
+		cfg.MaxActiveRebuilds = 4
 	}
 	if cfg.MaxActiveSync >= 2 && cfg.MaxActiveRebuilds >= cfg.MaxActiveSync {
 		cfg.MaxActiveRebuilds = cfg.MaxActiveSync - 1
@@ -37,7 +37,7 @@ func (cfg AdmissionConfig) withDefaults() AdmissionConfig {
 		cfg.MaxActiveRebuilds = cfg.MaxActiveSync
 	}
 	if cfg.MaxConcurrentPerPrincipal <= 0 {
-		cfg.MaxConcurrentPerPrincipal = 4
+		cfg.MaxConcurrentPerPrincipal = 8
 	}
 	if cfg.ClientRatePerSecond <= 0 ||
 		math.IsNaN(cfg.ClientRatePerSecond) ||

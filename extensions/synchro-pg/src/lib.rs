@@ -2256,6 +2256,10 @@ BEGIN
 END
 $roles$;
 
+CREATE INDEX IF NOT EXISTS idx_sync_write_fences_mutation_id
+    ON synchro.sync_write_fences (mutation_id)
+    WHERE mutation_id IS NOT NULL;
+
 INSERT INTO synchro.sync_extension_build (singleton, installed_fingerprint)
 VALUES (true, synchro.synchro_build_fingerprint());
 
