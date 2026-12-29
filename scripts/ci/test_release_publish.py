@@ -399,6 +399,9 @@ class PublicationStateTests(unittest.TestCase):
         for changed, accepted in (
             ("scripts/release-publish.py", True),
             (".github/workflows/release.yml", True),
+            ("verification/consumers/go/test-consumer.sh", True),
+            ("verification/consumers/go/go.mod", False),
+            ("verification/consumers/go/main.go", False),
             ("clients/swift/Sources/Client.swift", False),
             ("api/go/cmd/synchrod-pg/main.go", False),
             ("extensions/synchro-pg/src/lib.rs", False),
@@ -566,6 +569,9 @@ class PublicationStateTests(unittest.TestCase):
             helper.parent.mkdir()
             (repo / "verification").mkdir()
             (repo / "verification/README").write_text("Recovery verifier fixture\n", encoding="utf-8")
+            consumer = repo / "verification/consumers/go/test-consumer.sh"
+            consumer.parent.mkdir(parents=True)
+            consumer.write_text("exit 1\n", encoding="utf-8")
             original = 'raise RuntimeError("original defective publisher")\n'
             helper.write_text(original, encoding="utf-8")
             git("add", ".")
@@ -573,6 +579,7 @@ class PublicationStateTests(unittest.TestCase):
             candidate = git("rev-parse", "HEAD")
             corrected = (ROOT / "scripts/release-publish.py").read_bytes()
             helper.write_bytes(corrected)
+            consumer.write_text('printf "%s\\n" "$SYNCHRO_GO_CONSUMER_MODE" "$@"\n', encoding="utf-8")
             git("commit", "--quiet", "-am", "Correct publication helper")
             dispatch = git("rev-parse", "HEAD")
             for name, checkout in (
@@ -597,6 +604,17 @@ class PublicationStateTests(unittest.TestCase):
                          "--source-commit", candidate, "--version", self.version],
                         cwd=repo, check=True, capture_output=True, text=True,
                     )
+
+            command = release_step_command("Verify anonymous GitHub and source consumers").split("git clone", 1)[0]
+            command = command.replace("${{ needs.candidate.outputs.version }}", self.version)
+            command = command.replace("${{ needs.candidate.outputs.source_commit }}", candidate)
+            result = subprocess.run(
+                ["bash", "-c", command], cwd=repo,
+                env={**os.environ, "GITHUB_SHA": dispatch, "GITHUB_WORKSPACE": str(repo), "RUNNER_TEMP": str(runner)},
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["public", str(repo), self.version])
+            self.assertEqual(git("status", "--porcelain"), "")
 
     @mock.patch.object(release_publish, "request_json")
     def test_authenticated_draft_lookup_paginates_without_using_published_endpoint(self, request_json: mock.Mock) -> None:

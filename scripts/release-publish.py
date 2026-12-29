@@ -610,6 +610,7 @@ def verify_recovery_tooling(repo_root: Path, source_commit: str, dispatch_commit
     changed = subprocess.run(["git", "diff", "--name-only", source_commit, dispatch_commit],
                              cwd=repo_root, text=True, capture_output=True, check=True).stdout.splitlines()
     allowed = {"Makefile", "RELEASE.md", "scripts/release-publish.py", "verification/packaged_smoke.py",
+               "verification/consumers/go/test-consumer.sh",
                "verification/packaged-smoke-cell.schema.json", "verification/test_packaged_smoke.py"}
     prefixes = (".github/", "scripts/ci/", "verification/consumers/upgrade/", "docs/")
     if any(path not in allowed and not path.startswith(prefixes) for path in changed):
