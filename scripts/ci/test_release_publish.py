@@ -816,9 +816,21 @@ class PublicationStateTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
+    def test_candidate_requires_both_rn_ios_shards(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = dict(re.findall(r"^  ([a-z0-9-]+):\n((?:    .*\n|\n)+)", workflow, re.MULTILINE))
+        needs = jobs["candidate"].split("    needs:\n", 1)[1].split("    runs-on:", 1)[0].splitlines()
+        for job, shard in (("candidate-rn-ios", "primary"), ("candidate-rn-ios-heavy", "heavy")):
+            with self.subTest(job=job):
+                lines = jobs[job].splitlines()
+                self.assertIn("    if: github.event_name == 'push'", lines)
+                self.assertIn("    runs-on: xcode-27", lines)
+                self.assertIn(f"        run: make ci-candidate-rn-ios-{shard}", lines)
+                self.assertIn(f"      - {job}", needs)
+
     def test_candidate_gate_requires_every_suite_to_pass(self) -> None:
         template = release_step_command("Require every candidate dependency", "ci.yml")
-        suites = ("pgrx-runtime", "rust-mutants", "server", "swift", "kotlin", "rn-ios", "rn-android")
+        suites = ("pgrx-runtime", "rust-mutants", "server", "swift", "kotlin", "rn-ios", "rn-ios-heavy", "rn-android")
         full = {"source-quality": "success", "codeql": "success", "dependency-scan": "success"}
         full |= {f"candidate-{suite}": "success" for suite in suites}
         cases = (
@@ -826,6 +838,8 @@ class PublicationStateTests(unittest.TestCase):
             ("skipped suite", full | {"candidate-server": "skipped"}, False),
             ("skipped Rust mutants", full | {"candidate-rust-mutants": "skipped"}, False),
             ("failed suite", full | {"candidate-rn-ios": "failure"}, False),
+            ("skipped heavy iOS corpus", full | {"candidate-rn-ios-heavy": "skipped"}, False),
+            ("failed heavy iOS corpus", full | {"candidate-rn-ios-heavy": "failure"}, False),
             ("skipped security scan", full | {"codeql": "skipped"}, False),
         )
         for label, results, accepted in cases:

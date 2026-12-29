@@ -81,6 +81,8 @@
 	ci-candidate-swift \
 	ci-candidate-kotlin \
 	ci-candidate-rn-ios \
+	ci-candidate-rn-ios-primary \
+	ci-candidate-rn-ios-heavy \
 	ci-candidate-rn-android \
 	test-rust-core \
 	test-rust-mutants \
@@ -434,7 +436,9 @@ help:
 	@echo "  ci-candidate-server-runtime - Run the tests of the CI candidate-server job (SOAK_ARTIFACT_DIR)"
 	@echo "  ci-candidate-swift    - Run the tests of the CI candidate-swift job (ADAPTER_TEST_URL, WARM_CONNECT_ENV_FILE)"
 	@echo "  ci-candidate-kotlin   - Run the tests of the CI candidate-kotlin job on KOTLIN_ANDROID_SERIAL (ADAPTER_TEST_URL)"
-	@echo "  ci-candidate-rn-ios   - Run the tests of the CI candidate-rn-ios job (ADAPTER_TEST_URL, WARM_CONNECT_ENV_FILE)"
+	@echo "  ci-candidate-rn-ios   - Run the full React Native iOS suite (ADAPTER_TEST_URL, WARM_CONNECT_ENV_FILE)"
+	@echo "  ci-candidate-rn-ios-primary - Run iOS smoke, bridge, primary corpus, and dataset tests"
+	@echo "  ci-candidate-rn-ios-heavy - Run the heavy iOS corpus"
 	@echo "  ci-candidate-rn-android - Run the device tests of the CI candidate-rn-android job on KOTLIN_ANDROID_SERIAL"
 	@echo "  test-rust-core        - Run synchro-core unit tests"
 	@echo "  test-rust-mutants     - Run targeted synchro-core mutation tests"
@@ -1420,8 +1424,20 @@ ci-candidate-kotlin:
 ci-candidate-rn-ios:
 	$(MAKE) test-rn-e2e-ios-build
 	$(MAKE) test-rn-e2e-ios-smoke
-	$(MAKE) test-rn-bridge-transactions-ios
+	$(MAKE) test-rn-bridge-transactions-ios-prepared
 	$(MAKE) test-rn-scenarios-ios
+
+ci-candidate-rn-ios-primary:
+	$(call declared_selection,GO_TEST_ARGS)
+	$(MAKE) test-rn-e2e-ios-build
+	$(MAKE) test-rn-e2e-ios-smoke
+	$(MAKE) test-rn-bridge-transactions-ios-prepared
+	$(MAKE) test-rn-scenarios-ios-primary
+
+ci-candidate-rn-ios-heavy:
+	$(call declared_selection,GO_TEST_ARGS)
+	$(MAKE) test-rn-e2e-ios-build
+	$(MAKE) test-rn-scenarios-ios-heavy
 
 ci-candidate-rn-android:
 	$(MAKE) test-rn-e2e-android-smoke
@@ -1812,8 +1828,16 @@ test-rn-bridge-transactions:
 	@$(MAKE) --no-print-directory test-rn-bridge-transactions-ios
 	@$(MAKE) --no-print-directory test-rn-bridge-transactions-android
 
-# CocoaPods adds the SynchroReactNative test spec to the pod scheme. The gate runs its whole test target.
+.PHONY: test-rn-bridge-transactions-ios-prepared
 test-rn-bridge-transactions-ios: rn-ios-pods
+
+# The candidate build already installed the pods. Verify the sandbox before running the whole test target.
+test-rn-bridge-transactions-ios test-rn-bridge-transactions-ios-prepared:
+	@cd clients/react-native/example/ios && \
+		test -f Podfile.lock && test -f Pods/Manifest.lock && \
+		cmp -s Podfile.lock Pods/Manifest.lock && \
+		test -d "Pods/Target Support Files/SynchroReactNative" || \
+		{ echo "Missing or stale iOS pods. Run make rn-ios-pods." >&2; exit 1; }
 	@case "$(RN_IOS_TEST_DIAGNOSTICS)" in on-failure|never) ;; *) echo "RN_IOS_TEST_DIAGNOSTICS must be on-failure or never" >&2; exit 1 ;; esac
 	rm -rf clients/react-native/example/ios/build/bridge-transactions.xcresult
 	@status=0; \
@@ -2316,14 +2340,16 @@ test-rn-e2e-android-smoke: android-emulator-prepare
 test-rn-e2e-android-run: test-rn-e2e-android-smoke
 	@$(MAKE) --no-print-directory test-rn-scenarios-android
 
-.PHONY: test-rn-scenarios-ios test-rn-scenarios-android
-test-rn-scenarios-ios test-rn-scenarios-android: conformance-mod-download
+.PHONY: test-rn-scenarios-ios test-rn-scenarios-ios-primary test-rn-scenarios-ios-heavy test-rn-scenarios-android
+test-rn-scenarios-ios test-rn-scenarios-ios-primary test-rn-scenarios-ios-heavy test-rn-scenarios-android: conformance-mod-download
 	$(call declared_selection,GO_TEST_ARGS)
 	@set -eu; \
 		$(WARM_CONNECT_ENV) \
 		case "$@" in \
-			test-rn-scenarios-ios) platform=IOS; configuration=ios.sim.debug ;; \
-			test-rn-scenarios-android) platform=Android; configuration="$(RN_ANDROID_DETOX_CONFIG)"; \
+			test-rn-scenarios-ios) corpus=IOS; configuration=ios.sim.debug ;; \
+			test-rn-scenarios-ios-primary) corpus=IOSPrimary; configuration=ios.sim.debug ;; \
+			test-rn-scenarios-ios-heavy) corpus=IOSHeavy; configuration=ios.sim.debug ;; \
+			test-rn-scenarios-android) corpus=Android; configuration="$(RN_ANDROID_DETOX_CONFIG)"; \
 				export ANDROID_HOME="$(ANDROID_HOME)" ANDROID_SDK_ROOT="$(ANDROID_HOME)"; \
 				export JAVA_HOME="$(ANDROID_JAVA_HOME)" PATH="$(ANDROID_JAVA_HOME)/bin:$$PATH" ;; \
 		esac; \
@@ -2331,7 +2357,7 @@ test-rn-scenarios-ios test-rn-scenarios-android: conformance-mod-download
 		cd conformance; \
 		SYNCHRO_RN_DETOX_CONFIGURATION="$$configuration" GOFLAGS= GOWORK=off \
 			go run ./cmd/testresult suite -- go test -tags reactnativeintegration -json ./reactnative \
-			-count=1 -timeout=120m -run "^TestRealReactNativeCorpus$$platform$$" $(GO_TEST_ARGS) -args --provision --install
+			-count=1 -timeout=120m -run "^TestRealReactNativeCorpus$$corpus$$" $(GO_TEST_ARGS) -args --provision --install
 
 test-rn-e2e-android:
 	@$(MAKE) DETOX_ARGS="$(DETOX_ARGS)" test-rn-e2e-android-build

@@ -394,20 +394,25 @@ jobs:
     env:
       RUST_TOOLCHAIN: '1.99.0'
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - &rn-ios-checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - uses: ./.github/actions/setup-current-xcode
+      - &rn-ios-xcode
+        uses: ./.github/actions/setup-current-xcode
 
-      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      - &rn-ios-go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
           go-version-file: api/go/go.mod
           cache-dependency-path: api/go/go.sum
 
-      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      - &rn-ios-node
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: '22'
 
-      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      - &rn-ios-cache
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
             clients/react-native/node_modules
@@ -416,22 +421,27 @@ jobs:
             ~/Library/Detox
           key: rn-ios-deps-${{ runner.os }}-xcode27-${{ hashFiles('clients/react-native/yarn.lock', 'clients/react-native/package.json', 'clients/react-native/example/package.json') }}
 
-      - uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
+      - &rn-ios-rust
+        uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
 
-      - uses: ./.github/actions/setup-pgrx-pg18
+      - &rn-ios-pgrx
+        uses: ./.github/actions/setup-pgrx-pg18
         with:
           runtime-source: brew
 
-      - uses: ./.github/actions/setup-conformance-pg18
+      - &rn-ios-conformance
+        uses: ./.github/actions/setup-conformance-pg18
 
-      - name: Ensure iOS tools are available
+      - &rn-ios-tools
+        name: Ensure iOS tools are available
         run: |
           command -v pod >/dev/null 2>&1 || sudo gem install cocoapods
           if ! command -v applesimutils >/dev/null 2>&1; then
             brew install wix/brew/applesimutils
           fi
 
-      - name: Select current iOS simulator
+      - &rn-ios-simulator
+        name: Select current iOS simulator
         run: |
           set -euo pipefail
           if ! xcrun simctl list runtimes available -j | ruby -rjson -e 'exit(JSON.parse(STDIN.read).fetch("runtimes").any? { |r| r["version"] == "27.1" } ? 0 : 1)'; then
@@ -440,19 +450,21 @@ jobs:
           runtime="$(xcrun simctl list runtimes available -j | ruby -rjson -e 'r=JSON.parse(STDIN.read).fetch("runtimes").find { |x| x["version"] == "27.1" }; abort "iOS 27.1 runtime is required" unless r; puts r.fetch("identifier")')"
           device="$(xcrun simctl list devicetypes -j | ruby -rjson -e 'd=JSON.parse(STDIN.read).fetch("devicetypes").find { |x| x["name"] == "iPhone Duo" }; abort "current iPhone simulator type is unavailable" unless d; puts d.fetch("identifier")')"
           udid="$(xcrun simctl create Synchro_RN_Current "$device" "$runtime")"
+          echo "IOS_SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
-          echo "IOS_SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
           echo "RN_IOS_TEST_DESTINATION=platform=iOS Simulator,id=$udid" >> "$GITHUB_ENV"
 
-      - name: Install React Native dependencies
+      - &rn-ios-install
+        name: Install React Native dependencies
         working-directory: clients/react-native
         run: |
-          corepack enable
-          yarn install --immutable
+          grep -Fxq 'yarnPath: .yarn/releases/yarn-4.11.0.cjs' .yarnrc.yml
+          node .yarn/releases/yarn-4.11.0.cjs install --immutable
           (cd example && npx detox build-framework-cache)
 
-      - name: Start local PostgreSQL
+      - &rn-ios-postgres
+        name: Start local PostgreSQL
         run: |
           set -euo pipefail
           make local-postgres-start
@@ -470,20 +482,44 @@ jobs:
             echo "WARM_CONNECT_ENV_FILE=$attach"
           } >> "$GITHUB_ENV"
 
-      - name: Run candidate-rn-ios tests
-        run: make ci-candidate-rn-ios
+      - name: Run candidate-rn-ios primary tests
+        run: make ci-candidate-rn-ios-primary
 
-      - name: Stop local fixture
+      - &rn-ios-stop
+        name: Stop local fixture
         if: always()
-        run: |
-          make synchrod-pg-test-stop
-          make local-postgres-stop
+        run: make -k synchrod-pg-test-stop local-postgres-stop
 
-      - name: Delete React Native simulator
+      - &rn-ios-delete
+        name: Delete React Native simulator
         if: always() && env.IOS_SIMULATOR_UDID != ''
         run: |
           xcrun simctl shutdown "$IOS_SIMULATOR_UDID" >/dev/null 2>&1 || true
           xcrun simctl delete "$IOS_SIMULATOR_UDID" >/dev/null 2>&1 || true
+
+  candidate-rn-ios-heavy:
+    name: candidate React Native iOS heavy corpus
+    if: github.event_name == 'push'
+    runs-on: xcode-27
+    env:
+      RUST_TOOLCHAIN: '1.99.0'
+    steps:
+      - *rn-ios-checkout
+      - *rn-ios-xcode
+      - *rn-ios-go
+      - *rn-ios-node
+      - *rn-ios-cache
+      - *rn-ios-rust
+      - *rn-ios-pgrx
+      - *rn-ios-conformance
+      - *rn-ios-tools
+      - *rn-ios-simulator
+      - *rn-ios-install
+      - *rn-ios-postgres
+      - name: Run candidate-rn-ios heavy corpus
+        run: make ci-candidate-rn-ios-heavy
+      - *rn-ios-stop
+      - *rn-ios-delete
 
   candidate-rn-android:
     name: candidate React Native Android
@@ -548,8 +584,8 @@ jobs:
       - name: Install React Native dependencies
         working-directory: clients/react-native
         run: |
-          corepack enable
-          yarn install --immutable
+          grep -Fxq 'yarnPath: .yarn/releases/yarn-4.11.0.cjs' .yarnrc.yml
+          node .yarn/releases/yarn-4.11.0.cjs install --immutable
 
       - name: Start local PostgreSQL
         run: |
@@ -605,6 +641,7 @@ jobs:
       - candidate-swift
       - candidate-kotlin
       - candidate-rn-ios
+      - candidate-rn-ios-heavy
       - candidate-rn-android
     runs-on: ubuntu-24.04
     steps:
@@ -619,4 +656,5 @@ jobs:
           test "${{ needs.candidate-swift.result }}" = success
           test "${{ needs.candidate-kotlin.result }}" = success
           test "${{ needs.candidate-rn-ios.result }}" = success
+          test "${{ needs.candidate-rn-ios-heavy.result }}" = success
           test "${{ needs.candidate-rn-android.result }}" = success
