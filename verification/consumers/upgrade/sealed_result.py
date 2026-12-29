@@ -96,7 +96,7 @@ def sealed(args: argparse.Namespace) -> dict:
                 if stream is None or hashlib.sha256(stream.read()).hexdigest() != digest(apple / "Synchro" / name):
                     raise ValueError(f"extracted Swift source changed: {name}")
         hashes["swift-source-tree"] = tree(apple / "Synchro")
-        hashes["swift-source-archive"] = digest(archive_path)
+        hashes["swift-source-archive"] = hashlib.sha256(archived_source).hexdigest()
     if cell in {"SUP-ANDROID-CURRENT-001", "SUP-RN-ANDROID-CURRENT-001"}:
         archive_record = roles["kotlin-maven"]
         archive = release / archive_record["path"]
@@ -242,12 +242,9 @@ def expected_candidate_hashes(release: Path, manifest: dict, repo_root: Path = R
         check=True, capture_output=True,
     ).stdout
     swift_files = archive_file_hashes(archive, "Synchro/")
-    apple_compressed = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=apple_compressed, mtime=0) as stream:
-        stream.write(archive)
     apple = {
         "swift-source-tree": file_tree_hash(swift_files),
-        "swift-source-archive": hashlib.sha256(apple_compressed.getvalue()).hexdigest(),
+        "swift-source-archive": hashlib.sha256(archive).hexdigest(),
     }
     maven_record = roles["kotlin-maven"]
     maven_archive = release / maven_record["path"]

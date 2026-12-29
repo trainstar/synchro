@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
@@ -112,6 +113,28 @@ class SealedUpgradeTests(unittest.TestCase):
         cell = "SUP-IOS-CURRENT-001"
         record = json.loads((self.evidence / "upgrades" / f"{cell}.json").read_text())
         sealed_result.verify_record(record, cell, self.release / "release-manifest.json")
+
+    def test_swift_archive_hash_ignores_gzip_level_but_requires_exact_tar(self) -> None:
+        args = argparse.Namespace(
+            release_dir=self.release, consumer_dir=self.consumer, version=VERSION,
+            cell="SUP-IOS-CURRENT-001", predecessor_version="0.3.1",
+            predecessor_swift_revision=sealed_result.PREDECESSOR_SWIFT_REVISION,
+        )
+        archive = self.consumer / "apple" / f"synchro-spm-{VERSION}.tar.gz"
+        path = self.evidence / "upgrades" / f"{args.cell}.json"
+        record = json.loads(path.read_text())
+        expected = hashlib.sha256(self.archive).hexdigest()
+        for level in (1, 6, 9):
+            with self.subTest(level=level):
+                archive.write_bytes(gzip.compress(self.archive, compresslevel=level, mtime=0))
+                record.update(sealed_result.sealed(args))
+                self.assertEqual(record["candidate_package_hashes"]["swift-source-archive"], expected)
+                path.write_text(json.dumps(record))
+                sealed_result.verify_all(self.release, self.evidence)
+
+        archive.write_bytes(gzip.compress(self.archive + b"tampered", mtime=0))
+        with self.assertRaises(ValueError):
+            sealed_result.sealed(args)
 
     def test_recovered_record_uses_explicit_source_checkout(self) -> None:
         cell = "SUP-IOS-CURRENT-001"
