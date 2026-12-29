@@ -15,11 +15,24 @@ func TestRealReactNativeCorpusIOS(t *testing.T) {
 	runRealReactNativeCorpus(t, "ios", "SUP-RN-IOS-CURRENT-001")
 }
 
+func TestRealReactNativeCorpusIOSPrimary(t *testing.T) {
+	runRealReactNativeCorpusSelection(t, "ios", "SUP-RN-IOS-CURRENT-001", "primary")
+}
+
+func TestRealReactNativeCorpusIOSHeavy(t *testing.T) {
+	runRealReactNativeCorpusSelection(t, "ios", "SUP-RN-IOS-CURRENT-001", "heavy")
+}
+
 func TestRealReactNativeCorpusAndroid(t *testing.T) {
 	runRealReactNativeCorpus(t, "android", "SUP-RN-ANDROID-CURRENT-001")
 }
 
 func runRealReactNativeCorpus(t *testing.T, platform, cell string) {
+	t.Helper()
+	runRealReactNativeCorpusSelection(t, platform, cell, "all")
+}
+
+func runRealReactNativeCorpusSelection(t *testing.T, platform, cell, shard string) {
 	t.Helper()
 	runners := map[string]func(*testing.T, string){
 		warmConnectScenarioID:          runRealReactNativeWarmConnect,
@@ -41,7 +54,13 @@ func runRealReactNativeCorpus(t *testing.T, platform, cell string) {
 	if err != nil {
 		t.Fatalf("load React Native corpus: %v", err)
 	}
-	selected, err := corpusScenarioIDs(authored, cell, runners)
+	var selected []string
+	includeDataset := true
+	if shard == "all" {
+		selected, err = corpusScenarioIDs(authored, cell, runners)
+	} else {
+		selected, includeDataset, err = corpusIOSShardScenarioIDs(authored, cell, runners, shard)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +69,9 @@ func runRealReactNativeCorpus(t *testing.T, platform, cell string) {
 	}
 	// The authored dataset flow is not a scenario document. Its expectations
 	// are the hand-written dataset checkpoints.
-	t.Run("dataset", func(t *testing.T) { runRealReactNativeDataset(t, platform) })
+	if includeDataset {
+		t.Run("dataset", func(t *testing.T) { runRealReactNativeDataset(t, platform) })
+	}
 }
 
 // newReactNativeScenarioHarness provisions or attaches the configured server

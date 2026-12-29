@@ -85,12 +85,21 @@ jobs:
           jq -e --arg repository "$GITHUB_REPOSITORY" \
             '.path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and .status == "completed" and .head_repository.full_name == $repository' \
             <<<"$run_json" >/dev/null || { echo "recovery requires a completed Release workflow run" >&2; exit 1; }
-          artifacts="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN_ID/artifacts?per_page=100")"
-          receipt_count="$(jq '[.artifacts[] | select(.name == "publication-sealed-candidate" and .expired == false)] | length' <<<"$artifacts")"
-          test "$receipt_count" = 1 || { echo "recovery requires the sealed candidate receipt" >&2; exit 1; }
-          receipt_id="$(jq -r '.artifacts[] | select(.name == "publication-sealed-candidate" and .expired == false) | .id' <<<"$artifacts")"
+          verify_archive_digest() {
+            local expected="${2#sha256:}" actual
+            actual="$(sha256sum "$1")"
+            if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "${actual%% *}" != "$expected" ]]; then
+              echo "Invalid recovery digest for $1" >&2
+              exit 1
+            fi
+          }
+          receipt="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN_ID/artifacts?per_page=100" --paginate |
+            jq -se '[.[].artifacts[] | select(.name == "publication-sealed-candidate" and .expired == false)] |
+              if length == 1 then .[0] else error("recovery requires one sealed candidate receipt") end')"
+          receipt_id="$(jq -er '.id' <<<"$receipt")"
           mkdir -p "$RUNNER_TEMP/recovery-receipt"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$receipt_id/zip" > "$RUNNER_TEMP/recovery-receipt.zip"
+          verify_archive_digest "$RUNNER_TEMP/recovery-receipt.zip" "$(jq -er '.digest' <<<"$receipt")"
           unzip -q "$RUNNER_TEMP/recovery-receipt.zip" -d "$RUNNER_TEMP/recovery-receipt"
           test -f "$RUNNER_TEMP/recovery-receipt/sealed-release-receipt.json"
           sealed_id="$(jq -r '.artifact_id' "$RUNNER_TEMP/recovery-receipt/sealed-release-receipt.json")"
@@ -98,6 +107,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$sealed_id" > "$RUNNER_TEMP/recovery-artifact.json"
           mkdir -p "$RUNNER_TEMP/recovery"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$sealed_id/zip" > "$RUNNER_TEMP/recovery.zip"
+          verify_archive_digest "$RUNNER_TEMP/recovery.zip" "$(jq -er '.digest' "$RUNNER_TEMP/recovery-artifact.json")"
           unzip -q "$RUNNER_TEMP/recovery.zip" -d "$RUNNER_TEMP/recovery"
           test -f "$RUNNER_TEMP/recovery/release-manifest.json"
           python3 "$RUNNER_TEMP/release-publish.py" verify-receipt \
