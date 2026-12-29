@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from verification.consumers.upgrade import sealed_result
 from verification.test_support_environments import valid_records
 
 
@@ -45,6 +46,152 @@ def release_step_command(name: str, workflow: str = "release.yml") -> str:
     run = next(index for index in range(start, len(lines)) if lines[index] == "        run: |")
     end = next((index for index in range(run + 1, len(lines)) if lines[index] and not lines[index].startswith("          ")), len(lines))
     return textwrap.dedent("\n".join(lines[run + 1:end]))
+
+
+SERVER = "SUP-PG-LINUX-X64-001"
+ANDROID_MIN = "SUP-ANDROID-MIN-001"
+RN_IOS = "SUP-RN-IOS-CURRENT-001"
+
+
+def zip_bytes(entries: list[tuple[str, str]]) -> bytes:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
+    return stream.getvalue()
+
+
+class RecoveryRun:
+    """GitHub run, attempts and archives backed by a local sealed manifest."""
+
+    def __init__(self, root: Path, owner: int = 1, latest: int = 1):
+        self.output = root / "output"
+        self.path = root / "release-manifest.json"
+        self.source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        self.environments = {entry["id"]: entry["environment"] for entry in valid_records()}
+        self.hashes = {role: str(i) * 64 for i, role in enumerate(("pg-extension", "adapter", "seed-tool"), 1)}
+        self.manifest = {
+            "release_version": "1.2.3", "build": {"run_id": "19", "run_attempt": owner},
+            "source": {"commit": self.source}, "resolved_support_cells": valid_records(),
+            "distributions": [{"role": role, "kind": "file", "sha256": digest} for role, digest in self.hashes.items()],
+        }
+        for role, name, data in (
+            ("kotlin-maven", "maven.zip", zip_bytes([("fit/trainstar/synchro/1.2.3/synchro-1.2.3.aar", "library")])),
+            ("react-native-npm", "npm.tgz", b"package"),
+        ):
+            (root / name).write_bytes(data)
+            self.hashes[role] = hashlib.sha256(data).hexdigest()
+            self.manifest["distributions"].append({"role": role, "kind": "file", "path": name, "sha256": self.hashes[role]})
+        self.path.write_text(json.dumps(self.manifest))
+        self.run = {
+            "id": 19, "status": "completed", "conclusion": "failure", "run_attempt": latest,
+            "path": ".github/workflows/release.yml", "event": "workflow_dispatch",
+            "head_sha": self.source, "head_repository": {"full_name": "trainstar/synchro"},
+        }
+        self.final = self.run.copy()
+        self.attempts = {i: dict(self.run, run_attempt=i, run_started_at=self.time(i, 0)) for i in range(1, latest + 1)}
+        self.jobs = {i: [] for i in self.attempts}
+        self.artifacts = []
+        self.archives = {}
+        self.totals = {}
+        self.run_reads = 0
+        self.seal = self.job("seal or restore candidate", owner, 1, 2)
+        self.sealed = self.artifact("sealed-release", self.seal["started_at"])
+        self.receipt = self.artifact("publication-sealed-candidate", self.seal["completed_at"])
+        self.server = self.job("package server Ubuntu 24.04 x64", owner)
+        self.evidence = self.artifact("package-evidence-server", self.server["completed_at"])
+        self.record = self.cell_record(SERVER)
+        self.upload(self.evidence, [(f"{SERVER}.json", json.dumps(self.record))])
+
+    @staticmethod
+    def time(attempt: int, minute: int) -> str:
+        return f"2026-10-25T{attempt:02d}:{minute:02d}:00Z"
+
+    def job(self, name: str, attempt: int, start: int = 2, end: int = 10, conclusion: str = "success") -> dict:
+        identifier = 1000 * attempt + len(self.jobs[attempt]) + 1
+        job = {
+            "id": identifier, "name": name, "status": "completed", "conclusion": conclusion,
+            "run_id": 19, "run_attempt": attempt, "head_sha": self.source,
+            "started_at": self.time(attempt, start), "completed_at": self.time(attempt, end),
+            "runner_id": identifier, "runner_name": f"runner {identifier}",
+            "steps": [] if conclusion == "cancelled" else [{"name": "run"}],
+        }
+        self.jobs[attempt].append(job)
+        return job
+
+    def carry(self, job: dict, attempt: int) -> dict:
+        row = dict(job, id=1000 * attempt + len(self.jobs[attempt]) + 1, run_attempt=attempt)
+        self.jobs[attempt].append(row)
+        return row
+
+    def artifact(self, name: str, created: str) -> dict:
+        artifact = {
+            "name": name, "id": 31 + len(self.artifacts), "expired": False,
+            "workflow_run": {"id": 19, "head_sha": self.source}, "created_at": created,
+            "digest": "sha256:" + "6" * 64,
+        }
+        self.artifacts.append(artifact)
+        return artifact
+
+    def upload(self, artifact: dict, entries: list[tuple[str, str]]) -> None:
+        data = zip_bytes(entries)
+        artifact["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+        self.archives[artifact["id"]] = data
+
+    def cell_record(self, cell: str) -> dict:
+        lifecycle = {"initial_pid": 101, "kill_signal": 9, "resume_pid": 202,
+                     "remote_value_applied": True, "server_resumed_write_verified": True}
+        if cell == SERVER:
+            hashes = [self.hashes[role] for role in ("pg-extension", "adapter", "seed-tool")]
+            lifecycle.update(kind="server", push_digest="4" * 64, replay_equal=True)
+        else:
+            hashes = [sealed_result.digest(self.path) if "IOS" in cell else self.hashes["kotlin-maven"]]
+            if cell.startswith("SUP-RN-"):
+                hashes.append(self.hashes["react-native-npm"])
+            lifecycle.update(durable_pending_before_kill=1, durable_pending_after_resume=0)
+        return {
+            "schema_version": 2, "cell_id": cell, "source_commit": self.source, "status": "passed",
+            "artifact_hashes": hashes, "lifecycle": {"status": "passed", "terminal": True, "test_count": 1},
+            "environment": self.environments[cell], "process_lifecycle": lifecycle,
+        }
+
+    def upgrade_record(self, cell: str) -> dict:
+        hashes = sealed_result.expected_candidate_hashes(self.path.parent, self.manifest, repo_root=ROOT)
+        return {
+            "schema_version": 1, "package_job_cell_id": cell, "source": self.source,
+            "sealed_manifest_sha256": sealed_result.digest(self.path), "candidate_package_hashes": hashes[cell],
+            "upgrade_environment": sealed_result.UPGRADE_ENVIRONMENTS[cell],
+            "predecessor_version": sealed_result.PREDECESSOR_VERSION,
+            "predecessor_swift_revision": sealed_result.PREDECESSOR_SWIFT_REVISION if cell == "SUP-IOS-CURRENT-001" else None,
+            "tested_package_hashes": {"predecessor": "b" * 64, "candidate": "c" * 64},
+            "status": "passed", "test": sealed_result.TEST, "test_count": 1,
+        }
+
+    def request_json(self, url: str, token: str) -> dict:
+        assert token == "fixture-token"
+        base = "https://api.github.com/repos/trainstar/synchro/actions/runs/19"
+        if url == base:
+            self.run_reads += 1
+            return self.run if self.run_reads == 1 else self.final
+        path = url.removeprefix(base)
+        if re.fullmatch(r"/attempts/\d+", path):
+            return self.attempts[int(path.split("/")[-1])]
+        match = re.fullmatch(r"/(?:attempts/(\d+)/jobs|artifacts)\?per_page=100&page=(\d+)", path)
+        assert match, url
+        attempt, page = match.groups()
+        key, items = ("jobs", self.jobs[int(attempt)]) if attempt else ("artifacts", self.artifacts)
+        start = (int(page) - 1) * 100
+        return {key: items[start:start + 100], "total_count": self.totals.get(key, len(items))}
+
+    def download(self, url: str, token: str) -> bytes:
+        assert token == "fixture-token"
+        return self.archives[int(url.split("/")[-2])]
+
+    def recover(self) -> dict:
+        with mock.patch.object(release_publish, "request_json", side_effect=self.request_json), mock.patch.object(
+            release_publish, "request_bytes", side_effect=self.download
+        ):
+            return release_publish.recover_package_cells(ROOT, self.path, "trainstar/synchro", "19", self.output, "fixture-token")
 
 
 class PublicationStateTests(unittest.TestCase):
@@ -225,131 +372,307 @@ class PublicationStateTests(unittest.TestCase):
                         with self.assertRaises(release_publish.PublicationError):
                             release_publish.successful_ci_run("trainstar/synchro", self.commit, "fixture-token")
 
+    def recovery(self, owner: int = 1, latest: int = 1) -> RecoveryRun:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return RecoveryRun(Path(directory.name), owner, latest)
+
+    def assert_recovery_rejected(self, run: RecoveryRun) -> None:
+        with self.assertRaises(release_publish.PublicationError):
+            run.recover()
+        self.assertEqual(list(run.output.rglob("*")), [])
+
     def test_recover_package_cells_reuses_only_valid_original_evidence(self) -> None:
-        cell = "SUP-PG-LINUX-X64-001"
-        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        hashes = {role: str(index) * 64 for index, role in enumerate(
-            ("pg-extension", "adapter", "seed-tool"), start=1
-        )}
-        manifest = {
-            "build": {"run_id": "19", "run_attempt": 1},
-            "source": {"commit": source},
-            "resolved_support_cells": valid_records(),
-            "distributions": [
-                {"role": role, "kind": "file", "sha256": digest} for role, digest in hashes.items()
-            ],
-        }
-        record = {
-            "schema_version": 2,
-            "cell_id": cell,
-            "source_commit": source,
-            "status": "passed",
-            "artifact_hashes": list(hashes.values()),
-            "lifecycle": {"status": "passed", "terminal": True, "test_count": 1},
-            "environment": valid_records()[0]["environment"],
-            "process_lifecycle": {
-                "kind": "server", "initial_pid": 101, "kill_signal": 9, "resume_pid": 202,
-                "push_digest": "4" * 64, "replay_equal": True,
-                "remote_value_applied": True, "server_resumed_write_verified": True,
-            },
-        }
-        owner = {
-            "status": "completed", "path": ".github/workflows/release.yml",
-            "event": "workflow_dispatch", "head_sha": source,
-            "head_repository": {"full_name": "trainstar/synchro"},
-        }
-        successful_job = {"id": 7, "name": "package server Ubuntu 24.04 x64", "conclusion": "success",
-                          "run_id": 19, "run_attempt": 1,
-                          "started_at": "2026-10-25T19:00:00Z", "completed_at": "2026-10-25T19:10:00Z"}
-        cases = (
-            ("valid", None),
-            ("failed job", "rerun"),
-            ("no job", "no successful job"),
-            ("wrong owner", "owner differs"),
-            ("wrong attempt", "no successful job"),
-            ("later artifact", "execution differs"),
-            ("wrong source", "original completed candidate owner"),
-            ("wrong record source", "did not validate"),
-            ("wrong digest", "digest differs"),
-            ("wrong manifest", "did not validate"),
-            ("ambiguous artifacts", "ambiguous evidence"),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for label, failure in cases:
-                with self.subTest(case=label):
-                    selected_manifest = copy.deepcopy(manifest)
-                    selected_record = copy.deepcopy(record)
-                    selected_owner = copy.deepcopy(owner)
-                    jobs = [successful_job]
-                    if label == "failed job":
-                        jobs = [{**successful_job, "conclusion": "failure"}]
-                    elif label == "wrong attempt":
-                        jobs = [{**successful_job, "run_attempt": 2}]
-                    elif label == "no job":
-                        jobs = []
-                    elif label == "wrong source":
-                        selected_owner["head_sha"] = "b" * 40
-                    elif label == "wrong record source":
-                        selected_record["source_commit"] = "b" * 40
-                    elif label == "wrong manifest":
-                        selected_manifest["distributions"][0]["sha256"] = "5" * 64
-                    archive_stream = io.BytesIO()
-                    with zipfile.ZipFile(archive_stream, "w") as archive:
-                        archive.writestr(f"{cell}.json", json.dumps(selected_record))
-                    archive_bytes = archive_stream.getvalue()
-                    artifact = {
-                        "name": "package-evidence-server", "id": 31, "expired": False,
-                        "workflow_run": {"id": 19, "head_sha": source},
-                        "created_at": "2026-10-25T19:09:00Z",
-                        "digest": "sha256:" + hashlib.sha256(archive_bytes).hexdigest(),
-                    }
-                    if label == "wrong owner":
-                        artifact["workflow_run"]["id"] = 20
-                    elif label == "later artifact":
-                        artifact["created_at"] = "2026-10-25T20:09:00Z"
-                    elif label == "wrong digest":
-                        artifact["digest"] = "sha256:" + "0" * 64
-                    artifacts = [artifact, artifact] if label == "ambiguous artifacts" else [artifact]
-                    manifest_path = root / f"{label.replace(' ', '-')}-manifest.json"
-                    manifest_path.write_text(json.dumps(selected_manifest), encoding="utf-8")
-                    output_dir = root / label.replace(" ", "-")
+        run = self.recovery()
+        result = run.recover()
+        self.assertEqual(result["accepted_cells"], [SERVER])
+        self.assertEqual(result["rejected_failed_cells"], [])
+        self.assertEqual(result["owner_run_id"], "19")
+        self.assertEqual(json.loads((run.output / "cells" / f"{SERVER}.json").read_text()), run.record)
 
-                    def request_json(url: str, token: str | None = None) -> dict:
-                        self.assertEqual(token, "fixture-token")
-                        if url.endswith("/actions/runs/19"):
-                            return selected_owner
-                        if "/actions/runs/19/attempts/1/jobs?" in url:
-                            return {"jobs": jobs}
-                        if "/actions/runs/19/artifacts?" in url:
-                            return {"artifacts": artifacts}
-                        self.fail(f"Unexpected acquisition URL: {url}")
+        for conclusion in ("failure", "timed_out", "cancelled"):
+            with self.subTest(failed_job=conclusion):
+                run = self.recovery()
+                run.server["conclusion"] = conclusion
+                run.archives.clear()
+                result = run.recover()
+                self.assertEqual(result["accepted_cells"], [])
+                self.assertIn(SERVER, result["missing_cells"])
+                self.assertEqual(result["rejected_failed_cells"], [
+                    {"cell_id": SERVER, "job_id": run.server["id"], "conclusion": conclusion, "run_attempt": 1}
+                ])
 
-                    with mock.patch.object(release_publish, "request_json", side_effect=request_json), mock.patch.object(
-                        release_publish, "request_bytes", return_value=archive_bytes
-                    ):
-                        if failure is None:
-                            result = release_publish.recover_package_cells(
-                                ROOT, manifest_path, "trainstar/synchro", "19", output_dir, "fixture-token"
-                            )
-                            self.assertEqual(result["accepted_cells"], [cell])
-                            self.assertEqual(result["rejected_failed_cells"], [])
-                            self.assertEqual(result["owner_run_id"], "19")
-                            self.assertEqual(json.loads((output_dir / "cells" / f"{cell}.json").read_text()), record)
-                        elif failure == "rerun":
-                            result = release_publish.recover_package_cells(
-                                ROOT, manifest_path, "trainstar/synchro", "19", output_dir, "fixture-token"
-                            )
-                            self.assertEqual(result["accepted_cells"], [])
-                            self.assertIn(cell, result["missing_cells"])
-                            self.assertEqual(len(result["rejected_failed_cells"]), 1)
-                            self.assertEqual(result["rejected_failed_cells"][0]["cell_id"], cell)
-                            self.assertEqual(result["rejected_failed_cells"][0]["conclusion"], "failure")
-                        else:
-                            with self.assertRaisesRegex(release_publish.PublicationError, failure):
-                                release_publish.recover_package_cells(
-                                    ROOT, manifest_path, "trainstar/synchro", "19", output_dir, "fixture-token"
-                                )
+        for label, change in (
+            ("no job", lambda r: r.jobs[1].remove(r.server)),
+            ("wrong owner", lambda r: r.evidence["workflow_run"].update(id=20)),
+            ("wrong attempt", lambda r: r.server.update(run_attempt=2)),
+            ("later artifact", lambda r: r.evidence.update(created_at=r.time(1, 11))),
+            ("wrong source", lambda r: r.run.update(head_sha="b" * 40)),
+            ("wrong record source", lambda r: r.upload(r.evidence, [
+                (f"{SERVER}.json", json.dumps(dict(r.record, source_commit="b" * 40)))])),
+            ("wrong digest", lambda r: r.evidence.update(digest="sha256:" + "0" * 64)),
+            ("wrong manifest", lambda r: r.manifest["distributions"][0].update(sha256="5" * 64)),
+            ("ambiguous artifacts", lambda r: r.artifacts.append(dict(r.evidence, id=99))),
+        ):
+            with self.subTest(case=label):
+                run = self.recovery()
+                change(run)
+                run.path.write_text(json.dumps(run.manifest))
+                self.assert_recovery_rejected(run)
+
+    def test_recovery_retains_real_executions_across_three_attempts(self) -> None:
+        run = self.recovery(latest=3)
+        failed = run.job(f"package {ANDROID_MIN}", 1, conclusion="failure")
+        rejected = run.artifact(f"package-evidence-{ANDROID_MIN}", failed["completed_at"])
+        run.upload(rejected, [("failed.json", "{}")])
+        cancelled = [run.job(f"package {RN_IOS}", attempt, conclusion="cancelled") for attempt in (1, 2)]
+        winners = {SERVER: (run.server, run.evidence)}
+        for cell in sorted(set(run.environments) - {SERVER}):
+            attempt = {ANDROID_MIN: 2, RN_IOS: 3}.get(cell, 1)
+            job = run.job(f"package {cell}", attempt)
+            artifact = run.artifact(f"package-evidence-{cell}", job["started_at"])
+            entries = [(f"cells/{cell}.json", json.dumps(run.cell_record(cell))),
+                       (f"cells/{cell}.json.environments/initial.json", "{}"),
+                       (f"cells/{cell}.json.environments/resume-identity.json", "{}")]
+            if cell in sealed_result.CELLS:
+                entries.append((f"upgrades/{cell}.json", json.dumps(run.upgrade_record(cell))))
+            run.upload(artifact, entries)
+            winners[cell] = job, artifact
+        for attempt in (2, 3):
+            run.carry(run.seal, attempt)
+            for job, _ in winners.values():
+                if job["run_attempt"] < attempt:
+                    run.carry(job, attempt)
+        run.job("package gate", 3, conclusion="failure")
+        run.job("approve, publish, verify, and promote", 3, conclusion="failure")
+
+        result = run.recover()
+        self.assertEqual(len(winners), 9)
+        self.assertEqual(result["accepted_cells"], sorted(winners))
+        self.assertEqual(result["missing_cells"], [])
+        self.assertEqual(result["source_commit"], run.source)
+        self.assertEqual(result["manifest_sha256"], sealed_result.digest(run.path))
+        self.assertEqual(result["lineage"], [
+            {"cell_id": cell, "artifact_id": str(artifact["id"]), "artifact_digest": artifact["digest"],
+             "job_id": job["id"], "run_attempt": job["run_attempt"]}
+            for cell, (job, artifact) in sorted(winners.items())
+        ])
+        self.assertEqual(result["rejected_failed_cells"], [
+            {"cell_id": ANDROID_MIN, "job_id": failed["id"], "conclusion": "failure", "run_attempt": 1},
+            *[{"cell_id": RN_IOS, "job_id": job["id"], "conclusion": "cancelled", "run_attempt": job["run_attempt"]}
+              for job in cancelled],
+        ])
+        self.assertEqual({p.name for p in (run.output / "cells").iterdir()}, {f"{cell}.json" for cell in winners})
+        self.assertEqual(len(list((run.output / "upgrades").iterdir())), 4)
+        sealed_result.verify_all(run.path.parent, run.output)
+
+    def test_recovery_owner_can_seal_in_second_attempt(self) -> None:
+        run = self.recovery(owner=2, latest=3)
+        del run.server["runner_id"], run.server["runner_name"]
+        run.carry(run.seal, 3)
+        run.carry(run.server, 3)
+        result = run.recover()
+        self.assertEqual(result["accepted_cells"], [SERVER])
+        self.assertEqual(result["lineage"][0]["job_id"], run.server["id"])
+        self.assertEqual(result["lineage"][0]["run_attempt"], 2)
+
+    def test_recovery_paginates_jobs_and_artifacts_and_checks_totals(self) -> None:
+        run = self.recovery()
+        padding = [{"id": i, "name": "unrelated"} for i in range(5000, 5100)]
+        run.jobs[1][:0] = padding
+        run.artifacts[:0] = padding
+        self.assertEqual(run.recover()["accepted_cells"], [SERVER])
+        for key in ("jobs", "artifacts"):
+            for count in (104, "2", True, None):
+                with self.subTest(key=key, count=count):
+                    run = self.recovery()
+                    items = run.jobs[1] if key == "jobs" else run.artifacts
+                    items[:0] = padding
+                    run.totals[key] = count
+                    self.assert_recovery_rejected(run)
+            with self.subTest(duplicate=key):
+                run = self.recovery()
+                items = run.jobs[1] if key == "jobs" else run.artifacts
+                items[:0] = padding
+                items.append(padding[0])
+                self.assert_recovery_rejected(run)
+
+    def test_recovery_missing_expired_or_superseded_pass_must_rerun(self) -> None:
+        for label in ("missing", "expired", "later failure"):
+            with self.subTest(case=label):
+                run = self.recovery(latest=2)
+                if label == "missing":
+                    run.artifacts.remove(run.evidence)
+                elif label == "expired":
+                    run.evidence["expired"] = True
+                else:
+                    later = run.job(run.server["name"], 2, conclusion="failure")
+                    run.artifact(run.evidence["name"], later["started_at"])
+                run.archives.clear()
+                result = run.recover()
+                self.assertIn(SERVER, result["missing_cells"])
+                self.assertEqual(result["accepted_cells"], [])
+                self.assertEqual(result["lineage"], [])
+                self.assertEqual(list(run.output.rglob("*")), [])
+                if label == "later failure":
+                    self.assertEqual(result["rejected_failed_cells"][0]["run_attempt"], 2)
+
+    def test_recovery_rejects_invalid_identity_seal_and_job_windows(self) -> None:
+        for label, change in (
+            ("wrong manifest run", lambda r: r.manifest["build"].update(run_id=20)),
+            ("boolean owner attempt", lambda r: r.manifest["build"].update(run_attempt=True)),
+            ("wrong seal attempt", lambda r: r.manifest["build"].update(run_attempt=2)),
+            ("future owner", lambda r: r.manifest["build"].update(run_attempt=3)),
+            ("boolean latest attempt", lambda r: r.run.update(run_attempt=True)),
+            ("wrong attempt ID", lambda r: r.attempts[1].update(id=20)),
+            ("wrong attempt number", lambda r: r.attempts[2].update(run_attempt=1)),
+            ("wrong attempt SHA", lambda r: r.attempts[2].update(head_sha="f" * 40)),
+            ("wrong attempt repository", lambda r: r.attempts[2].update(head_repository={"full_name": "other/repo"})),
+            ("different workflow", lambda r: r.attempts[2].update(path=".github/workflows/ci.yml")),
+            ("different event", lambda r: r.attempts[2].update(event="push")),
+            ("incomplete attempt", lambda r: r.attempts[2].update(status="in_progress")),
+            ("decreasing attempts", lambda r: r.attempts[1].update(run_started_at=r.time(2, 1))),
+            ("non UTC", lambda r: r.attempts[2].update(run_started_at="2026-10-25T02:00:00+02:00")),
+            ("no seal", lambda r: r.jobs[1].remove(r.seal)),
+            ("failed seal", lambda r: r.seal.update(conclusion="failure")),
+            ("reseal", lambda r: r.job(r.seal["name"], 2)),
+            ("expired receipt", lambda r: r.receipt.update(expired=True)),
+            ("missing sealed release", lambda r: r.artifacts.remove(r.sealed)),
+            ("second receipt", lambda r: r.artifacts.append(dict(r.receipt, id=90))),
+            ("late seal artifact", lambda r: r.sealed.update(created_at=r.time(1, 3))),
+            ("wrong receipt SHA", lambda r: r.receipt["workflow_run"].update(head_sha="0" * 40)),
+            ("wrong seal run", lambda r: r.sealed["workflow_run"].update(id=21)),
+            ("bad receipt digest", lambda r: r.receipt.update(digest="invalid")),
+            ("wrong job SHA", lambda r: r.server.update(head_sha="b" * 40)),
+            ("wrong job run", lambda r: r.server.update(run_id=21)),
+            ("boolean job attempt", lambda r: r.server.update(run_attempt=True)),
+            ("invalid job ID", lambda r: r.server.update(id=0)),
+            ("incomplete job", lambda r: r.server.update(status="in_progress")),
+            ("reversed job", lambda r: r.server.update(started_at=r.time(1, 11))),
+            ("naive job time", lambda r: r.server.update(started_at=r.time(1, 2)[:-1])),
+            ("before seal", lambda r: r.server.update(started_at=r.time(1, 1))),
+            ("early first attempt", lambda r: r.seal.update(started_at=r.time(0, 59))),
+            ("crossing attempts", lambda r: r.server.update(completed_at=r.time(2, 1))),
+            ("start in next attempt", lambda r: r.server.update(started_at=r.time(2, 0), completed_at=r.time(2, 0))),
+            ("duplicate job", lambda r: r.job(r.server["name"], 1, conclusion="failure")),
+            ("two real successes", lambda r: r.job(r.server["name"], 2)),
+            ("runner differs", lambda r: r.carry(r.server, 2).update(runner_id=100)),
+            ("runner name differs", lambda r: r.carry(r.server, 2).update(runner_name="other")),
+            ("runner missing", lambda r: r.carry(r.server, 2).pop("runner_name")),
+            ("no prior match", lambda r: r.carry(r.server, 2).update(started_at=r.time(1, 3))),
+            ("zero steps", lambda r: r.server.update(conclusion="cancelled", steps=[])),
+            ("invalid artifact ID", lambda r: r.evidence.update(id=0)),
+            ("invalid artifact time", lambda r: r.evidence.update(created_at="invalid")),
+            ("new attempt", lambda r: r.final.update(run_attempt=3)),
+            ("restarted", lambda r: r.final.update(status="in_progress")),
+        ):
+            with self.subTest(case=label):
+                run = self.recovery(latest=2)
+                change(run)
+                run.path.write_text(json.dumps(run.manifest))
+                self.assert_recovery_rejected(run)
+
+    def test_recovery_rejects_artifact_at_shared_execution_boundary(self) -> None:
+        run = self.recovery(latest=2)
+        boundary = run.attempts[2]["run_started_at"]
+        run.server.update(conclusion="failure", completed_at=boundary)
+        run.job(run.server["name"], 2, start=0)
+        run.evidence.update(created_at=boundary)
+        self.assert_recovery_rejected(run)
+
+    def test_recovery_checks_manifest_again_after_staging(self) -> None:
+        run = self.recovery()
+        request = run.request_json
+
+        def mutate_manifest(url, token):
+            result = request(url, token)
+            if run.run_reads == 2:
+                run.path.write_text(run.path.read_text() + "\n")
+            return result
+
+        run.request_json = mutate_manifest
+        self.assert_recovery_rejected(run)
+
+    def test_recovery_rejects_ambiguous_or_unsafe_archives(self) -> None:
+        for extra in (f"cells/{SERVER}.json", "other.json", "cells/other.json", f"upgrades/{SERVER}.json",
+                      "../file", "/absolute", "cells/../file", "cells\\file", "C:/file", f"{SERVER}.json"):
+            with self.subTest(extra=extra):
+                run = self.recovery()
+                data = json.dumps(run.record)
+                entries = [(f"{SERVER}.json", data), (extra, data)]
+                if extra == f"{SERVER}.json":
+                    with self.assertWarns(UserWarning):
+                        run.upload(run.evidence, entries)
+                else:
+                    run.upload(run.evidence, entries)
+                self.assert_recovery_rejected(run)
+
+    def test_recovery_discards_staged_cells_on_invalid_later_evidence(self) -> None:
+        for case in ("duplicate cell key", "duplicate upgrade key", "missing upgrade", "invalid upgrade",
+                     "additional upgrade", "digest mismatch"):
+            with self.subTest(case=case):
+                run = self.recovery()
+                job = run.job(f"package {RN_IOS}", 1)
+                artifact = run.artifact(f"package-evidence-{RN_IOS}", job["completed_at"])
+                cell = json.dumps(run.cell_record(RN_IOS))
+                upgrade_record = run.upgrade_record(RN_IOS)
+                if case == "invalid upgrade":
+                    upgrade_record["sealed_manifest_sha256"] = "0" * 64
+                upgrade = json.dumps(upgrade_record)
+                if case == "duplicate cell key":
+                    cell = '{"status":"failed",' + cell[1:]
+                elif case == "duplicate upgrade key":
+                    upgrade = '{"test_count":0,' + upgrade[1:]
+                entries = [(f"cells/{RN_IOS}.json", cell)]
+                if case != "missing upgrade":
+                    entries.append((f"upgrades/{RN_IOS}.json", upgrade))
+                if case == "additional upgrade":
+                    entries.append(("upgrades/unexpected.json", upgrade))
+                run.upload(artifact, entries)
+                if case == "digest mismatch":
+                    run.archives[artifact["id"]] += b"changed"
+                self.assert_recovery_rejected(run)
+
+    def test_recovery_workflow_checks_each_archive_before_extraction(self) -> None:
+        command = textwrap.dedent("""
+            gh() {
+              case "$2" in
+                */runs/19) cat owner.json ;;
+                */runs/19/artifacts*) cat receipts.json ;;
+                */artifacts/31) cat sealed.json ;;
+                */artifacts/31/zip) cat sealed.zip ;;
+                */artifacts/32/zip) cat receipt.zip ;;
+                *) exit 1 ;;
+              esac
+            }
+        """) + release_step_command("Download recovery candidate")
+        for changed in (None, "receipt", "sealed"):
+            with self.subTest(changed=changed):
+                run = self.recovery()
+                root = run.path.parent
+                (root / "release-publish.py").symlink_to(ROOT / "scripts/release-publish.py")
+                (root / "owner.json").write_text(json.dumps(run.run))
+                run.manifest["build"]["workflow_path"] = run.run["path"]
+                run.upload(run.sealed, [("release-manifest.json", json.dumps(run.manifest))])
+                run.upload(run.receipt, [("sealed-release-receipt.json", json.dumps({
+                    "artifact_id": "31", "artifact_digest": run.sealed["digest"], "run_id": "19",
+                    "run_attempt": "1", "expires_at": "2099-01-01T00:00:00Z",
+                }))])
+                run.sealed["digest"] = run.sealed["digest"].removeprefix("sha256:")
+                (root / "sealed.json").write_text(json.dumps(run.sealed))
+                (root / "receipts.json").write_text(json.dumps({"artifacts": [run.receipt]}))
+                for name, artifact in (("receipt", run.receipt), ("sealed", run.sealed)):
+                    data = run.archives[artifact["id"]]
+                    (root / f"{name}.zip").write_bytes(data + (b"changed" if changed == name else b""))
+                result = subprocess.run(
+                    ["bash", "-c", command], cwd=root, capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "RUNNER_TEMP": str(root), "GITHUB_REPOSITORY": "trainstar/synchro",
+                         "GITHUB_RUN_ID": "20", "RESUME_RUN_ID": "19"},
+                )
+                self.assertEqual(result.returncode == 0, changed is None, result.stderr)
+                self.assertEqual((root / "recovery-receipt/sealed-release-receipt.json").exists(), changed != "receipt")
+                self.assertEqual((root / "recovery/release-manifest.json").exists(), changed is None)
+                self.assertEqual((root / "verified-sealed-receipt.json").exists(), changed is None)
 
     def test_ci_run_recovery_binds_exact_sealed_run_and_attempt(self) -> None:
         valid_run = {

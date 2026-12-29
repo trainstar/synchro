@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -486,121 +487,279 @@ def request_json(url: str, token: str | None = None) -> Any | None:
         raise PublicationError(f"response is not JSON: {url}") from error
 
 
+def fetch_paginated_collection(url: str, collection: str, token: str | None) -> list[dict]:
+    items = []
+    ids = set()
+    total = None
+    page = 1
+    while True:
+        response = request_json(f"{url}?per_page=100&page={page}", token)
+        if not isinstance(response, dict) or not isinstance(response.get(collection), list):
+            raise PublicationError(f"recovery {collection} response is invalid")
+        if "total_count" in response:
+            count = response["total_count"]
+            if type(count) is not int or count < 0 or (total is not None and total != count):
+                raise PublicationError(f"recovery {collection} count is invalid or changed")
+            total = count
+        batch = response[collection]
+        for item in batch:
+            if not isinstance(item, dict):
+                raise PublicationError(f"recovery {collection} item is invalid")
+            identifier = positive_identifier(item.get("id"), f"recovery {collection} ID")
+            if identifier in ids:
+                raise PublicationError(f"duplicate recovery {collection} ID {identifier}")
+            ids.add(identifier)
+            items.append(item)
+        if len(batch) > 100 or (total is not None and len(items) > total):
+            raise PublicationError(f"recovery {collection} exceeded the expected size")
+        if len(batch) < 100 or len(items) == total:
+            if total is not None and len(items) != total:
+                raise PublicationError(f"incomplete recovery {collection}")
+            return items
+        page += 1
+
+
+def recovery_time(value: Any, label: str) -> datetime.datetime:
+    timestamp = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)"
+    if isinstance(value, str) and re.fullmatch(timestamp, value):
+        try:
+            return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    raise PublicationError(f"invalid UTC timestamp for {label}")
+
+
+def validate_recovery_run(run: Any, repository: str, run_id: str, source: str) -> None:
+    if (not isinstance(run, dict) or run.get("status") != "completed"
+            or positive_identifier(run.get("id"), "recovery owner ID") != run_id
+            or run.get("path") != ".github/workflows/release.yml"
+            or run.get("event") != "workflow_dispatch" or run.get("head_sha") != source
+            or not isinstance(run.get("head_repository"), dict)
+            or run["head_repository"].get("full_name") != repository
+            or type(run.get("run_attempt")) is not int):
+        raise PublicationError("recovery requires the original completed candidate owner")
+
+
+def recovery_executions(jobs: dict[int, list[dict]], starts: dict[int, datetime.datetime],
+                        names: set[str], run_id: str, source: str) -> dict[str, list[dict]]:
+    """Keep the original execution when a rerun reports a copy with a new job ID."""
+    executions = {name: [] for name in names}
+    missing = object()
+
+    def identity(job: dict) -> tuple:
+        return (job["started_at"], job["completed_at"], job["conclusion"],
+                job.get("runner_id", missing), job.get("runner_name", missing))
+
+    for attempt in sorted(starts):
+        next_start = starts.get(attempt + 1)
+        for row in jobs[attempt]:
+            name = row.get("name")
+            if not isinstance(name, str) or name not in names:
+                continue
+            positive_identifier(row.get("id"), "recovery job ID")
+            if (str(row.get("run_id")) != run_id or type(row.get("run_attempt")) is not int
+                    or row["run_attempt"] != attempt or row.get("status") != "completed"
+                    or row.get("head_sha", source) != source or not isinstance(row.get("conclusion"), str)
+                    or (row.get("runner_id") is not None and type(row["runner_id"]) is not int)
+                    or (row.get("runner_name") is not None and not isinstance(row["runner_name"], str))
+                    or not isinstance(row.get("steps", []), list)):
+                raise PublicationError(f"invalid recovery job for {name} in attempt {attempt}")
+            started = recovery_time(row.get("started_at"), name)
+            completed = recovery_time(row.get("completed_at"), name)
+            if started > completed:
+                raise PublicationError(f"reversed execution window for {name}")
+            job = dict(row, started_at=started, completed_at=completed)
+            history = executions[name]
+            if started < starts[attempt]:
+                matches = [prior for prior in history
+                           if prior["run_attempt"] < attempt and identity(prior) == identity(job)]
+                if len(matches) != 1:
+                    raise PublicationError(f"unexplained earlier execution for {name} in attempt {attempt}")
+                continue
+            if next_start is not None and (started >= next_start or completed > next_start):
+                raise PublicationError(f"execution crosses attempt boundary for {name}")
+            if history and history[-1]["run_attempt"] == attempt:
+                raise PublicationError(f"duplicate execution for {name} in attempt {attempt}")
+            history.append(job)
+    return executions
+
+
+def match_recovery_artifacts(artifacts: list[dict], name: str, jobs: list[dict],
+                             run_id: str, source: str) -> dict[int, dict]:
+    """Associate every live artifact with exactly one real producer attempt."""
+    matched = {}
+    for artifact in artifacts:
+        if artifact.get("name") != name or artifact.get("expired") is not False:
+            continue
+        owner = artifact.get("workflow_run")
+        if not isinstance(owner, dict) or str(owner.get("id")) != run_id or owner.get("head_sha") != source:
+            raise PublicationError(f"recovery evidence owner differs for {name}")
+        normalize_sha256(artifact.get("digest"), f"{name} digest")
+        created = recovery_time(artifact.get("created_at"), name)
+        producers = [
+            job for job in jobs if job["started_at"] <= created <= job["completed_at"]
+            and not (job["conclusion"] == "cancelled" and not job.get("steps"))
+        ]
+        if len(producers) != 1:
+            raise PublicationError(f"recovery evidence execution differs for {name}")
+        attempt = producers[0]["run_attempt"]
+        if attempt in matched:
+            raise PublicationError(f"recovery has ambiguous evidence for {name} in attempt {attempt}")
+        matched[attempt] = artifact
+    return matched
+
+
+def select_package_evidence(cell: str, jobs: list[dict], artifacts: list[dict],
+                            run_id: str, source: str) -> tuple[dict, dict] | None:
+    name = "package-evidence-server" if cell == "SUP-PG-LINUX-X64-001" else f"package-evidence-{cell}"
+    matched = match_recovery_artifacts(artifacts, name, jobs, run_id, source)
+    successes = [job for job in jobs if job["conclusion"] == "success"]
+    if len(successes) > 1:
+        raise PublicationError(f"multiple successful executions for {cell}")
+    if not successes or jobs[-1]["conclusion"] != "success":
+        return None
+    winner = successes[0]
+    artifact = matched.get(winner["run_attempt"])
+    return (winner, artifact) if artifact is not None else None
+
+
+def recovery_verifier(path: str) -> Any:
+    # The dispatch checkout supplies the verifiers even after switching to the sealed source.
+    script = Path(__file__).resolve().parents[1] / "verification" / path
+    spec = importlib.util.spec_from_file_location(f"recovery_{script.stem}", script)
+    if not script.is_file() or not spec or not spec.loader:
+        raise PublicationError(f"missing recovery verifier {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def stage_package_evidence(data: bytes, cell: str, repo_root: Path, release_manifest: Path,
+                           verifier: Any, upgrades: Any, stage: Path) -> None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate ZIP member")
+            cell_names = {f"{cell}.json", f"cells/{cell}.json"}
+            records = cell_names.intersection(names)
+            if len(records) != 1:
+                raise ValueError("expected exactly one cell record")
+            record_path = records.pop()
+            upgrade_path = f"upgrades/{cell}.json" if upgrades and cell in upgrades.CELLS else None
+            sidecars = {"environment", f"{record_path}.environments"}
+            for member in archive.infolist():
+                name = member.filename
+                if (name != member.orig_filename or name.startswith("/") or "\\" in name or ".." in name.split("/")
+                        or re.match(r"^[a-zA-Z]:", name)):
+                    raise ValueError("unsafe ZIP path")
+                if (name.endswith(".json") and name not in (record_path, upgrade_path)
+                        and name.rpartition("/")[0] not in sidecars):
+                    raise ValueError(f"unexpected JSON record {name}")
+            cell_data = archive.read(record_path)
+            upgrade_data = archive.read(upgrade_path) if upgrade_path else None
+        unique = verifier.support_environments.reject_duplicate_members
+        record = json.loads(cell_data, object_pairs_hook=unique)
+        verifier.validate_manifest_cell(repo_root, cell, record, release_manifest)
+        if upgrade_data is not None:
+            upgrade_record = json.loads(upgrade_data, object_pairs_hook=unique)
+            upgrades.verify_record(upgrade_record, cell, release_manifest, repo_root=repo_root)
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.CalledProcessError,
+            zipfile.BadZipFile, zlib.error) as error:
+        raise PublicationError(f"recovery evidence did not validate for {cell}: {error}") from error
+    for directory, content in (("cells", cell_data), ("upgrades", upgrade_data)):
+        if content is not None:
+            (stage / directory).mkdir(exist_ok=True)
+            (stage / directory / f"{cell}.json").write_bytes(content)
+
+
 def recover_package_cells(repo_root: Path, release_manifest: Path, repository: str, run_id: str,
                           output_dir: Path, token: str | None) -> dict[str, Any]:
     """Retain verified successful cells from the original sealed owner."""
     run_id = positive_identifier(run_id, "recovery run ID")
+    manifest_sha256 = sha256_file(release_manifest)
     manifest = load_json(release_manifest, "release manifest")
-    source = manifest["source"]["commit"]
-    build = manifest.get("build", {})
-    if str(build.get("run_id")) != run_id or type(build.get("run_attempt")) is not int or build["run_attempt"] < 1:
+    identity = manifest.get("source") if isinstance(manifest, dict) else None
+    source = identity.get("commit") if isinstance(identity, dict) else None
+    if not isinstance(source, str) or not COMMIT.fullmatch(source):
+        raise PublicationError("invalid recovery source commit")
+    build = manifest.get("build")
+    if (not isinstance(build, dict) or str(build.get("run_id")) != run_id
+            or type(build.get("run_attempt")) is not int or build["run_attempt"] < 1):
         raise PublicationError("recovery manifest belongs to another artifact owner")
     owner_attempt = build["run_attempt"]
-    run = request_json(f"https://api.github.com/repos/{repository}/actions/runs/{run_id}", token)
-    if (not isinstance(run, dict) or run.get("status") != "completed"
-            or run.get("path") != ".github/workflows/release.yml"
-            or run.get("event") != "workflow_dispatch" or run.get("head_sha") != source
-            or run.get("head_repository", {}).get("full_name") != repository):
-        raise PublicationError("recovery requires the original completed candidate owner")
-    spec = importlib.util.spec_from_file_location(
-        "recovery_packaged_smoke", Path(__file__).resolve().parents[1] / "verification/packaged_smoke.py")
-    assert spec and spec.loader
-    verifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(verifier)
+    actions = f"https://api.github.com/repos/{repository}/actions"
+    run_url = f"{actions}/runs/{run_id}"
+    run = request_json(run_url, token)
+    validate_recovery_run(run, repository, run_id, source)
+    latest_attempt = run["run_attempt"]
+    if latest_attempt < owner_attempt:
+        raise PublicationError("recovery owner attempt has not completed")
+
+    starts = {}
+    jobs = {}
+    for attempt in range(1, latest_attempt + 1):
+        url = f"{run_url}/attempts/{attempt}"
+        current = request_json(url, token)
+        validate_recovery_run(current, repository, run_id, source)
+        starts[attempt] = recovery_time(current.get("run_started_at"), f"attempt {attempt}")
+        if current["run_attempt"] != attempt or (attempt > 1 and starts[attempt] < starts[attempt - 1]):
+            raise PublicationError(f"invalid recovery attempt {attempt}")
+        jobs[attempt] = fetch_paginated_collection(f"{url}/jobs", "jobs", token)
+    artifacts = fetch_paginated_collection(f"{run_url}/artifacts", "artifacts", token)
+
+    verifier = recovery_verifier("packaged_smoke.py")
+    upgrades = None
+    if "release-test-upgrade:" in (repo_root / "Makefile").read_text():
+        upgrades = recovery_verifier("consumers/upgrade/sealed_result.py")
     required = set(verifier.required_cells(repo_root))
-    jobs = []
-    artifacts = []
-    for collection, target in (("jobs", jobs), ("artifacts", artifacts)):
-        page = 1
-        while True:
-            path = f"attempts/{owner_attempt}/jobs" if collection == "jobs" else collection
-            response = request_json(
-                f"https://api.github.com/repos/{repository}/actions/runs/{run_id}/{path}?per_page=100&page={page}", token)
-            if not isinstance(response, dict) or not isinstance(response.get(collection), list):
-                raise PublicationError(f"recovery {collection} response is invalid")
-            target.extend(response[collection])
-            if len(response[collection]) < 100:
-                break
-            page += 1
+    package_names = {cell: "package server Ubuntu 24.04 x64" if cell == "SUP-PG-LINUX-X64-001"
+                     else f"package {cell}" for cell in required}
+    seal_name = "seal or restore candidate"
+    executions = recovery_executions(jobs, starts, set(package_names.values()) | {seal_name}, run_id, source)
+    seals = executions[seal_name]
+    if len(seals) != 1 or seals[0]["run_attempt"] != owner_attempt or seals[0]["conclusion"] != "success":
+        raise PublicationError("recovery requires one successful seal in the owner attempt")
+    for name in ("sealed-release", "publication-sealed-candidate"):
+        if not match_recovery_artifacts(artifacts, name, seals, run_id, source):
+            raise PublicationError(f"missing live {name} artifact")
+
     accepted = []
     rejected_failed_cells = []
     lineage = []
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for cell in sorted(required):
-        name = "package-evidence-server" if cell == "SUP-PG-LINUX-X64-001" else f"package-evidence-{cell}"
-        job_name = "package server Ubuntu 24.04 x64" if cell == "SUP-PG-LINUX-X64-001" else f"package {cell}"
-        attempt_jobs = [
-            j for j in jobs
-            if j.get("name") == job_name
-            and str(j.get("run_id")) == run_id
-            and j.get("run_attempt") == owner_attempt
-        ]
-        producers = [j for j in attempt_jobs if j.get("conclusion") == "success"]
-        matches = [a for a in artifacts if a.get("name") == name and a.get("expired") is False]
-        if not producers and len(attempt_jobs) == 1 and attempt_jobs[0].get("conclusion") in {"failure", "cancelled", "timed_out"}:
-            rejected_failed_cells.append({
-                "cell_id": cell,
-                "job_id": attempt_jobs[0].get("id"),
-                "conclusion": attempt_jobs[0].get("conclusion"),
-                "run_attempt": owner_attempt,
-            })
-            continue
-        if not matches:
-            continue
-        if len(matches) != 1:
-            raise PublicationError(f"recovery has ambiguous evidence for {cell}")
-        if len(producers) != 1:
-            raise PublicationError(f"recovery evidence has no successful job for {cell}")
-        artifact = matches[0]
-        if (str(artifact.get("workflow_run", {}).get("id")) != run_id
-                or artifact.get("workflow_run", {}).get("head_sha") != source):
-            raise PublicationError(f"recovery evidence owner differs for {cell}")
-        producer = producers[0]
-        try:
-            created = datetime.datetime.fromisoformat(artifact["created_at"].replace("Z", "+00:00"))
-            started = datetime.datetime.fromisoformat(producer["started_at"].replace("Z", "+00:00"))
-            completed = datetime.datetime.fromisoformat(producer["completed_at"].replace("Z", "+00:00"))
-            if not started <= created <= completed:
-                raise ValueError("artifact is outside the original job execution")
-        except (KeyError, TypeError, ValueError) as error:
-            raise PublicationError(f"recovery evidence execution differs for {cell}") from error
-        artifact_id = positive_identifier(artifact.get("id"), "recovery evidence artifact ID")
-        archive_bytes = request_bytes(
-            f"https://api.github.com/repos/{repository}/actions/artifacts/{artifact_id}/zip", token)
-        if archive_bytes is None or sha256_bytes(archive_bytes) != normalize_sha256(artifact.get("digest"), "recovery evidence digest"):
-            raise PublicationError(f"recovery evidence digest differs for {cell}")
-        try:
-            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-                members = [n for n in archive.namelist() if n in {f"{cell}.json", f"cells/{cell}.json"}]
-                if len(members) != 1:
-                    raise PublicationError(f"recovery evidence record is missing for {cell}")
-                data = archive.read(members[0])
-                upgrade_data = archive.read(f"upgrades/{cell}.json") if f"upgrades/{cell}.json" in archive.namelist() else None
-            record = json.loads(data)
-            verifier.validate_manifest_cell(repo_root, cell, record, release_manifest)
-        except (ValueError, KeyError, zipfile.BadZipFile) as error:
-            raise PublicationError(f"recovery evidence did not validate for {cell}: {error}") from error
-        (output_dir / "cells").mkdir(exist_ok=True)
-        (output_dir / "cells" / f"{cell}.json").write_bytes(data)
-        if cell in {"SUP-IOS-CURRENT-001", "SUP-ANDROID-CURRENT-001", "SUP-RN-IOS-CURRENT-001", "SUP-RN-ANDROID-CURRENT-001"} and "release-test-upgrade:" in (repo_root / "Makefile").read_text():
-            if upgrade_data is None:
-                raise PublicationError(f"recovery upgrade evidence is missing for {cell}")
-            upgrade_spec = importlib.util.spec_from_file_location("recovery_upgrade", Path(__file__).resolve().parents[1] / "verification/consumers/upgrade/sealed_result.py")
-            assert upgrade_spec and upgrade_spec.loader
-            upgrades = importlib.util.module_from_spec(upgrade_spec)
-            upgrade_spec.loader.exec_module(upgrades)
-            upgrades.verify_record(json.loads(upgrade_data), cell, release_manifest, repo_root=repo_root)
-            (output_dir / "upgrades").mkdir(exist_ok=True)
-            (output_dir / "upgrades" / f"{cell}.json").write_bytes(upgrade_data)
-        accepted.append(cell)
-        lineage.append({"cell_id": cell, "artifact_id": artifact_id,
-                        "artifact_digest": artifact["digest"],
-                        "job_id": producer["id"], "run_attempt": owner_attempt})
-    return {"source_commit": source, "owner_run_id": run_id,
-            "manifest_sha256": sha256_file(release_manifest),
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir.parent) as temporary:
+        stage = Path(temporary) / "evidence"
+        stage.mkdir()
+        for cell in sorted(required):
+            producers = executions[package_names[cell]]
+            for job in producers:
+                if job["started_at"] < seals[0]["completed_at"]:
+                    raise PublicationError(f"package execution preceded the seal for {cell}")
+                if job["conclusion"] in {"failure", "cancelled", "timed_out"}:
+                    rejected_failed_cells.append({"cell_id": cell, "job_id": job["id"],
+                                                  "conclusion": job["conclusion"], "run_attempt": job["run_attempt"]})
+            selected = select_package_evidence(cell, producers, artifacts, run_id, source)
+            if selected is None:
+                continue
+            producer, artifact = selected
+            artifact_id = str(artifact["id"])
+            archive_bytes = request_bytes(f"{actions}/artifacts/{artifact_id}/zip", token)
+            if archive_bytes is None or sha256_bytes(archive_bytes) != normalize_sha256(artifact["digest"], cell):
+                raise PublicationError(f"recovery evidence digest differs for {cell}")
+            stage_package_evidence(archive_bytes, cell, repo_root, release_manifest, verifier, upgrades, stage)
+            accepted.append(cell)
+            lineage.append({"cell_id": cell, "artifact_id": artifact_id, "artifact_digest": artifact["digest"],
+                            "job_id": producer["id"], "run_attempt": producer["run_attempt"]})
+
+        final = request_json(run_url, token)
+        validate_recovery_run(final, repository, run_id, source)
+        if final["run_attempt"] != latest_attempt or sha256_file(release_manifest) != manifest_sha256:
+            raise PublicationError("owner attempt or release manifest changed during recovery")
+        stage.replace(output_dir)
+    return {"source_commit": source, "owner_run_id": run_id, "manifest_sha256": manifest_sha256,
             "accepted_cells": accepted, "missing_cells": sorted(required.difference(accepted)),
-            "rejected_failed_cells": rejected_failed_cells,
-            "lineage": lineage}
+            "rejected_failed_cells": rejected_failed_cells, "lineage": lineage}
 
 
 def verify_recovery_tooling(repo_root: Path, source_commit: str, dispatch_commit: str) -> None:
