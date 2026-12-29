@@ -413,7 +413,8 @@ jobs:
             clients/react-native/node_modules
             clients/react-native/example/node_modules
             clients/react-native/.yarn/install-state.gz
-          key: rn-deps-${{ runner.os }}-${{ hashFiles('clients/react-native/yarn.lock', 'clients/react-native/package.json', 'clients/react-native/example/package.json') }}
+            ~/Library/Detox
+          key: rn-ios-deps-${{ runner.os }}-xcode27-${{ hashFiles('clients/react-native/yarn.lock', 'clients/react-native/package.json', 'clients/react-native/example/package.json') }}
 
       - uses: dtolnay/rust-toolchain@c45f46d541e3dc26a86abfd256b18729ac90892f # 1.99.0
 
@@ -449,6 +450,7 @@ jobs:
         run: |
           corepack enable
           yarn install --immutable
+          (cd example && npx detox build-framework-cache)
 
       - name: Start local PostgreSQL
         run: |
