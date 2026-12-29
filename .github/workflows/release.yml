@@ -1494,7 +1494,8 @@ jobs:
           set -euo pipefail
           version="${{ needs.candidate.outputs.version }}"
           expected_commit="${{ needs.candidate.outputs.source_commit }}"
-          SYNCHRO_GO_CONSUMER_MODE=public make test-consumer-go
+          git show "$GITHUB_SHA:verification/consumers/go/test-consumer.sh" > "$RUNNER_TEMP/test-consumer-go.sh"
+          SYNCHRO_GO_CONSUMER_MODE=public sh "$RUNNER_TEMP/test-consumer-go.sh" "$GITHUB_WORKSPACE" "$version"
           git clone --quiet --depth 1 --branch "v$version" https://github.com/trainstar/synchro.git "$RUNNER_TEMP/public-swift"
           test "$(git -C "$RUNNER_TEMP/public-swift" rev-parse HEAD)" = "$expected_commit"
           swift package --package-path "$RUNNER_TEMP/public-swift" --disable-dependency-cache resolve

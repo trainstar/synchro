@@ -41,10 +41,12 @@ GOFLAGS=-modcacherw
 GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_NOSYSTEM=1
 export GOMODCACHE GOCACHE GOENV GOFLAGS GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
-cp "$consumer_root/go.mod" "$consumer_root/main.go" "$work_dir/"
-(cd "$work_dir" && GOWORK=off go mod edit -require="github.com/trainstar/synchro/api/go@v$version")
-(cd "$work_dir" && GOWORK=off go mod tidy)
-(cd "$work_dir" && GOWORK=off go list -m -json github.com/trainstar/synchro/api/go > "$work_dir/module.json")
+app_dir="$work_dir/app"
+mkdir -p "$app_dir"
+cp "$consumer_root/go.mod" "$consumer_root/main.go" "$app_dir/"
+(cd "$app_dir" && GOWORK=off go mod edit -require="github.com/trainstar/synchro/api/go@v$version")
+(cd "$app_dir" && GOWORK=off go mod tidy)
+(cd "$app_dir" && GOWORK=off go list -m -json github.com/trainstar/synchro/api/go > "$work_dir/module.json")
 resolved=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["Version"])' "$work_dir/module.json")
 test "$resolved" = "v$version"
-(cd "$work_dir" && GOWORK=off go build ./...)
+(cd "$app_dir" && GOWORK=off go build ./...)
