@@ -233,7 +233,15 @@ fn manifest_tables(registrations: &[crate::registry::TableRegistration]) -> Vec<
     tables
 }
 
-pub(crate) fn publish_schema_manifest(client: &mut SpiClient<'_>) -> Result<(), spi::Error> {
+pub(crate) fn publish_schema_manifest(client: &mut SpiClient<'_>) -> Result<(), String> {
+    let generation = publish_manifest_if_changed(client)
+        .map_err(|error| format!("publishing schema manifest: {error}"))?;
+    // Resolve the digest hash after publication. Even unchanged manifests
+    // require retained rows to follow the active registry generation.
+    crate::materialize::migrate_schema_digests(client, generation)
+}
+
+fn publish_manifest_if_changed(client: &mut SpiClient<'_>) -> Result<i64, spi::Error> {
     crate::registry::acquire_registry_write_lock(client)?;
     let registry_generation = crate::registry::active_generation_for_load(client)?;
     let tables = build_schema_manifest_for_generation(client, registry_generation);
@@ -242,7 +250,7 @@ pub(crate) fn publish_schema_manifest(client: &mut SpiClient<'_>) -> Result<(), 
         .as_ref()
         .is_some_and(|stored| stored.body.tables == tables)
     {
-        return Ok(());
+        return Ok(registry_generation);
     }
 
     let schema_version = parent.as_ref().map_or(1, |stored| {
@@ -303,14 +311,7 @@ pub(crate) fn publish_schema_manifest(client: &mut SpiClient<'_>) -> Result<(), 
             affected_scopes.into(),
         ],
     )?;
-    if matches!(
-        transition_class,
-        SchemaTransitionClass::Class2 | SchemaTransitionClass::Class4
-    ) {
-        crate::materialize::migrate_schema_digests(client, registry_generation)
-            .unwrap_or_else(|error| pgrx::error!("migrating schema digests: {}", error));
-    }
-    Ok(())
+    Ok(registry_generation)
 }
 
 /// Build the immutable manifest for a pending registry generation. The record
@@ -811,7 +812,7 @@ fn load_or_publish_latest_manifest(client: &mut SpiClient<'_>) -> StoredManifest
     if let Some(stored) = load_latest_manifest(client) {
         return stored;
     }
-    publish_schema_manifest(client)
+    publish_manifest_if_changed(client)
         .unwrap_or_else(|error| pgrx::error!("publishing initial schema manifest: {}", error));
     load_latest_manifest(client)
         .unwrap_or_else(|| pgrx::error!("initial schema manifest was not published"))

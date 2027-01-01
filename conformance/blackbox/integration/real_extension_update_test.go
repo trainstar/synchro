@@ -31,15 +31,11 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 	for _, origin := range realUpdateOrigins(t) {
 		var wantSourceRequirement sql.NullInt64
 		var retainsAssignmentRegistration bool
-		var wantObjectsCurrent bool
 		switch origin.version {
 		case "0.3.1", "0.3.2":
-		case "0.4.0-rc.1", "0.4.0-rc.2", "0.4.0-rc.3", "0.4.0-rc.4":
+		case "0.4.0-rc.1", "0.4.0-rc.2", "0.4.0-rc.3", "0.4.0-rc.4", "0.4.0-rc.5":
 			wantSourceRequirement = sql.NullInt64{Int64: 2, Valid: true}
 			retainsAssignmentRegistration = true
-			// 0.4.0-rc.5 adds connect attempt columns to sync_clients, so older origins
-			// differ from the current build fingerprint until ALTER EXTENSION UPDATE runs.
-			wantObjectsCurrent = false
 		default:
 			t.Fatalf("missing fixture contract for update origin %s", origin.version)
 		}
@@ -123,23 +119,27 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 				if _, err := catalog.ExecContext(ctx, "SET LOCAL search_path = pg_catalog, synchro, pg_temp"); err != nil {
 					t.Fatalf("set fingerprint search path: %v", err)
 				}
-				var owner, security, acl, config, definition, legacy string
+				var owner, security, acl, config, definition, storedDigest string
 				if err := catalog.QueryRowContext(ctx, `
 					SELECT p.proowner::text, p.prosecdef::int::text, COALESCE(p.proacl::text, ''),
 					       COALESCE(p.proconfig::text, ''), pg_get_functiondef(p.oid), registration.definition_sha256
 					FROM synchro.sync_assignment_function registration
 					JOIN pg_catalog.pg_proc p ON p.oid = registration.function_oid
-					WHERE singleton`).Scan(&owner, &security, &acl, &config, &definition, &legacy); err != nil {
+					WHERE singleton`).Scan(&owner, &security, &acl, &config, &definition, &storedDigest); err != nil {
 					t.Fatalf("read predecessor assignment function: %v", err)
 				}
 				if err := catalog.Commit(); err != nil {
 					t.Fatalf("finish predecessor catalog read: %v", err)
 				}
-				if legacy != fmt.Sprintf("%x", sha256.Sum256([]byte(definition))) {
-					t.Fatal("invalid predecessor assignment fingerprint")
-				}
 				input := strings.Join([]string{"synchro:v3:fn-fingerprint:v1", owner, security, acl, config, definition}, "\x00")
 				digest := fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
+				wantStoredDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(definition)))
+				if origin.version == "0.4.0-rc.5" {
+					wantStoredDigest = digest
+				}
+				if storedDigest != wantStoredDigest {
+					t.Fatal("invalid predecessor assignment fingerprint")
+				}
 				if err := admin.QueryRowContext(ctx, `
 					SELECT jsonb_set($1::jsonb, '{definition_sha256}', to_jsonb($2::text))::text`,
 					observeAssignmentRegistration(), digest).Scan(&expectedRegistration); err != nil {
@@ -229,7 +229,7 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 
 			// The worker gate keeps the validated field addition pending.
 			// Legacy origins retain an unknown source requirement.
-			// Both prerelease origins record requirement 2 because the field has a value at admission.
+			// Prerelease origins record requirement 2 because the field has a value at admission.
 			// Both paths require bootstrap and Class 3 activation.
 			const retainedValue = "retained-pending-value"
 			session, err := admin.Conn(ctx)
@@ -287,8 +287,9 @@ func TestRealExtensionUpdateFromBaseline(t *testing.T) {
 			if err != nil {
 				t.Fatalf("update extension from %s: %v", origin.version, err)
 			}
+			// Every pinned origin lacks the projection index and has a stale build fingerprint.
 			if update.VersionBeforeUpdate != origin.version || update.ReadyBeforeUpdate ||
-				(update.ExtensionObjectsStateBeforeUpdate == "ok") != wantObjectsCurrent || update.VersionAfterUpdate != release.Version ||
+				update.ExtensionObjectsStateBeforeUpdate != "failed" || update.VersionAfterUpdate != release.Version ||
 				!update.WorkerStableBeforeUpdate {
 				t.Fatalf(
 					"extension update observation is invalid: before=%q ready=%t objects=%q after=%q worker_stable=%t",

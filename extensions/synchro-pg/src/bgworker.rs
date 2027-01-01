@@ -54,6 +54,7 @@ const FENCE_PREFIX: &str = "synchro_fence";
 const MAX_CONTROL_MESSAGE_BYTES: usize = 4096;
 const MAX_POISON_DETAIL_BYTES: usize = 512;
 const MAX_PEEK_BATCH_BYTES: usize = MAX_TRANSACTION_BYTES;
+const TRANSIENT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const STARTUP_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 const STARTUP_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const UNOWNED_SLOT_COLLISION: &str =
@@ -708,7 +709,7 @@ pub extern "C-unwind" fn synchro_wal_worker_main(_arg: pg_sys::Datum) {
     };
     let mut candidate_decoder_state = None;
     let mut candidate_failure_logged = false;
-    let mut transient_failure_logged = false;
+    let mut last_transient_log = None;
     let mut poll_gate_failure_logged = false;
     logical::register_cleanup();
     crate::worker_wake::publish_database();
@@ -772,7 +773,7 @@ pub extern "C-unwind" fn synchro_wal_worker_main(_arg: pg_sys::Datum) {
             &mut decoder_state,
             &mut candidate_decoder_state,
             &mut candidate_failure_logged,
-            &mut transient_failure_logged,
+            &mut last_transient_log,
             identity.worker_role_oid,
         );
         if let Err(error) = release_worker_poll_gate() {
@@ -805,7 +806,7 @@ fn poll_worker_once(
     decoder_state: &mut DecoderState,
     candidate_decoder_state: &mut Option<CandidateDecoderState>,
     candidate_failure_logged: &mut bool,
-    transient_failure_logged: &mut bool,
+    last_transient_log: &mut Option<std::time::Instant>,
     worker_role_oid: pg_sys::Oid,
 ) -> PollSchedule {
     // Logical decoding flushes PostgreSQL's historic catalog caches on
@@ -814,6 +815,15 @@ fn poll_worker_once(
     let mut blocked = false;
     let mut backlog = false;
     let started = std::time::Instant::now();
+    let mut should_log_transient = || {
+        let now = std::time::Instant::now();
+        if last_transient_log.is_some_and(|last| now.duration_since(last) < TRANSIENT_LOG_INTERVAL)
+        {
+            return false;
+        }
+        *last_transient_log = Some(now);
+        true
+    };
     let mut candidate_possible = true;
     match validated_runtime(worker_role_oid) {
         Ok(runtime) => {
@@ -830,9 +840,8 @@ fn poll_worker_once(
                 match refreshed {
                     Ok(fresh) => *decoder_state = fresh,
                     Err(error) => {
-                        if !*transient_failure_logged {
+                        if should_log_transient() {
                             log!("synchro WAL runtime decoder refresh blocked: {error}");
-                            *transient_failure_logged = true;
                         }
                         blocked = true;
                     }
@@ -854,9 +863,8 @@ fn poll_worker_once(
             {
                 pgrx::error!("synchro WAL runtime identity changed: {error}");
             }
-            if !*transient_failure_logged {
+            if should_log_transient() {
                 log!("synchro WAL runtime identity blocked: {error}");
-                *transient_failure_logged = true;
             }
             blocked = true;
         }
@@ -872,7 +880,7 @@ fn poll_worker_once(
             worker_role_oid,
         ) {
             Ok(may_have_more) => {
-                *transient_failure_logged = false;
+                *last_transient_log = None;
                 backlog = may_have_more;
             }
             Err(PollFailure::Poison(failure)) => {
@@ -884,16 +892,14 @@ fn poll_worker_once(
                 blocked = true;
             }
             Err(PollFailure::Transient(stage)) => {
-                if !*transient_failure_logged {
+                if should_log_transient() {
                     log!("synchro WAL poll blocked by transient {stage} failure");
-                    *transient_failure_logged = true;
                 }
                 blocked = true;
             }
             Err(PollFailure::ActivationBarrier) => {
-                if !*transient_failure_logged {
+                if should_log_transient() {
                     log!("synchro WAL poll blocked at a registry activation barrier");
-                    *transient_failure_logged = true;
                 }
                 blocked = true;
                 if let Ok(fresh) = fresh_decoder(worker_role_oid) {
@@ -2988,6 +2994,25 @@ fn select_candidate_projection(
     Ok(())
 }
 
+// Keep the common single batch on the caller's frame. For larger transactions,
+// release SPI parameters and results before starting the next batch.
+fn run_wal_batches<T, E>(
+    client: &mut SpiClient<'_>,
+    rows: &[T],
+    mut process: impl FnMut(&mut SpiClient<'_>, &[T]) -> Result<(), E>,
+) -> Result<(), E> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if rows.len() <= JSONB_BATCH_SIZE {
+        return process(client, rows);
+    }
+    for batch in rows.chunks(JSONB_BATCH_SIZE) {
+        Spi::connect_mut(|client| process(client, batch))?;
+    }
+    Ok(())
+}
+
 struct CandidateMembershipRecord {
     record_id: String,
     checksum: Vec<u8>,
@@ -3021,7 +3046,7 @@ fn recompute_candidate_membership(
             return Err("candidate registry generation changed".to_string());
         }
         let mut after = None;
-        loop {
+        crate::spi_helpers::run_spi_pages(|client| {
             let records = load_candidate_membership_batch(
                 client,
                 bootstrap_id,
@@ -3030,11 +3055,12 @@ fn recompute_candidate_membership(
                 after.as_deref(),
             )?;
             if records.is_empty() {
-                break;
+                return Ok(false);
             }
             after = records.last().map(|record| record.record_id.clone());
             write_candidate_membership_records(client, bootstrap_id, registration, &records)?;
-        }
+            Ok(true)
+        })?;
     }
     Ok(())
 }
@@ -3076,7 +3102,7 @@ pub(crate) fn reconcile_candidate_membership_records(
             .push(record_id.clone());
         edge_input.push((relation_id.as_str(), record_id.as_str()));
     }
-    for impact_batch in edge_input.chunks(JSONB_BATCH_SIZE) {
+    run_wal_batches(client, &edge_input, |client, impact_batch| {
         let [relations, records] =
             column_arrays!(impact_batch, |r| relations = r.0, records = r.1)?;
         client
@@ -3092,13 +3118,14 @@ pub(crate) fn reconcile_candidate_membership_records(
                 None,
                 &[bootstrap_id.into(), relations, records],
             )
-            .map_err(|_| "clearing affected candidate membership failed".to_string())?;
-    }
+            .map(|_| ())
+            .map_err(|_| "clearing affected candidate membership failed".to_string())
+    })?;
     for (relation_id, record_ids) in records_by_relation {
         let registration = registrations
             .get(relation_id)
             .ok_or_else(|| "candidate impact registration is unavailable".to_string())?;
-        for record_id_batch in record_ids.chunks(JSONB_BATCH_SIZE) {
+        run_wal_batches(client, &record_ids, |client, record_id_batch| {
             let records = load_candidate_membership_records(
                 client,
                 bootstrap_id,
@@ -3106,8 +3133,8 @@ pub(crate) fn reconcile_candidate_membership_records(
                 registration,
                 record_id_batch,
             )?;
-            write_candidate_membership_records(client, bootstrap_id, registration, &records)?;
-        }
+            write_candidate_membership_records(client, bootstrap_id, registration, &records)
+        })?;
     }
     Ok(())
 }
@@ -3245,10 +3272,7 @@ fn write_candidate_membership_records(
             edges.push((record, scope_id));
         }
     }
-    if edges.is_empty() {
-        return Ok(());
-    }
-    for edge_batch in edges.chunks(JSONB_BATCH_SIZE) {
+    run_wal_batches(client, &edges, |client, edge_batch| {
         let expected = edge_batch.len();
         let arrays = column_arrays!(
             edge_batch,
@@ -3282,8 +3306,8 @@ fn write_candidate_membership_records(
         if inserted != expected {
             return Err("candidate membership insert count differs".to_string());
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn finalize_candidate(bootstrap: &CandidateBootstrap) -> Result<(), String> {
@@ -7355,21 +7379,25 @@ fn collect_membership_impacts(
                 .position(|registration| registration.relation_id == dependency.target_relation_id)
                 .ok_or_else(|| failure("scope_evaluation_failed", transaction.commit_lsn))?;
             let target_registration = &registry[target_index];
-            let record_ids = resolve_dependency_impacts(
-                client,
-                dependency,
-                target_registration,
-                event.old_row.as_deref(),
-                event.new_row.as_deref(),
-            )
+            let record_ids = Spi::connect(|client| {
+                resolve_dependency_impacts(
+                    client,
+                    dependency,
+                    target_registration,
+                    event.old_row.as_deref(),
+                    event.new_row.as_deref(),
+                )
+            })
             .map_err(|_| failure("scope_evaluation_failed", transaction.commit_lsn))?;
             for record_id_batch in record_ids.chunks(JSONB_BATCH_SIZE) {
                 let inputs = record_id_batch
                     .iter()
                     .map(|record_id| (target_index, record_id.clone()))
                     .collect::<Vec<_>>();
-                let captured_rows = load_captured_rows_batch(client, target, &inputs, registry)
-                    .map_err(|_| failure("scope_evaluation_failed", transaction.commit_lsn))?;
+                let captured_rows = Spi::connect(|client| {
+                    load_captured_rows_batch(client, target, &inputs, registry)
+                })
+                .map_err(|_| failure("scope_evaluation_failed", transaction.commit_lsn))?;
                 for record_id in record_id_batch {
                     let key = (target_index, record_id.clone());
                     let Some(captured) = captured_rows.get(&key).cloned() else {
@@ -7398,12 +7426,14 @@ fn collect_membership_impacts(
                                 &mut reevaluation_projections,
                                 Vec::with_capacity(JSONB_BATCH_SIZE),
                             );
-                            persist_reevaluation_projection_batch(
-                                client,
-                                stream_generation,
-                                transaction.commit_lsn,
-                                projections,
-                            )
+                            Spi::connect_mut(|client| {
+                                persist_reevaluation_projection_batch(
+                                    client,
+                                    stream_generation,
+                                    transaction.commit_lsn,
+                                    projections,
+                                )
+                            })
                             .map_err(|_| {
                                 failure("projection_write_failed", transaction.commit_lsn)
                             })?;
@@ -7479,7 +7509,7 @@ fn collect_membership_impacts(
 /// A later activation in the transaction migrates the captured digest of a row
 /// that an earlier segment changed. Edges and effects use the final digest.
 fn refresh_direct_impact_digests(
-    client: &SpiClient<'_>,
+    client: &mut SpiClient<'_>,
     target: ProjectionTarget<'_>,
     transaction: &WalTransaction,
     registry: &[TableRegistration],
@@ -7490,28 +7520,30 @@ fn refresh_direct_impact_digests(
         .filter(|(_, impact)| impact.direct_change && impact.digest.is_some())
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
-    let captured = load_captured_rows_batch(client, target, &inputs, registry)
-        .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
-    for key in inputs {
-        let row = captured
-            .get(&key)
-            .ok_or_else(|| failure("projection_write_failed", transaction.commit_lsn))?;
-        let impact = impacts
-            .get_mut(&key)
-            .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?;
-        if row.row_version != impact.row_version {
-            return Err(failure("projection_write_failed", transaction.commit_lsn));
+    run_wal_batches(client, &inputs, |client, batch| {
+        let captured = load_captured_rows_batch(client, target, batch, registry)
+            .map_err(|_| failure("projection_write_failed", transaction.commit_lsn))?;
+        for key in batch {
+            let row = captured
+                .get(key)
+                .ok_or_else(|| failure("projection_write_failed", transaction.commit_lsn))?;
+            let impact = impacts
+                .get_mut(key)
+                .ok_or_else(|| failure("validation_failed", transaction.commit_lsn))?;
+            if row.row_version != impact.row_version {
+                return Err(failure("projection_write_failed", transaction.commit_lsn));
+            }
+            // Earlier segments may use a different manifest. Bind the identity
+            // to the final registration together with the migrated checksum.
+            impact.identity = crate::pull::typed_primary_key_bytes(
+                &registry[impact.registration_index],
+                &impact.record_id,
+            )
+            .map_err(|_| failure("validation_failed", transaction.commit_lsn))?;
+            impact.digest = Some(row.digest);
         }
-        // Earlier segments may use a different manifest. Bind the identity
-        // to the final registration together with the migrated checksum.
-        impact.identity = crate::pull::typed_primary_key_bytes(
-            &registry[impact.registration_index],
-            &impact.record_id,
-        )
-        .map_err(|_| failure("validation_failed", transaction.commit_lsn))?;
-        impact.digest = Some(row.digest);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A registry activation verifies each retained edge against its captured row.
@@ -7537,7 +7569,7 @@ fn align_edges_before_activation(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    for batch in touched.chunks(JSONB_BATCH_SIZE) {
+    run_wal_batches(client, &touched, |client, batch| {
         let input = column_arrays!(
             batch,
             |key| relations = key.0.as_str(),
@@ -7607,8 +7639,8 @@ fn align_edges_before_activation(
                 effect_bases.insert(key.clone(), base);
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[derive(Clone)]
@@ -8030,9 +8062,8 @@ fn persist_active_impacts(
 ) -> Result<EffectSummary, PoisonFailure> {
     let mut counts = EffectSummary::default();
     let batch = evaluated.is_some();
-    let mut plans = MembershipPlans::new();
     let mut next_effect_ordinals: HashMap<(u64, u64, String), i32> = HashMap::new();
-    for impact_chunk in impacts.chunks(JSONB_BATCH_SIZE) {
+    run_wal_batches(client, impacts, |client, impact_chunk| {
         let impact_keys = column_arrays!(
             impact_chunk,
             |impact| tables = registry[impact.registration_index].table_name.as_str(),
@@ -8079,7 +8110,7 @@ fn persist_active_impacts(
                     client,
                     registry,
                     impact_chunk,
-                    &mut plans,
+                    &mut MembershipPlans::new(),
                     &mut memberships,
                     transaction.commit_lsn,
                 )?;
@@ -8222,7 +8253,8 @@ fn persist_active_impacts(
             &edge_deletes,
             &edge_upserts,
         )?;
-    }
+        Ok(())
+    })?;
     Ok(counts)
 }
 
@@ -8285,12 +8317,6 @@ fn activate_generations(
         }
     }
     crate::schema::publish_schema_manifest(client)
-        .map_err(|_| failure("materialization_failed", commit_lsn))?;
-    // The digest migration must follow publication. schema_hash_for_generation
-    // resolves the newest manifest at or below a generation, so migrating before
-    // publication computes every digest against the outgoing manifest and leaves
-    // it stale. Schema publication migrates after it records its manifest.
-    crate::materialize::migrate_schema_digests(client, final_generation)
         .map_err(|_| failure("materialization_failed", commit_lsn))?;
     Ok(final_generation)
 }

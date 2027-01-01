@@ -1,6 +1,15 @@
 use pgrx::spi::{SpiClient, SpiHeapTupleData};
 use synchro_core::checksum::Sha256Digest;
 
+/// Finish each SPI frame before fetching the next page. The callback keeps
+/// its cursor in Rust and returns false when the scan is exhausted.
+pub(crate) fn run_spi_pages(
+    mut page: impl FnMut(&mut SpiClient<'_>) -> Result<bool, String>,
+) -> Result<(), String> {
+    while pgrx::Spi::connect_mut(&mut page)? {}
+    Ok(())
+}
+
 /// PostgreSQL pads unequal multi-array unnest inputs with NULL. Check every
 /// vector before converting any of them to a PostgreSQL array datum.
 macro_rules! checked_arrays {

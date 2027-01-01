@@ -1,7 +1,7 @@
-diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql
---- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql
-+++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.4--0.4.0-rc.5.sql
-@@ -976,5 +976,5 @@
+diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5--0.4.0-rc.6.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5--0.4.0-rc.6.sql
+--- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5--0.4.0-rc.6.sql
++++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5--0.4.0-rc.6.sql
+@@ -6,5 +6,5 @@
  
  UPDATE synchro.sync_extension_build
 -SET installed_fingerprint = synchro.synchro_build_fingerprint(),

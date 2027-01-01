@@ -66,16 +66,26 @@ fn synchro_compact(
         let p_stale_threshold = p_stale_threshold
             .unwrap_or_else(|| pgrx::error!("compaction stale inputs are invalid"));
         validate_stale_inputs(client, p_stale_threshold);
+        // Take the DELETE lock before touching clients or scopes, in backfill order.
+        client
+            .update(
+                "LOCK TABLE synchro.sync_captured_projections IN ROW EXCLUSIVE MODE",
+                None,
+                &[],
+            )
+            .unwrap_or_else(|error| pgrx::error!("locking captured projections: {error}"));
         let deactivated = deactivate_stale_clients(client, p_stale_threshold, p_batch_size);
         let deleted_expired_rebuilds = collect_expired_rebuilds(client, p_batch_size);
         let _ = collect_terminal_slot_operations(client, p_batch_size);
         let (deleted_entries, last_deleted_seq) = delete_acknowledged_effects(client, p_batch_size);
+        let deleted_projections = delete_obsolete_captured_projections(client, p_batch_size);
 
         pgrx::JsonB(serde_json::json!({
             "deactivated_clients": deactivated,
             "deleted_expired_rebuild_sessions": deleted_expired_rebuilds,
             "safe_seq": last_deleted_seq,
             "deleted_entries": deleted_entries,
+            "deleted_captured_projections": deleted_projections,
         }))
     })
 }
@@ -387,4 +397,40 @@ fn delete_acknowledged_effects(client: &mut SpiClient<'_>, batch_size: i32) -> (
         .unwrap_or_else(|error| pgrx::error!("reading compacted sequence: {error}"))
         .unwrap_or_else(|| pgrx::error!("compacted sequence is missing"));
     (count, safe_seq)
+}
+
+// Progress and effects commit together. A retained effect protects both
+// images, including the implicit after image for a null projection_image.
+fn delete_obsolete_captured_projections(client: &mut SpiClient<'_>, batch_size: i32) -> i64 {
+    client
+        .update(
+            "WITH doomed AS (
+                 SELECT projection.ctid
+                 FROM synchro.sync_captured_projections projection
+                 CROSS JOIN synchro.sync_wal_progress progress
+                 WHERE progress.singleton
+                   AND (projection.stream_generation <> progress.stream_generation
+                        OR (progress.materialized_commit_lsn IS NOT NULL
+                            AND projection.commit_lsn <= progress.materialized_commit_lsn))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM synchro.sync_changelog effect
+                       WHERE effect.stream_generation = projection.stream_generation
+                         AND effect.commit_lsn = projection.commit_lsn
+                         AND effect.event_ordinal = projection.event_ordinal
+                         AND effect.relation_id = projection.relation_id
+                         AND effect.record_id = projection.record_id
+                   )
+                 ORDER BY projection.stream_generation, projection.commit_lsn,
+                          projection.event_ordinal, projection.relation_id,
+                          projection.image_kind, projection.record_id
+                 LIMIT $1
+                 FOR UPDATE OF projection SKIP LOCKED
+             )
+             DELETE FROM synchro.sync_captured_projections target
+             USING doomed WHERE target.ctid = doomed.ctid",
+            None,
+            &[batch_size.into()],
+        )
+        .unwrap_or_else(|error| pgrx::error!("deleting obsolete captured projections: {error}"))
+        .len() as i64
 }

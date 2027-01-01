@@ -7,7 +7,7 @@ Start with the `alice` token and `synchro_quickstart` database from [server setu
 
 ## Choose an artifact source
 
-Until Synchro `0.4.0-rc.5` ships, stage the packages from this checkout. Use these artifacts instead of linking raw source directories into an app. The published declarations below use the same APIs and become available with the matching release.
+Until Synchro `0.4.0-rc.6` ships, stage the packages from this checkout. Use these artifacts instead of linking raw source directories into an app. The published declarations below use the same APIs and become available with the matching release.
 
 ```sh
 make local-consumer-artifacts
@@ -15,9 +15,9 @@ make local-consumer-artifacts
 
 | Surface | Staged under `dist/local-consumer/` | Published after release |
 | --- | --- | --- |
-| Swift Package Manager and CocoaPods | `apple/Synchro` | Git tag `v0.4.0-rc.5` |
-| Kotlin | `maven` | Maven Central `fit.trainstar:synchro:0.4.0-rc.5` |
-| React Native | `npm/trainstar-synchro-react-native-0.4.0-rc.5.tgz` | npm `@trainstar/synchro-react-native@0.4.0-rc.5` |
+| Swift Package Manager and CocoaPods | `apple/Synchro` | Git tag `v0.4.0-rc.6` |
+| Kotlin | `maven` | Maven Central `fit.trainstar:synchro:0.4.0-rc.6` |
+| React Native | `npm/trainstar-synchro-react-native-0.4.0-rc.6.tgz` | npm `@trainstar/synchro-react-native@0.4.0-rc.6` |
 
 ## Prerequisites
 
@@ -42,13 +42,13 @@ The Apple SDK and React Native iOS bridge use Swift 6 language mode. For native 
 
 ### Add the Swift package
 
-After Synchro `v0.4.0-rc.5` ships, pin the exact release in `Package.swift`.
+After Synchro `v0.4.0-rc.6` ships, pin the exact release in `Package.swift`.
 
 ```swift
 dependencies: [
     .package(
         url: "https://github.com/trainstar/synchro.git",
-        exact: "0.4.0-rc.5"
+        exact: "0.4.0-rc.6"
     )
 ],
 targets: [
@@ -199,7 +199,7 @@ The command changes installed plugin sources only. Keep the app build-file chang
 
 ## Kotlin
 
-Once Synchro `0.4.0-rc.5` ships, resolve the library from Maven Central.
+Once Synchro `0.4.0-rc.6` ships, resolve the library from Maven Central.
 
 ```kotlin
 repositories {
@@ -207,7 +207,7 @@ repositories {
 }
 
 dependencies {
-    implementation("fit.trainstar:synchro:0.4.0-rc.5")
+    implementation("fit.trainstar:synchro:0.4.0-rc.6")
 }
 ```
 
@@ -306,16 +306,16 @@ scope.launch {
 
 ## React Native
 
-Once Synchro `0.4.0-rc.5` ships, install the matching npm package.
+Once Synchro `0.4.0-rc.6` ships, install the matching npm package.
 
 ```sh
-npm install @trainstar/synchro-react-native@0.4.0-rc.5
+npm install @trainstar/synchro-react-native@0.4.0-rc.6
 ```
 
 Until then, install the staged tarball.
 
 ```sh
-npm install /absolute/path/to/synchro/dist/local-consumer/npm/trainstar-synchro-react-native-0.4.0-rc.5.tgz
+npm install /absolute/path/to/synchro/dist/local-consumer/npm/trainstar-synchro-react-native-0.4.0-rc.6.tgz
 ```
 
 Pin the CLI packages together and apply the bundled correction after each fresh npm install.
@@ -358,10 +358,10 @@ For a local iOS build, use the plugin entry `["@trainstar/synchro-react-native",
 
 ### React Native iOS Podfile requirements
 
-The bridge requires Synchro and GRDB. For the published Synchro `0.4.0-rc.5` package, pin both sources in the app’s Podfile.
+The bridge requires Synchro and GRDB. For the published Synchro `0.4.0-rc.6` package, pin both sources in the app’s Podfile.
 
 ```text title="Podfile"
-pod 'Synchro', :git => 'https://github.com/trainstar/synchro.git', :tag => 'v0.4.0-rc.5'
+pod 'Synchro', :git => 'https://github.com/trainstar/synchro.git', :tag => 'v0.4.0-rc.6'
 pod 'GRDB.swift', :git => 'https://github.com/groue/GRDB.swift.git', :tag => 'v7.8.0'
 ```
 

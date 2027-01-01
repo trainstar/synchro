@@ -26,7 +26,7 @@ docker compose --profile demo run --rm demo
 
 Watch one client go offline while the other edits the same note. Both finish with the online edit. Run `docker compose down -v` to remove the demo stack **and its disposable database volume**.
 
-To try your own app, follow the [first-sync tutorial](https://trainstar.github.io/synchro/getting-started/quickstart/). [Set up PostgreSQL and the adapter](https://trainstar.github.io/synchro/getting-started/server-setup/), [install a client](https://trainstar.github.io/synchro/clients/consumption/), and [connect your authentication system](https://trainstar.github.io/synchro/architecture/auth-integration/). These guides cover Synchro `0.4.0-rc.5`. Use the matching local builds until publication. Older packages can differ.
+To try your own app, follow the [first-sync tutorial](https://trainstar.github.io/synchro/getting-started/quickstart/). [Set up PostgreSQL and the adapter](https://trainstar.github.io/synchro/getting-started/server-setup/), [install a client](https://trainstar.github.io/synchro/clients/consumption/), and [connect your authentication system](https://trainstar.github.io/synchro/architecture/auth-integration/). These guides cover Synchro `0.4.0-rc.6`. Use the matching local builds until publication. Older packages can differ.
 
 ## How it compares
 

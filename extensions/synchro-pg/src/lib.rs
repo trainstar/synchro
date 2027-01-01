@@ -419,6 +419,8 @@ CREATE TABLE IF NOT EXISTS sync_changelog (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_sync_changelog_bucket_seq ON sync_changelog (bucket_id, seq);
+CREATE INDEX IF NOT EXISTS idx_sync_changelog_projection
+    ON sync_changelog (stream_generation, commit_lsn, event_ordinal);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_changelog_stream_position
     ON sync_changelog (bucket_id, stream_generation, commit_lsn, event_ordinal, effect_ordinal)
     WHERE stream_generation IS NOT NULL;
@@ -3100,9 +3102,7 @@ mod tests {
                 &[generation.into()],
             )?;
 
-            crate::schema::publish_schema_manifest(client)?;
-            crate::materialize::migrate_schema_digests(client, source_generation)
-                .expect("migrate test membership digests");
+            crate::schema::publish_schema_manifest(client).expect("publish test schema");
             Ok::<_, spi::Error>(())
         })
         .unwrap();
