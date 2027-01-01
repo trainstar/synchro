@@ -1,4 +1,92 @@
     #[pg_test]
+    fn test_compact_retains_live_projections_until_pull_acknowledges() {
+        setup_pull_fixtures();
+        Spi::run(
+            "UPDATE sync_changelog SET operation = 3, projection_image = NULL
+             WHERE record_id = 'a2222222-2222-2222-2222-222222222222'",
+        )
+        .unwrap();
+        let pull = |cursor: Value| {
+            pull_client("u1", "c1", 1, json!({ "user:u1": cursor }), 100)
+        };
+        let compact = || {
+            Spi::get_one::<pgrx::JsonB>("SELECT synchro_compact('30 days', 1)")
+                .unwrap().unwrap().0
+        };
+        let projections = || {
+            Spi::get_one::<i64>("SELECT count(*) FROM sync_captured_projections").unwrap().unwrap()
+        };
+        let start = scope_cursor_ref("u1", "c1", "user:u1", 0);
+        let first = pull(start.clone());
+        assert_eq!(first["changes"][0]["op"], "upsert", "{first}");
+        assert_eq!(first["changes"][1]["op"], "delete", "{first}");
+        let held = compact();
+        assert_eq!(held["deleted_entries"], 0);
+        assert_eq!(held["deleted_captured_projections"], 0);
+        assert_eq!(projections(), 2);
+        let replay = pull(start);
+        assert_eq!(replay["changes"], first["changes"]);
+
+        let cursor = json!({"cursor": replay["scope_cursors"]["user:u1"]});
+        assert_eq!(pull(cursor.clone())["changes"], json!([]));
+        for remaining in [1, 0] {
+            let result = compact();
+            assert_eq!(result["deleted_entries"], 1);
+            assert_eq!(result["deleted_captured_projections"], 1);
+            assert_eq!(projections(), remaining);
+        }
+        assert_eq!(pull(cursor)["changes"], json!([]));
+    }
+
+    #[pg_test]
+    fn test_compact_bounds_projection_pruning_at_materialized_boundary() {
+        setup_pull_fixtures();
+        Spi::run(
+            "INSERT INTO sync_captured_projections (
+                 stream_generation, commit_lsn, event_ordinal, relation_id,
+                 image_kind, registry_generation, record_id, row_data,
+                 row_version, checksum, deleted
+             )
+             SELECT CASE WHEN n = 1 THEN 'superseded' ELSE p.stream_generation END,
+                    p.commit_lsn + CASE WHEN n IN (1, 4) THEN 1 ELSE 0 END,
+                    n, p.relation_id, p.image_kind, p.registry_generation,
+                    p.record_id, p.row_data, p.row_version, p.checksum, p.deleted
+             FROM sync_captured_projections p
+             JOIN sync_wal_progress w ON w.singleton AND p.commit_lsn = w.materialized_commit_lsn
+             CROSS JOIN generate_series(1, 4) n",
+        )
+        .unwrap();
+        for expected in [2, 1, 0] {
+            let result = Spi::get_one::<pgrx::JsonB>("SELECT synchro_compact('30 days', 2)")
+                .unwrap().unwrap().0;
+            assert_eq!(result["deleted_entries"], 0);
+            assert_eq!(result["deleted_captured_projections"], expected);
+        }
+        let kept = Spi::get_one::<Vec<i64>>(
+            "SELECT array_agg(event_ordinal ORDER BY event_ordinal) FROM sync_captured_projections",
+        ).unwrap().unwrap();
+        assert_eq!(kept, [0, 0, 4]);
+
+        // A new stream has no materialized boundary. Its own projection and
+        // both referenced images from the previous stream must survive.
+        Spi::run(
+            "UPDATE sync_wal_progress
+             SET stream_generation = 'next', materialized_commit_lsn = NULL,
+                 materialized_end_lsn = NULL WHERE singleton;
+             UPDATE sync_captured_projections SET stream_generation = 'next'
+             WHERE event_ordinal = 4",
+        )
+        .unwrap();
+        let result = Spi::get_one::<pgrx::JsonB>("SELECT synchro_compact('30 days', 2)")
+            .unwrap().unwrap().0;
+        assert_eq!(result["deleted_captured_projections"], 0);
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM sync_captured_projections").unwrap(),
+            Some(3)
+        );
+    }
+
+    #[pg_test]
     fn test_compact_deactivates_stale() {
         setup_test_tables();
         for client_id in ["c1", "c2", "c3"] {

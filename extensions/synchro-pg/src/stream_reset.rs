@@ -13,7 +13,9 @@ use crate::registry::{
     acquire_registry_write_lock, load_registry_generation_from_client, qualified_relation_name,
     TableRegistration,
 };
-use crate::spi_helpers::{jsonb_batches, jsonb_payload_parameters, required_record_id};
+use crate::spi_helpers::{
+    jsonb_batches, jsonb_payload_parameters, required_record_id, run_spi_pages,
+};
 
 const MAX_SLOT_NAME_BYTES: usize = 63;
 const MAX_SNAPSHOT_NAME_BYTES: usize = 128;
@@ -1043,7 +1045,7 @@ fn stage_stream_reset(
     prune_stale_versions(client, &reset)?;
     select_staged_projection(client, &reset)?;
     for registration in &registry {
-        stage_registration_membership(client, &reset, registration)?;
+        stage_registration_membership(&reset, registration)?;
     }
     stage_fence_coverage(client, &reset, &normalized_point)?;
     verify_staging(client, &reset, &registry, &normalized_point)?;
@@ -1161,7 +1163,7 @@ fn stage_projection_bootstrap(
     prune_stale_versions(client, &reset)?;
     select_staged_projection(client, &reset)?;
     for registration in &registry {
-        stage_registration_membership(client, &reset, registration)?;
+        stage_registration_membership(&reset, registration)?;
     }
     stage_fence_coverage(client, &reset, &normalized_point)?;
     verify_staging(client, &reset, &registry, &normalized_point)?;
@@ -2055,14 +2057,14 @@ fn stage_registration(
     registration: &TableRegistration,
 ) -> Result<(), String> {
     if registration.is_capture_dependency() {
-        return stage_capture_dependency_registration(client, reset, registration);
+        return stage_capture_dependency_registration(reset, registration);
     }
     let schema_hash = schema_hash_for_generation(client, registration.registry_generation)?;
     let mut after = None;
-    loop {
+    run_spi_pages(|client| {
         let sources = load_source_rows(client, registration, after.as_deref())?;
         if sources.is_empty() {
-            break;
+            return Ok(false);
         }
         let input = sources
             .iter()
@@ -2177,20 +2179,19 @@ fn stage_registration(
             }
         }
         after = sources.last().map(|source| source.record_id.clone());
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 fn stage_capture_dependency_registration(
-    client: &mut SpiClient<'_>,
     reset: &ResetRecord,
     registration: &TableRegistration,
 ) -> Result<(), String> {
     let mut after = None;
-    loop {
+    run_spi_pages(|client| {
         let sources = load_capture_dependency_source_rows(client, registration, after.as_deref())?;
         if sources.is_empty() {
-            break;
+            return Ok(false);
         }
         let input = sources
             .iter()
@@ -2228,8 +2229,8 @@ fn stage_capture_dependency_registration(
             }
         }
         after = sources.last().map(|source| source.record_id.clone());
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 fn select_staged_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> Result<(), String> {
@@ -2252,7 +2253,6 @@ fn select_staged_projection(client: &mut SpiClient<'_>, reset: &ResetRecord) -> 
 }
 
 fn stage_registration_membership(
-    client: &mut SpiClient<'_>,
     reset: &ResetRecord,
     registration: &TableRegistration,
 ) -> Result<(), String> {
@@ -2260,7 +2260,7 @@ fn stage_registration_membership(
         return Ok(());
     }
     let mut after: Option<String> = None;
-    loop {
+    run_spi_pages(|client| {
         let rows = client
             .select(
                 "SELECT record_id
@@ -2282,7 +2282,7 @@ fn stage_registration_membership(
             .map(|row| required_record_id(&row))
             .collect::<Result<Vec<_>, _>>()?;
         if record_ids.is_empty() {
-            break;
+            return Ok(false);
         }
         let memberships = resolve_membership_batch(client, registration, &record_ids)
             .map_err(|_| "resolving staged membership failed".to_string())?;
@@ -2322,8 +2322,8 @@ fn stage_registration_membership(
             }
         }
         after = record_ids.last().cloned();
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 fn load_source_rows(
@@ -2717,16 +2717,23 @@ fn verify_source_projection(
     reset: &ResetRecord,
     registry: &[TableRegistration],
 ) -> Result<(), String> {
+    fn verify_pages(
+        mut page: impl FnMut(&SpiClient<'_>) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        while Spi::connect(&mut page)? {}
+        Ok(())
+    }
+
     let mut source_count = 0i64;
     let mut capture_source_count = 0i64;
     for registration in registry {
         let mut after = None;
         if registration.is_capture_dependency() {
-            loop {
+            verify_pages(|client| {
                 let sources =
                     load_capture_dependency_source_rows(client, registration, after.as_deref())?;
                 if sources.is_empty() {
-                    break;
+                    return Ok(false);
                 }
                 let keys = sources
                     .iter()
@@ -2788,14 +2795,15 @@ fn verify_source_projection(
                 }
                 capture_source_count += sources.len() as i64;
                 after = sources.last().map(|source| source.record_id.clone());
-            }
+                Ok(true)
+            })?;
             continue;
         }
         let schema_hash = schema_hash_for_generation(client, registration.registry_generation)?;
-        loop {
+        verify_pages(|client| {
             let sources = load_source_rows(client, registration, after.as_deref())?;
             if sources.is_empty() {
-                break;
+                return Ok(false);
             }
             let record_ids = sources
                 .iter()
@@ -2922,7 +2930,8 @@ fn verify_source_projection(
             }
             source_count += sources.len() as i64;
             after = sources.last().map(|source| source.record_id.clone());
-        }
+            Ok(true)
+        })?;
     }
     let counts = client
         .select(
@@ -2962,28 +2971,31 @@ fn stage_scope_digests(
                 })
             })
             .collect::<Vec<_>>();
-        let inserted = client
-            .update(
-                "INSERT INTO synchro.sync_stream_reset_scope_digests (
-                     reset_id, scope_id, schema_hash, digest, row_count
-                 )
-                 SELECT $1::uuid, input.scope_id, input.schema_hash,
-                        decode(input.digest, 'hex'), input.row_count
-                 FROM jsonb_to_recordset($2::jsonb) AS input(
-                     scope_id text, schema_hash text, digest text, row_count bigint
-                 )
-                 RETURNING scope_id",
-                None,
-                &[
-                    reset.reset_id.as_str().into(),
-                    pgrx::JsonB(input.into()).into(),
-                ],
-            )
-            .map_err(|_| "staging scope digests failed".to_string())?
-            .len();
-        if inserted != batch.len() {
-            return Err("staged scope digest set is incomplete".to_string());
-        }
+        Spi::connect_mut(|client| -> Result<(), String> {
+            let inserted = client
+                .update(
+                    "INSERT INTO synchro.sync_stream_reset_scope_digests (
+                         reset_id, scope_id, schema_hash, digest, row_count
+                     )
+                     SELECT $1::uuid, input.scope_id, input.schema_hash,
+                            decode(input.digest, 'hex'), input.row_count
+                     FROM jsonb_to_recordset($2::jsonb) AS input(
+                         scope_id text, schema_hash text, digest text, row_count bigint
+                     )
+                     RETURNING scope_id",
+                    None,
+                    &[
+                        reset.reset_id.as_str().into(),
+                        pgrx::JsonB(input.into()).into(),
+                    ],
+                )
+                .map_err(|_| "staging scope digests failed".to_string())?
+                .len();
+            if inserted != batch.len() {
+                return Err("staged scope digest set is incomplete".to_string());
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

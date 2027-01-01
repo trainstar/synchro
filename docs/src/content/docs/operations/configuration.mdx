@@ -142,7 +142,9 @@ Reset staging reads 500 source rows at a time. Version, projection, membership, 
 
 Payload batching targets 16 MiB serialized. Each row remains a separate PostgreSQL value, subject to PostgreSQL’s individual size limits. This soft target leaves the source transaction limits unchanged.
 
-Each `synchro_compact` call expires up to `p_batch_size` stale clients and deletes up to `p_batch_size` eligible effects. Clients outside that expiry batch still protect their checkpoints. Compaction locks just the selected scopes, rechecks retention, and commits deletion with the affected floor updates. Repeat until **both** `deactivated_clients` and `deleted_entries` are zero.
+Each `synchro_compact` call expires up to `p_batch_size` stale clients and deletes up to `p_batch_size` eligible effects. Clients outside that expiry batch still protect their checkpoints. Compaction locks the selected scopes, rechecks retention, and commits deletion with the affected floor updates.
+
+The same call then deletes up to `p_batch_size` captured projections that no remaining effect references. Only projections from superseded streams or at or below the current materialized commit are eligible. Repeat until `deactivated_clients`, `deleted_entries`, and `deleted_captured_projections` are all zero.
 
 ## Development database reinstalls
 

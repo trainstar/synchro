@@ -9,7 +9,7 @@ use crate::registry::{
     load_registry_generation_from_client, TableRegistration,
 };
 use crate::spi_helpers::{
-    jsonb_batches, jsonb_payload_parameters, required_record_id, required_text,
+    jsonb_batches, jsonb_payload_parameters, required_record_id, required_text, run_spi_pages,
 };
 
 pub(crate) const DEFAULT_BACKFILL_BATCH_SIZE: i64 = 1_000;
@@ -105,8 +105,8 @@ fn synchro_backfill_bucket_edges(
         let mut edge_count = 0i64;
         let mut batch_count = 0i64;
         for table in &tables {
-            let (records, edges, batches) = stage_table_edges(client, table, p_batch_size)
-                .unwrap_or_else(|error| {
+            let (records, edges, batches) =
+                stage_table_edges(table, p_batch_size).unwrap_or_else(|error| {
                     pgrx::error!("staging membership edges for {}: {error}", table.table_name)
                 });
             record_count = record_count
@@ -322,10 +322,10 @@ pub(crate) fn activate_membership_stages(
 
     validate_existing_edges(client, &tables)?;
     create_staging_table(client)?;
-    stage_membership_baseline(client, &tables, baseline)?;
+    stage_membership_baseline(&tables, baseline)?;
     let mut counts = std::collections::HashMap::with_capacity(tables.len());
     for table in &tables {
-        let (records, edges, _) = stage_table_edges(client, table, DEFAULT_BACKFILL_BATCH_SIZE)?;
+        let (records, edges, _) = stage_table_edges(table, DEFAULT_BACKFILL_BATCH_SIZE)?;
         counts.insert(table.relation_id.clone(), (records, edges));
     }
     verify_staging(client, &tables)?;
@@ -399,7 +399,6 @@ pub(crate) fn activate_membership_stages(
 /// Record the membership before the transaction of the changed rows of the
 /// staged tables. A row without buckets keeps one row with a null bucket.
 fn stage_membership_baseline(
-    client: &mut SpiClient<'_>,
     tables: &[&TableRegistration],
     baseline: &std::collections::HashMap<(String, String), Vec<String>>,
 ) -> Result<(), String> {
@@ -425,25 +424,28 @@ fn stage_membership_baseline(
         }
     }
     for batch in rows.chunks(DEFAULT_BACKFILL_BATCH_SIZE as usize) {
-        let inserted = client
-            .update(
-                "INSERT INTO pg_temp.synchro_membership_baseline (
-                     relation_id, table_name, record_id, bucket_id
-                 )
-                 SELECT input.relation_id::uuid, input.table_name, input.record_id,
-                        input.bucket_id
-                 FROM jsonb_to_recordset($1::jsonb) AS input(
-                     relation_id text, table_name text, record_id text, bucket_id text
-                 )
-                 RETURNING record_id",
-                None,
-                &[pgrx::JsonB(serde_json::Value::Array(batch.to_vec())).into()],
-            )
-            .map_err(|error| format!("staging membership baseline: {error}"))?
-            .len();
-        if inserted != batch.len() {
-            return Err("membership baseline was not staged completely".to_string());
-        }
+        Spi::connect_mut(|client| -> Result<(), String> {
+            let inserted = client
+                .update(
+                    "INSERT INTO pg_temp.synchro_membership_baseline (
+                         relation_id, table_name, record_id, bucket_id
+                     )
+                     SELECT input.relation_id::uuid, input.table_name, input.record_id,
+                            input.bucket_id
+                     FROM jsonb_to_recordset($1::jsonb) AS input(
+                         relation_id text, table_name text, record_id text, bucket_id text
+                     )
+                     RETURNING record_id",
+                    None,
+                    &[pgrx::JsonB(serde_json::Value::Array(batch.to_vec())).into()],
+                )
+                .map_err(|error| format!("staging membership baseline: {error}"))?
+                .len();
+            if inserted != batch.len() {
+                return Err("membership baseline was not staged completely".to_string());
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -499,10 +501,17 @@ fn load_pending_membership_stage(
     }))
 }
 
+#[cfg(feature = "pg_test")]
+pub(crate) static DIGEST_MIGRATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) fn migrate_schema_digests(
     client: &mut SpiClient<'_>,
     target_generation: i64,
 ) -> Result<(), String> {
+    #[cfg(feature = "pg_test")]
+    DIGEST_MIGRATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     if target_generation <= 0 {
         return Err("target registry generation is invalid".to_string());
     }
@@ -537,7 +546,6 @@ pub(crate) fn migrate_schema_digests(
     let mut source_schema_hashes = std::collections::HashMap::new();
     source_schema_hashes.insert(target_generation, target_schema_hash);
     migrate_current_schema_digest_pages(
-        client,
         target_generation,
         target_schema_hash,
         &target_registrations,
@@ -545,7 +553,6 @@ pub(crate) fn migrate_schema_digests(
         &mut source_schema_hashes,
     )?;
     migrate_captured_projection_pages(
-        client,
         target_generation,
         target_schema_hash,
         &target_registrations,
@@ -587,7 +594,6 @@ pub(crate) fn migrate_schema_digests(
 }
 
 fn migrate_current_schema_digest_pages(
-    client: &mut SpiClient<'_>,
     target_generation: i64,
     target_schema_hash: synchro_core::checksum::SchemaHash,
     target_registrations: &std::collections::HashMap<&str, &TableRegistration>,
@@ -598,7 +604,7 @@ fn migrate_current_schema_digest_pages(
     let mut after_relation_id = String::new();
     let mut after_record_id = String::new();
 
-    loop {
+    run_spi_pages(|client| {
         let records = load_schema_digest_record_page(
             client,
             target_generation,
@@ -607,7 +613,7 @@ fn migrate_current_schema_digest_pages(
             &after_record_id,
         )?;
         if records.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let last = records
             .last()
@@ -654,11 +660,11 @@ fn migrate_current_schema_digest_pages(
             }));
         }
         update_schema_digest_rows_and_edges(client, target_generation, &updates)?;
-    }
+        Ok(true)
+    })
 }
 
 fn migrate_captured_projection_pages(
-    client: &mut SpiClient<'_>,
     target_generation: i64,
     target_schema_hash: synchro_core::checksum::SchemaHash,
     target_registrations: &std::collections::HashMap<&str, &TableRegistration>,
@@ -673,7 +679,7 @@ fn migrate_captured_projection_pages(
     let mut after_image_kind = String::new();
     let mut after_record_id = String::new();
 
-    loop {
+    run_spi_pages(|client| {
         let projections = load_captured_projection_page(
             client,
             target_generation,
@@ -686,7 +692,7 @@ fn migrate_captured_projection_pages(
             &after_record_id,
         )?;
         if projections.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let last = projections
             .last()
@@ -740,7 +746,8 @@ fn migrate_captured_projection_pages(
             }));
         }
         update_captured_projections(client, target_generation, &updates)?;
-    }
+        Ok(true)
+    })
 }
 
 fn load_schema_digest_record_page(
@@ -997,28 +1004,33 @@ fn update_captured_projections(
                      checksum_hex text, row_version text, source_checksum_hex text,
                      source_registry_generation bigint
                  )
+             ), migrated AS (
+                 UPDATE synchro.sync_captured_projections projection
+                 SET row_data = ($3::jsonb[])[input.payload_index],
+                     checksum = decode(input.checksum_hex, 'hex'),
+                     registry_generation = $2
+                 FROM input
+                 WHERE projection.stream_generation = input.stream_generation
+                   AND projection.commit_lsn = input.commit_lsn::pg_lsn
+                   AND projection.event_ordinal = input.event_ordinal
+                   AND projection.relation_id = input.relation_id::uuid
+                   AND projection.image_kind = input.image_kind
+                   AND projection.record_id = input.record_id
+                   AND projection.row_version = input.row_version::uuid
+                   AND projection.checksum = decode(input.source_checksum_hex, 'hex')
+                   AND projection.registry_generation = input.source_registry_generation
+                 RETURNING 1
              )
-             UPDATE synchro.sync_captured_projections projection
-             SET row_data = ($3::jsonb[])[input.payload_index],
-                 checksum = decode(input.checksum_hex, 'hex'),
-                 registry_generation = $2
-             FROM input
-             WHERE projection.stream_generation = input.stream_generation
-               AND projection.commit_lsn = input.commit_lsn::pg_lsn
-               AND projection.event_ordinal = input.event_ordinal
-               AND projection.relation_id = input.relation_id::uuid
-               AND projection.image_kind = input.image_kind
-               AND projection.record_id = input.record_id
-               AND projection.row_version = input.row_version::uuid
-               AND projection.checksum = decode(input.source_checksum_hex, 'hex')
-               AND projection.registry_generation = input.source_registry_generation
-             RETURNING projection.record_id",
+             SELECT count(*)::bigint AS migrated FROM migrated",
                 None,
                 &[metadata.into(), target_generation.into(), payloads.into()],
             )
             .map_err(|error| format!("migrating retained schema projection batch: {error}"))?
-            .len();
-        if updated != batch.len() {
+            .first()
+            .get_by_name::<i64, &str>("migrated")
+            .map_err(|error| format!("reading retained projection batch count: {error}"))?
+            .ok_or_else(|| "retained projection batch count is missing".to_string())?;
+        if updated != batch.len() as i64 {
             return Err("retained projection changed during schema migration".to_string());
         }
     }
@@ -1268,7 +1280,6 @@ fn validate_existing_edges(
 }
 
 fn stage_table_edges(
-    client: &mut SpiClient<'_>,
     table: &TableRegistration,
     batch_size: i64,
 ) -> Result<(i64, i64, i64), String> {
@@ -1282,7 +1293,7 @@ fn stage_table_edges(
     let mut batch_count = 0i64;
     let mut cached_schema_hash = None;
 
-    loop {
+    run_spi_pages(|client| {
         let rows = client
             .select(
                 "SELECT record_id, row_data, row_version::text AS row_version,
@@ -1302,7 +1313,7 @@ fn stage_table_edges(
             )
             .map_err(|error| format!("querying captured rows: {error}"))?;
         if rows.is_empty() {
-            break;
+            return Ok(false);
         }
         batch_count = batch_count
             .checked_add(1)
@@ -1432,7 +1443,8 @@ fn stage_table_edges(
                 .record_id
                 .clone(),
         );
-    }
+        Ok(true)
+    })?;
 
     Ok((record_count, edge_count, batch_count))
 }

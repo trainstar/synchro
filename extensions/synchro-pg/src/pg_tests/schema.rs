@@ -835,7 +835,8 @@
                 None,
                 &[pending.into()],
             )?;
-            crate::schema::publish_schema_manifest(client)
+            crate::schema::publish_schema_manifest(client).unwrap();
+            Ok::<_, spi::Error>(())
         })
         .unwrap();
 
@@ -1780,6 +1781,99 @@
         assert_eq!(migrated.0["rows"], json!(record_ids.len()));
         assert_eq!(migrated.0["projections"], json!(record_ids.len()));
         assert_eq!(migrated.0["edges"], json!(record_ids.len()));
+    }
+
+    fn assert_single_digest_migration(activate: impl Fn(i64, u64)) {
+        use crate::materialize::DIGEST_MIGRATIONS;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        setup_test_tables();
+        bind_test_wal_progress();
+        for (drop_title, class, lsn) in [(false, "class_2", 0xa00), (true, "class_4", 0xb00)] {
+            let generation = stage_orders_transition(drop_title, !drop_title);
+            let before = DIGEST_MIGRATIONS.load(Relaxed);
+            activate(generation, lsn);
+            assert_eq!(generation_state(generation), "active");
+            assert_eq!(latest_published_class(), class);
+            assert_eq!(DIGEST_MIGRATIONS.load(Relaxed) - before, 1, "{class}");
+        }
+    }
+
+    #[pg_test]
+    fn test_schema_digest_migration_once_per_publication() {
+        assert_single_digest_migration(|_, _| activate_pending_registry_for_test());
+    }
+
+    #[pg_test]
+    fn test_schema_digest_migration_once_per_wal_activation() {
+        assert_single_digest_migration(|generation, commit_lsn| {
+            let transaction = WalTransaction {
+                xid: 1,
+                final_lsn: commit_lsn,
+                commit_lsn,
+                end_lsn: commit_lsn + 1,
+                commit_timestamp: 0,
+                events: Vec::new(),
+                truncates: Vec::new(),
+                messages: vec![registry_activation_message(generation, 0)],
+            };
+            Spi::connect_mut(|client| {
+                crate::bgworker::materialize_transaction_for_test(client, &transaction)
+            })
+            .expect("activate registry through WAL");
+        });
+    }
+
+    #[pg_test]
+    fn test_schema_digest_migration_bounds_spi_memory() {
+        fn spi_bytes() -> i64 {
+            Spi::get_one("SELECT sum(total_bytes)::bigint FROM pg_backend_memory_contexts
+                          WHERE name = 'SPI Proc'").unwrap().unwrap()
+        }
+
+        setup_test_tables();
+        let ids = schema_digest_record_ids(0, 2501);
+        Spi::run_with_args(
+            "INSERT INTO test_orders (id, user_id, title)
+             SELECT id::uuid, 'schema-digest-batch-user', repeat(id, 64)
+             FROM unnest($1::text[]) id",
+            &[ids.clone().into()],
+        )
+        .unwrap();
+        let (target, field) = prepare_schema_digest_target();
+        stage_schema_digest_source_rows(&ids);
+        Spi::connect_mut(|client| {
+            let before = spi_bytes();
+            crate::materialize::migrate_schema_digests(client, target).unwrap();
+            let growth = spi_bytes() - before;
+            assert!(growth < 2 * 1024 * 1024, "SPI Proc grew by {growth} bytes");
+
+            let registry = crate::registry::load_registry_generation_from_client(client, target)
+                .unwrap();
+            let table = registry.iter().find(|t| t.table_name == "test_orders").unwrap();
+            let hash = crate::pull::schema_hash_for_generation(client, target).unwrap();
+            let rows = client.select(
+                "SELECT c.record_id, c.row_data, c.row_version::text, c.checksum
+                 FROM sync_captured_rows c JOIN sync_captured_projections p
+                   USING (relation_id, record_id, registry_generation, row_version, checksum, row_data)
+                 WHERE c.registry_generation = $1 AND c.relation_id = $2::uuid",
+                None, &[target.into(), table.relation_id.as_str().into()],
+            ).unwrap();
+            assert_eq!(rows.len(), ids.len());
+            let title = field_id("test_orders", "title");
+            for row in rows {
+                let id = row.get::<String>(1).unwrap().unwrap();
+                let data = row.get::<pgrx::JsonB>(2).unwrap().unwrap().0;
+                let version = row.get::<String>(3).unwrap().unwrap();
+                let checksum = row.get::<Vec<u8>>(4).unwrap().unwrap();
+                assert_eq!(data[&title], id.repeat(64));
+                let digest = crate::pull::synced_row_digest_with_schema_hash(
+                    table, &data, &id, &version, hash,
+                ).unwrap();
+                assert_eq!(digest.as_bytes(), checksum.as_slice());
+            }
+        });
+        assert_schema_digest_migration_output(target, &field, &ids);
     }
 
     #[pg_test]
