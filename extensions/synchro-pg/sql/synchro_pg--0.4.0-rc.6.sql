@@ -382,6 +382,8 @@ CREATE TABLE IF NOT EXISTS sync_changelog (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_sync_changelog_bucket_seq ON sync_changelog (bucket_id, seq);
+CREATE INDEX IF NOT EXISTS idx_sync_changelog_projection
+    ON sync_changelog (stream_generation, commit_lsn, event_ordinal);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_changelog_stream_position
     ON sync_changelog (bucket_id, stream_generation, commit_lsn, event_ordinal, effect_ordinal)
     WHERE stream_generation IS NOT NULL;
@@ -2340,7 +2342,7 @@ $$;
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:596
+-- synchro-pg/src/stream_reset.rs:598
 -- synchro_pg::stream_reset::synchro_abort_projection_bootstrap
 CREATE  FUNCTION "synchro_abort_projection_bootstrap"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2351,7 +2353,7 @@ AS 'MODULE_PATHNAME', 'synchro_abort_projection_bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:228
+-- synchro-pg/src/stream_reset.rs:230
 -- synchro_pg::stream_reset::synchro_abort_stream_reset
 CREATE  FUNCTION "synchro_abort_stream_reset"(
 	"reset_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2362,7 +2364,7 @@ AS 'MODULE_PATHNAME', 'synchro_abort_stream_reset_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:327
+-- synchro-pg/src/stream_reset.rs:329
 -- synchro_pg::stream_reset::synchro_activate_projection_bootstrap
 CREATE  FUNCTION "synchro_activate_projection_bootstrap"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2373,7 +2375,7 @@ AS 'MODULE_PATHNAME', 'synchro_activate_projection_bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:213
+-- synchro-pg/src/stream_reset.rs:215
 -- synchro_pg::stream_reset::synchro_activate_stream_reset
 CREATE  FUNCTION "synchro_activate_stream_reset"(
 	"reset_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2421,7 +2423,7 @@ AS 'MODULE_PATHNAME', 'synchro_compact_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:605
+-- synchro-pg/src/stream_reset.rs:607
 -- synchro_pg::stream_reset::synchro_complete_projection_bootstrap_cleanup
 CREATE  FUNCTION "synchro_complete_projection_bootstrap_cleanup"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2432,7 +2434,7 @@ AS 'MODULE_PATHNAME', 'synchro_complete_projection_bootstrap_cleanup_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:238
+-- synchro-pg/src/stream_reset.rs:240
 -- synchro_pg::stream_reset::synchro_complete_stream_reset_cleanup
 CREATE  FUNCTION "synchro_complete_stream_reset_cleanup"(
 	"reset_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2476,7 +2478,7 @@ AS 'MODULE_PATHNAME', 'synchro_debug_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:303
+-- synchro-pg/src/stream_reset.rs:305
 -- synchro_pg::stream_reset::synchro_emit_projection_bootstrap_barrier
 CREATE  FUNCTION "synchro_emit_projection_bootstrap_barrier"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2508,7 +2510,7 @@ AS 'MODULE_PATHNAME', 'synchro_health_detail_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/compaction.rs:84
+-- synchro-pg/src/compaction.rs:94
 -- synchro_pg::compaction::synchro_inject_client_retention_expiry
 CREATE  FUNCTION "synchro_inject_client_retention_expiry"(
 	"p_user_id" TEXT, /* core::option::Option<&str> */
@@ -2519,7 +2521,7 @@ AS 'MODULE_PATHNAME', 'synchro_inject_client_retention_expiry_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:152
+-- synchro-pg/src/stream_reset.rs:154
 -- synchro_pg::stream_reset::synchro_lock_stream_reset_sources
 CREATE  FUNCTION "synchro_lock_stream_reset_sources"(
 	"reset_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2530,7 +2532,7 @@ AS 'MODULE_PATHNAME', 'synchro_lock_stream_reset_sources_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:164
+-- synchro-pg/src/stream_reset.rs:166
 -- synchro_pg::stream_reset::synchro_mark_stream_reset_snapshot
 CREATE  FUNCTION "synchro_mark_stream_reset_snapshot"(
 	"reset_id" uuid, /* pgrx::datum::uuid::Uuid */
@@ -2568,7 +2570,7 @@ AS 'MODULE_PATHNAME', 'synchro_portable_seed_scope_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:248
+-- synchro-pg/src/stream_reset.rs:250
 -- synchro_pg::stream_reset::synchro_prepare_projection_bootstrap
 CREATE  FUNCTION "synchro_prepare_projection_bootstrap"(
 	"registry_generation" bigint, /* i64 */
@@ -2593,7 +2595,7 @@ AS 'MODULE_PATHNAME', 'synchro_prepare_projection_view_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:143
+-- synchro-pg/src/stream_reset.rs:145
 -- synchro_pg::stream_reset::synchro_prepare_stream_reset
 CREATE  FUNCTION "synchro_prepare_stream_reset"(
 	"candidate_slot_name" TEXT /* &str */
@@ -2604,7 +2606,7 @@ AS 'MODULE_PATHNAME', 'synchro_prepare_stream_reset_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:341
+-- synchro-pg/src/stream_reset.rs:343
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_active_stream
 CREATE  FUNCTION "synchro_projection_bootstrap_active_stream"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT STABLE
@@ -2613,7 +2615,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_active_stream_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:513
+-- synchro-pg/src/stream_reset.rs:515
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_interrupted
 CREATE  FUNCTION "synchro_projection_bootstrap_interrupted"() RETURNS jsonb /* pgrx::datum::json::JsonB */
 STRICT STABLE
@@ -2622,7 +2624,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_interrupted_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:491
+-- synchro-pg/src/stream_reset.rs:493
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_is_activated
 CREATE  FUNCTION "synchro_projection_bootstrap_is_activated"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2633,7 +2635,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_is_activated_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:366
+-- synchro-pg/src/stream_reset.rs:368
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_main_boundary
 CREATE  FUNCTION "synchro_projection_bootstrap_main_boundary"(
 	"stream_generation" TEXT, /* &str */
@@ -2645,7 +2647,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_main_boundary_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:458
+-- synchro-pg/src/stream_reset.rs:460
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_next_aborted_slot
 CREATE  FUNCTION "synchro_projection_bootstrap_next_aborted_slot"() RETURNS TEXT /* core::option::Option<alloc::string::String> */
 STRICT STABLE
@@ -2654,7 +2656,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_next_aborted_slot_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:393
+-- synchro-pg/src/stream_reset.rs:395
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_slot_absent
 CREATE  FUNCTION "synchro_projection_bootstrap_slot_absent"(
 	"candidate_slot_name" TEXT /* &str */
@@ -2665,7 +2667,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_slot_absent_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:418
+-- synchro-pg/src/stream_reset.rs:420
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_slot_drop_state
 CREATE  FUNCTION "synchro_projection_bootstrap_slot_drop_state"(
 	"candidate_slot_name" TEXT /* &str */
@@ -2676,7 +2678,7 @@ AS 'MODULE_PATHNAME', 'synchro_projection_bootstrap_slot_drop_state_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:568
+-- synchro-pg/src/stream_reset.rs:570
 -- synchro_pg::stream_reset::synchro_projection_bootstrap_status
 CREATE  FUNCTION "synchro_projection_bootstrap_status"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2822,7 +2824,7 @@ AS 'MODULE_PATHNAME', 'synchro_register_table_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:315
+-- synchro-pg/src/stream_reset.rs:317
 -- synchro_pg::stream_reset::synchro_request_projection_bootstrap_barrier
 CREATE  FUNCTION "synchro_request_projection_bootstrap_barrier"(
 	"bootstrap_id" uuid /* pgrx::datum::uuid::Uuid */
@@ -2833,7 +2835,7 @@ AS 'MODULE_PATHNAME', 'synchro_request_projection_bootstrap_barrier_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/bgworker.rs:988
+-- synchro-pg/src/bgworker.rs:994
 -- synchro_pg::bgworker::synchro_retry_wal_poison
 CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
 STRICT
@@ -2863,7 +2865,7 @@ AS 'MODULE_PATHNAME', 'synchro_schema_manifest_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:264
+-- synchro-pg/src/stream_reset.rs:266
 -- synchro_pg::stream_reset::synchro_stage_projection_bootstrap
 CREATE  FUNCTION "synchro_stage_projection_bootstrap"(
 	"bootstrap_id" uuid, /* pgrx::datum::uuid::Uuid */
@@ -2881,7 +2883,7 @@ AS 'MODULE_PATHNAME', 'synchro_stage_projection_bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/stream_reset.rs:173
+-- synchro-pg/src/stream_reset.rs:175
 -- synchro_pg::stream_reset::synchro_stage_stream_reset
 CREATE  FUNCTION "synchro_stage_stream_reset"(
 	"reset_id" uuid, /* pgrx::datum::uuid::Uuid */
@@ -2969,7 +2971,7 @@ CREATE FUNCTION "synchro_capture_fence_filtered"()
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- synchro-pg/src/lib.rs:2382
+-- synchro-pg/src/lib.rs:2384
 -- finalize
 
 DO $roles$

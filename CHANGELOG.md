@@ -9,6 +9,21 @@ Before `0.4.0`, use the [GitHub Releases](https://github.com/trainstar/synchro/r
 
 ## [Unreleased]
 
+## [0.4.0-rc.6] - 2027-01-01
+
+### Added
+
+- The WAL worker logs repeated transient poll failures at most once every 30 seconds until polling succeeds.
+
+### Changed
+
+- Release reruns recover package cells across multiple attempts. The `candidate-rn-ios` CI job now runs in two isolated shards. ([#476](https://github.com/trainstar/synchro/pull/476))
+
+### Fixed
+
+- Fixed a WAL consumer out-of-memory failure during Class 2 and Class 4 schema activation. Activation now runs `migrate_schema_digests` once. Schema migration, backfill, stream reset, and multi-batch WAL processing bound PostgreSQL `SPI Proc` memory per page. ([#477](https://github.com/trainstar/synchro/issues/477))
+- `synchro_compact()` now prunes obsolete rows from `synchro.sync_captured_projections` when no changelog entry references them. It uses `idx_sync_changelog_projection` to check references and returns the count in `deleted_captured_projections`. ([#477](https://github.com/trainstar/synchro/issues/477))
+
 ## [0.4.0-rc.5] - 2026-12-28
 
 This release candidate is for consumer validation of `0.4.0`.
@@ -175,7 +190,8 @@ Clients:
 - Parser and rebuild diagnostics do not include submitted or record-owned values. ([#210](https://github.com/trainstar/synchro/issues/210))
 - The React Native lock file does not contain vulnerable `brace-expansion` versions. ([#279](https://github.com/trainstar/synchro/issues/279))
 
-[Unreleased]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.5...HEAD
+[Unreleased]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.6...HEAD
+[0.4.0-rc.6]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.5...v0.4.0-rc.6
 [0.4.0-rc.5]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.4...v0.4.0-rc.5
 [0.4.0-rc.4]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.3...v0.4.0-rc.4
 [0.4.0-rc.3]: https://github.com/trainstar/synchro/compare/v0.4.0-rc.2...v0.4.0-rc.3

@@ -1,6 +1,6 @@
-diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
---- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-+++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
+diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql
+--- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql
++++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql
 @@ -10,6 +10,10 @@
  -- synchro-pg/src/lib.rs:48
  -- bootstrap
@@ -16,8 +16,8 @@ diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/s
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/lib.rs:2382
-+-- synchro-pg/src/lib.rs:2386
+--- synchro-pg/src/lib.rs:2384
++-- synchro-pg/src/lib.rs:2388
  -- finalize
  
  DO $roles$

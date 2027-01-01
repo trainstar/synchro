@@ -25,15 +25,15 @@ diff --git a/extensions/synchro-pg/src/bgworker.rs b/extensions/synchro-pg/src/b
                  }
                  blocked = true;
              }
-diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
---- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
-+++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.5.sql
+diff --git a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql
+--- a/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql
++++ b/extensions/synchro-pg/sql/synchro_pg--0.4.0-rc.6.sql
 @@ -2525,7 +2525,7 @@
  /* </end connected objects> */
  
  /* <begin connected objects> */
---- synchro-pg/src/bgworker.rs:988
-+-- synchro-pg/src/bgworker.rs:1005
+--- synchro-pg/src/bgworker.rs:994
++-- synchro-pg/src/bgworker.rs:1011
  -- synchro_pg::bgworker::synchro_retry_wal_poison
  CREATE  FUNCTION "synchro_retry_wal_poison"() RETURNS bool /* bool */
  STRICT
